@@ -24,6 +24,8 @@ import (
 	"time"
 )
 
+const maxConcurrentDownloadsLimit = 16
+
 const contentSecurityPolicy = "default-src 'self'; " +
 	"script-src 'self'; " +
 	"style-src 'self' 'unsafe-inline'; " +
@@ -1235,9 +1237,9 @@ func (s *server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "defaultQuality must be best, 2160, 1440, 1080, 720, or 480")
 			return
 		}
-		if settings.MaxConcurrentDownloads < 1 || settings.MaxConcurrentDownloads > 6 {
+		if settings.MaxConcurrentDownloads < 1 || settings.MaxConcurrentDownloads > maxConcurrentDownloadsLimit {
 			s.mu.Unlock()
-			fail(w, 400, "maxConcurrentDownloads must be between 1 and 6")
+			fail(w, 400, fmt.Sprintf("maxConcurrentDownloads must be between 1 and %d", maxConcurrentDownloadsLimit))
 			return
 		}
 		if err := validateAppSettings(settings); err != nil {

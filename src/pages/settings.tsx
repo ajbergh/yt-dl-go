@@ -132,8 +132,8 @@ export function SettingsPage({
                   </div>
                 </div>
                 <label className="block text-xs font-medium text-neutral-300">Maximum concurrent downloads <span className="float-right font-mono text-rose-300">{settings.maxConcurrentDownloads}</span>
-                  <input aria-label="Maximum concurrent downloads" type="range" min="1" max="6" step="1" value={settings.maxConcurrentDownloads} onChange={event => changeSetting("maxConcurrentDownloads", Number(event.target.value))} className="mt-2 w-full accent-rose-600" />
-                  <span className="mt-1 flex justify-between text-xs text-neutral-400"><span>1 stream</span><span>6 streams</span></span>
+                  <input aria-label="Maximum concurrent downloads" type="range" min="1" max="16" step="1" value={settings.maxConcurrentDownloads} onChange={event => changeSetting("maxConcurrentDownloads", Number(event.target.value))} className="mt-2 w-full accent-rose-600" />
+                  <span className="mt-1 flex justify-between text-xs text-neutral-400"><span>1 stream</span><span>16 streams</span></span>
                 </label>
                 <label className="block text-xs font-medium text-neutral-300">Global bandwidth limit <span className="float-right font-mono text-rose-300">{settings.bandwidthLimitBytesPerSec > 0 ? `${(settings.bandwidthLimitBytesPerSec / 1048576).toFixed(settings.bandwidthLimitBytesPerSec % 1048576 === 0 ? 0 : 2)} MiB/s` : "Unlimited"}</span>
                   <input aria-label="Global bandwidth limit in MiB per second" type="number" min="0" max="1024" step="0.25" value={settings.bandwidthLimitBytesPerSec / 1048576} onChange={event => changeSetting("bandwidthLimitBytesPerSec", Math.max(0, Math.round((Number(event.target.value) || 0) * 1048576)))} className={`${field} mt-1.5`} />

@@ -281,6 +281,9 @@ func TestBrowserPairReservationRecoversWithoutDowngradingQuality(t *testing.T) {
 	s := &server{ctx: context.Background(), rangeHTTPClient: fixture.Client(), browserFactory: func(context.Context) (browserMediaProvider, error) { return provider, nil }}
 	j := &jobState{Job: Job{ID: "reservation-recovery", Status: "downloading"}, dir: t.TempDir(), itemProgress: map[int]*itemProgress{}}
 	selection := streamSelection{kind: "video/webm", video: &youtube.Format{ItagNo: 248, URL: fixture.URL + "/video", Width: 1920, Height: 1080, MimeType: `video/webm; codecs="vp9"`, ContentLength: int64(len(v))}, audio: &youtube.Format{ItagNo: 251, URL: fixture.URL + "/audio", MimeType: `audio/webm; codecs="opus"`, ContentLength: int64(len(a))}}
+	// Prime cooldown so browser capture runs first and exercises the
+	// errItemReservation -> native ranges recovery path.
+	s.audioTransport.record(audioTransportKey(nil, selection.video), errStreamAuthorization, time.Now())
 	const budget = 1024 * 1024
 	file, err := s.transferAdaptiveWebM(context.Background(), j, nil, &youtube.Video{ID: "abcdefghijk"}, selection, 1, 1, budget)
 	if err != nil || file.Height != 1080 || file.Size > budget || captures != 1 || requests.Load() < 2 {

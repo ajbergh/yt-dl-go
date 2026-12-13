@@ -79,9 +79,12 @@ type nativeHostSlot struct {
 	slots chan struct{}
 }
 
-// Share a four-request host limit across concurrent jobs. Audio uses smaller
-// ranges to make useful parallel progress even on a short track.
+// Per-transfer range worker count and shared per-host cap across concurrent
+// jobs. Separating the host cap from per-stream concurrency lets multiple
+// items and parallel video+audio tracks share a CDN host without starving each
+// other while still bounding total in-flight sockets.
 const nativeRangeConcurrency = 4
+const maxNativeHostRequests = 24
 
 const audioRangeMaxChunkSize int64 = 1024 * 1024
 
@@ -112,7 +115,7 @@ func acquireNativeHost(ctx context.Context, host string) (func(), error) {
 	nativeHosts.Lock()
 	slot := nativeHosts.entries[host]
 	if slot == nil {
-		slot = &nativeHostSlot{slots: make(chan struct{}, nativeRangeConcurrency)}
+		slot = &nativeHostSlot{slots: make(chan struct{}, maxNativeHostRequests)}
 		nativeHosts.entries[host] = slot
 	}
 	slot.users++

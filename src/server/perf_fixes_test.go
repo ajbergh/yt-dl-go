@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/at-wat/ebml-go/webm"
 	"github.com/kkdai/youtube/v2"
 )
 
@@ -75,5 +79,93 @@ func TestDownloadNativeRangeWindowsFallsBackOn200OKMultiChunk(t *testing.T) {
 	}
 	if !bytes.Equal(saved, payload) {
 		t.Fatal("saved payload does not match server response")
+	}
+}
+
+func TestAdaptiveWebMUsesNativeFirstInParallelWithoutLaunchingBrowser(t *testing.T) {
+	sources := t.TempDir()
+	videoPath, audioPath := filepath.Join(sources, "video.webm"), filepath.Join(sources, "audio.webm")
+	writeWebMFixture(t, videoPath, webm.TrackEntry{TrackNumber: 1, TrackUID: 1, TrackType: 1, CodecID: "V_VP9", Video: &webm.Video{PixelWidth: 1920, PixelHeight: 1080}}, []webMFrame{{data: []byte{1}, keyframe: true}})
+	writeWebMFixture(t, audioPath, webm.TrackEntry{TrackNumber: 1, TrackUID: 2, TrackType: 2, CodecID: "A_OPUS", CodecPrivate: []byte("OpusHead\x01\x02"), Audio: &webm.Audio{SamplingFrequency: 48000, Channels: 2}}, []webMFrame{{data: []byte{2}, keyframe: true}})
+	v, _ := os.ReadFile(videoPath)
+	a, _ := os.ReadFile(audioPath)
+
+	// Synchronize video & audio requests to prove both start concurrently.
+	bothArrived := make(chan struct{})
+	var arrived atomic.Int32
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload := v
+		if r.URL.Path == "/audio" {
+			payload = a
+		}
+		if arrived.Add(1) == 2 {
+			close(bothArrived)
+		}
+		select {
+		case <-bothArrived:
+		case <-r.Context().Done():
+			return
+		}
+		var start, end int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer fixture.Close()
+
+	var browserCalls atomic.Int32
+	s := &server{
+		ctx:             context.Background(),
+		rangeHTTPClient: fixture.Client(),
+		browserFactory: func(context.Context) (browserMediaProvider, error) {
+			browserCalls.Add(1)
+			return nil, errBrowserUnavailable
+		},
+	}
+	j := &jobState{Job: Job{ID: "native-parallel-webm", Status: "downloading"}, dir: t.TempDir(), itemProgress: map[int]*itemProgress{}}
+	selection := streamSelection{
+		kind:  "video/webm",
+		video: &youtube.Format{ItagNo: 248, URL: fixture.URL + "/video", Width: 1920, Height: 1080, MimeType: `video/webm; codecs="vp9"`, ContentLength: int64(len(v))},
+		audio: &youtube.Format{ItagNo: 251, URL: fixture.URL + "/audio", MimeType: `audio/webm; codecs="opus"`, ContentLength: int64(len(a))},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	file, err := s.transferAdaptiveWebM(ctx, j, nil, &youtube.Video{ID: "abcdefghijk"}, selection, 1, 1, 1024*1024)
+	if err != nil {
+		t.Fatalf("native-first parallel adaptive WebM failed: %v", err)
+	}
+	if browserCalls.Load() != 0 {
+		t.Fatalf("browserFactory called %d times, want 0 when native succeeds", browserCalls.Load())
+	}
+	if file.Height != 1080 || file.Size <= 0 {
+		t.Fatalf("unexpected output file: %+v", file)
+	}
+}
+
+func TestNativeHostConcurrencyExceedsFourAndMaxConcurrentDownloadsAllows16(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	releases := make([]func(), 0, 8)
+	for range 8 {
+		rel, err := acquireNativeHost(ctx, "rr1---sn-test.googlevideo.com")
+		if err != nil {
+			t.Fatalf("acquireNativeHost blocked below cap: %v", err)
+		}
+		releases = append(releases, rel)
+	}
+	for _, rel := range releases {
+		rel()
+	}
+
+	s := testServer(t, &fakeClient{}, nil)
+	if resp := request(s, "PUT", "/api/settings", `{"defaultQuality":"best","maxConcurrentDownloads":12}`, nil); resp.Code != 200 {
+		t.Fatalf("expected maxConcurrentDownloads=12 to succeed, got %d: %s", resp.Code, resp.Body.String())
+	}
+	if resp := request(s, "PUT", "/api/settings", `{"defaultQuality":"best","maxConcurrentDownloads":17}`, nil); resp.Code != 400 {
+		t.Fatalf("expected maxConcurrentDownloads=17 to be rejected, got %d", resp.Code)
 	}
 }

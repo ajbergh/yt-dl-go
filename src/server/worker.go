@@ -706,12 +706,10 @@ func (s *server) run(ctx context.Context, j *jobState, requested []queueItem) {
 	defer stopWork()
 	var nextMu, fatalMu sync.Mutex
 	nextIndex := 0
-	workerCount := min(6, len(work))
-	if j.MediaType == "audio" && j.AudioFormat == "mp3" {
-		// Items waiting for a conversion slot no longer hold a download slot, but
-		// they do occupy a worker; add headroom so downloads keep flowing.
-		workerCount = min(6+2*s.conversionLimit(), len(work))
-	}
+	s.mu.Lock()
+	configuredConcurrency := max(6, s.settings.MaxConcurrentDownloads)
+	s.mu.Unlock()
+	workerCount := min(configuredConcurrency+2*s.conversionLimit(), len(work))
 	var workers sync.WaitGroup
 	for range workerCount {
 		workers.Add(1)
@@ -2187,9 +2185,10 @@ func (s *server) transferAdaptiveMP4(ctx context.Context, j *jobState, engine na
 			_ = os.Remove(path)
 		}
 	}()
-	browserProvider := s.acquireAdaptiveBrowser(ctx)
-	if browserProvider != nil {
-		defer browserProvider.Close()
+	selection.video = s.resolveRangeFormat(ctx, engine, video, selection.video)
+	selection.audio = s.resolveRangeFormat(ctx, engine, video, selection.audio)
+	if selection.progressive != nil {
+		selection.progressive = s.resolveRangeFormat(ctx, engine, video, selection.progressive)
 	}
 
 	audioExpected := selection.audio.ContentLength
@@ -2209,58 +2208,43 @@ func (s *server) transferAdaptiveMP4(ctx context.Context, j *jobState, engine na
 	var browserUsed, audioBrowserUsed bool
 	actualAudio := selection.audio
 	dualUsed := false
+	videoDone := false
 	audioDone := false
 	var stereoAAC *youtube.Format
 	if selection.audio.AudioChannels > 2 {
-		stereoAAC = stereoAACFormat(video)
+		stereoAAC = s.resolveRangeFormat(ctx, engine, video, stereoAACFormat(video))
 	}
-	pairSelection := selection
-	if selection.audio.AudioChannels > 2 && stereoAAC != nil && browserProvider != nil && selection.video.ContentLength > 0 && budget-selection.video.ContentLength > 0 {
-		// Browser playback negotiates stereo, so the multichannel preferred track
-		// can only arrive over native ranges. Probe it first: a rejection is cheap,
-		// and the verified stereo alternate can then be captured together with the
-		// video in one browser pass instead of a second serial pass.
-		size, _, probeErr := s.downloadAdaptiveRanges(ctx, j, engine, video, selection.audio, audioPart, "audio", queueIndex, budget-selection.video.ContentLength, progress, nil)
-		switch {
-		case probeErr == nil:
-			audioSize, audioDone = size, true
-		case ctx.Err() != nil:
-			return result, ctx.Err()
-		case errors.Is(probeErr, errRead):
-			if _, statErr := os.Stat(audioPart); errors.Is(statErr, os.ErrNotExist) {
-				pairSelection.audio = stereoAAC
+	canBrowser := s.browserFactory != nil && !s.bandwidthLimited()
+	tryNative, checkErr := s.shouldTryNativeAdaptive(j, queueIndex, engine, selection.video, selection.audio, videoPart, audioPart)
+	if checkErr != nil {
+		return result, checkErr
+	}
+	var nativeVideoErr, nativeAudioErr error
+	if tryNative {
+		vSize, aSize, vErr, aErr := s.downloadNativeAdaptivePair(ctx, j, engine, video, selection.video, selection.audio, videoPart, audioPart, queueIndex, budget, canBrowser, func(v, a int64) {
+			if totalExpected > 0 {
+				s.updateProgress(j, queueIndex, v+a, progressTotal)
 			}
-		default:
-			return result, probeErr
-		}
-	}
-	if !audioDone && pairSelection.audio.AudioChannels > 0 && pairSelection.audio.AudioChannels <= 2 {
-		videoSize, audioSize, dualUsed, err = s.captureAdaptivePair(ctx, j, engine, video, pairSelection, videoPart, audioPart, queueIndex, budget, func(v, a int64) { s.updateProgress(j, queueIndex, v+a, progressTotal) }, browserProvider)
+		})
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
-		if errors.Is(err, errStorage) {
-			return result, err
+		if errors.Is(vErr, errStorage) || errors.Is(aErr, errStorage) {
+			return result, errStorage
 		}
-		if errors.Is(err, errItemReservation) {
-			log.Printf("browser pair exceeded its item reservation; trying verified native ranges job_id=%s item=%d", j.ID, queueIndex)
-			if browserProvider != nil {
-				_ = browserProvider.Close()
-			}
-			browserProvider = nil
+		if vErr == nil {
+			videoSize, videoDone = vSize, true
+			downloaded = videoSize
+		} else {
+			nativeVideoErr = vErr
 		}
-	}
-	if dualUsed {
-		downloaded = videoSize
-		s.noteBrowserAdaptive(j)
-		if pairSelection.audio != selection.audio {
-			actualAudio = pairSelection.audio
-			s.noteAdaptiveMP4AudioFallback(j)
+		if aErr == nil {
+			audioSize, audioDone = aSize, true
+		} else {
+			nativeAudioErr = aErr
 		}
-	} else {
-		videoSize, browserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, selection.video, videoPart, "video", queueIndex, budget, progress, browserProvider)
-		if err != nil {
-			if ctx.Err() == nil && errors.Is(err, errRead) && adaptiveFallbackAllowed(j, selection) {
+		if !videoDone && (!canBrowser || !retryAudioWithBrowser(vErr)) {
+			if errors.Is(vErr, errRead) && adaptiveFallbackAllowed(j, selection) {
 				s.noteAdaptiveFallback(j)
 				fallback, fallbackErr := s.transferProgressive(ctx, j, engine, video, selection.progressiveFallback, "video/mp4", queueIndex, outputIndex, budget)
 				if fallbackErr == nil {
@@ -2268,42 +2252,150 @@ func (s *server) transferAdaptiveMP4(ctx context.Context, j *jobState, engine na
 				}
 				return fallback, fallbackErr
 			}
-			return result, err
+			return result, vErr
 		}
-		if browserUsed {
-			s.noteBrowserAdaptive(j)
-		}
-		downloaded = videoSize
-		if budget-videoSize <= 0 {
-			return result, errLimit
-		}
-		// Prefer the selected highest-quality adaptive AAC track. The downloader
-		// tries browser capture then native ranges and validates per-track identity.
-		// Only a retryable read failure downgrades to the progressive AAC source.
-		var usedFallback bool
-		// When audioDone is set, the early probe already fetched the preferred track.
-		if !audioDone {
-			actualAudio, usedFallback, err = downloadAdaptiveMP4Audio(selection.audio, selection.progressive, func(format *youtube.Format) error {
-				audioProvider := browserProvider
-				// Browser playback negotiates stereo; a multichannel itag may never
-				// arrive. Try that source natively, then the verified stereo alternate.
-				if format.AudioChannels > 2 {
-					audioProvider = nil
-				}
-				size, usedBrowser, downloadErr := s.downloadAdaptiveRanges(ctx, j, engine, video, format, audioPart, "audio", queueIndex, budget-videoSize, progress, audioProvider)
-				if downloadErr == nil {
-					audioSize, audioBrowserUsed = size, usedBrowser
-				}
-				return downloadErr
-			}, stereoAAC)
-			if err != nil {
-				return result, err
+		if videoDone && !audioDone && (!canBrowser || !retryAudioWithBrowser(aErr)) {
+			// Still allow fallback to stereo/progressive AAC natively on read errors.
+			if !errors.Is(aErr, errRead) {
+				return result, aErr
 			}
-			if usedFallback {
+		}
+		// Never mix a partial native range file with browser SABR fragments.
+		if !videoDone && canBrowser && retryAudioWithBrowser(vErr) {
+			_ = os.Remove(videoPart)
+			if err := s.deleteDownloadPart(j, queueIndex, "video"); err != nil {
+				return result, errStorage
+			}
+		}
+		if !audioDone && canBrowser && retryAudioWithBrowser(aErr) {
+			_ = os.Remove(audioPart)
+			if err := s.deleteDownloadPart(j, queueIndex, "audio"); err != nil {
+				return result, errStorage
+			}
+		}
+	}
+
+	var browserProvider browserMediaProvider
+	acquireBrowser := func() browserMediaProvider {
+		if browserProvider == nil && canBrowser {
+			browserProvider = s.acquireAdaptiveBrowser(ctx)
+		}
+		return browserProvider
+	}
+	defer func() {
+		if browserProvider != nil {
+			_ = browserProvider.Close()
+		}
+	}()
+
+	if !videoDone || !audioDone {
+		pairSelection := selection
+		if !videoDone && !audioDone {
+			provider := acquireBrowser()
+			if selection.audio.AudioChannels > 2 && stereoAAC != nil && provider != nil && selection.video.ContentLength > 0 && budget-selection.video.ContentLength > 0 {
+				if nativeAudioErr != nil {
+					pairSelection.audio = stereoAAC
+				} else {
+					// Browser playback negotiates stereo, so the multichannel preferred track
+					// can only arrive over native ranges. Probe it first: a rejection is cheap,
+					// and the verified stereo alternate can then be captured together with the
+					// video in one browser pass instead of a second serial pass.
+					size, _, probeErr := s.downloadAdaptiveRanges(ctx, j, engine, video, selection.audio, audioPart, "audio", queueIndex, budget-selection.video.ContentLength, progress, nil)
+					switch {
+					case probeErr == nil:
+						audioSize, audioDone = size, true
+					case ctx.Err() != nil:
+						return result, ctx.Err()
+					case errors.Is(probeErr, errRead):
+						if _, statErr := os.Stat(audioPart); errors.Is(statErr, os.ErrNotExist) {
+							pairSelection.audio = stereoAAC
+						}
+					default:
+						return result, probeErr
+					}
+				}
+			}
+			if !audioDone && pairSelection.audio.AudioChannels > 0 && pairSelection.audio.AudioChannels <= 2 && provider != nil {
+				videoSize, audioSize, dualUsed, err = s.captureAdaptivePair(ctx, j, engine, video, pairSelection, videoPart, audioPart, queueIndex, budget, func(v, a int64) { s.updateProgress(j, queueIndex, v+a, progressTotal) }, provider)
+				if ctx.Err() != nil {
+					return result, ctx.Err()
+				}
+				if errors.Is(err, errStorage) {
+					return result, err
+				}
+				if errors.Is(err, errItemReservation) {
+					log.Printf("browser pair exceeded its item reservation; trying verified native ranges job_id=%s item=%d", j.ID, queueIndex)
+					_ = browserProvider.Close()
+					browserProvider = nil
+				}
+			}
+		}
+		if dualUsed {
+			videoDone, audioDone = true, true
+			downloaded = videoSize
+			s.noteBrowserAdaptive(j)
+			if pairSelection.audio != selection.audio {
+				actualAudio = pairSelection.audio
 				s.noteAdaptiveMP4AudioFallback(j)
 			}
-			if audioBrowserUsed {
-				s.noteBrowserAdaptive(j)
+		} else {
+			if !videoDone {
+				provider := browserProvider
+				if provider == nil && nativeVideoErr != nil && retryAudioWithBrowser(nativeVideoErr) {
+					provider = acquireBrowser()
+				}
+				var policy []adaptiveRangePolicy
+				if nativeVideoErr != nil && provider != nil {
+					policy = []adaptiveRangePolicy{{nativeFailure: nativeVideoErr}}
+				}
+				videoSize, browserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, selection.video, videoPart, "video", queueIndex, budget, progress, provider, policy...)
+				if err != nil {
+					if ctx.Err() == nil && errors.Is(err, errRead) && adaptiveFallbackAllowed(j, selection) {
+						s.noteAdaptiveFallback(j)
+						fallback, fallbackErr := s.transferProgressive(ctx, j, engine, video, selection.progressiveFallback, "video/mp4", queueIndex, outputIndex, budget)
+						if fallbackErr == nil {
+							finalized = true
+						}
+						return fallback, fallbackErr
+					}
+					return result, err
+				}
+				if browserUsed {
+					s.noteBrowserAdaptive(j)
+				}
+				downloaded = videoSize
+			}
+			if budget-videoSize <= 0 {
+				return result, errLimit
+			}
+			if !audioDone {
+				var usedFallback bool
+				actualAudio, usedFallback, err = downloadAdaptiveMP4Audio(selection.audio, selection.progressive, func(format *youtube.Format) error {
+					audioProvider := browserProvider
+					if format.AudioChannels > 2 {
+						audioProvider = nil
+					} else if audioProvider == nil && format.ItagNo == selection.audio.ItagNo && nativeAudioErr != nil && retryAudioWithBrowser(nativeAudioErr) {
+						audioProvider = acquireBrowser()
+					}
+					var policy []adaptiveRangePolicy
+					if format.ItagNo == selection.audio.ItagNo && nativeAudioErr != nil && audioProvider != nil {
+						policy = []adaptiveRangePolicy{{nativeFailure: nativeAudioErr}}
+					}
+					size, usedBrowser, downloadErr := s.downloadAdaptiveRanges(ctx, j, engine, video, format, audioPart, "audio", queueIndex, budget-videoSize, progress, audioProvider, policy...)
+					if downloadErr == nil {
+						audioSize, audioBrowserUsed = size, usedBrowser
+					}
+					return downloadErr
+				}, stereoAAC)
+				if err != nil {
+					return result, err
+				}
+				if usedFallback {
+					s.noteAdaptiveMP4AudioFallback(j)
+				}
+				if audioBrowserUsed {
+					s.noteBrowserAdaptive(j)
+				}
 			}
 		}
 	}
@@ -2382,10 +2474,9 @@ func (s *server) transferAdaptiveWebM(ctx context.Context, j *jobState, engine n
 		}
 	}()
 
-	browserProvider := s.acquireAdaptiveBrowser(ctx)
-	if browserProvider != nil {
-		defer browserProvider.Close()
-	}
+	selection.video = s.resolveRangeFormat(ctx, engine, video, selection.video)
+	selection.audio = s.resolveRangeFormat(ctx, engine, video, selection.audio)
+
 	totalExpected := selection.video.ContentLength + selection.audio.ContentLength
 	progressTotal := int64(float64(totalExpected) * 100 / 90)
 	var downloaded int64
@@ -2410,73 +2501,156 @@ func (s *server) transferAdaptiveWebM(ctx context.Context, j *jobState, engine n
 	var videoSize, audioSize int64
 	var videoBrowserUsed, audioBrowserUsed bool
 	dualUsed := false
-	_, dualAttempted := browserProvider.(browserDualTrackProvider)
-	captureStarted := time.Now()
-	videoSize, audioSize, dualUsed, err = s.captureAdaptivePair(ctx, j, engine, video, selection, videoPart, audioPart, queueIndex, budget, func(v, a int64) { s.updateProgress(j, queueIndex, v+a, progressTotal) }, browserProvider)
-	capturePhase += time.Since(captureStarted)
-	if ctx.Err() != nil {
-		return result, ctx.Err()
+	videoDone := false
+	audioDone := false
+	canBrowser := s.browserFactory != nil && !s.bandwidthLimited()
+	tryNative, checkErr := s.shouldTryNativeAdaptive(j, queueIndex, engine, selection.video, selection.audio, videoPart, audioPart)
+	if checkErr != nil {
+		return result, checkErr
 	}
-	if errors.Is(err, errStorage) {
-		return result, err
-	}
-	if errors.Is(err, errItemReservation) && browserProvider != nil {
-		log.Printf("browser pair exceeded its item reservation; trying verified native ranges job_id=%s item=%d", j.ID, queueIndex)
-		_ = browserProvider.Close()
-	}
-	if dualUsed {
-		videoBrowserUsed, audioBrowserUsed = true, true
-	}
-	if !dualUsed {
+	var nativeVideoErr, nativeAudioErr error
+	if tryNative {
 		captureStarted := time.Now()
-		rangeBrowserProvider := browserProvider
-		if dualAttempted {
-			// A dual browser capture has already spent its bounded playback attempt.
-			// Retry through native ranges now instead of replaying the same browser
-			// session serially for video and audio.
-			rangeBrowserProvider = nil
+		vSize, aSize, vErr, aErr := s.downloadNativeAdaptivePair(ctx, j, engine, video, selection.video, selection.audio, videoPart, audioPart, queueIndex, budget, canBrowser, func(v, a int64) {
+			if totalExpected > 0 {
+				s.updateProgress(j, queueIndex, v+a, progressTotal)
+			}
+		})
+		capturePhase += time.Since(captureStarted)
+		if ctx.Err() != nil {
+			return result, ctx.Err()
 		}
-		videoFormats := []*youtube.Format{selection.video}
-		for _, candidate := range browserWebMVideoCandidates(video, selection.video) {
-			if candidate != nil && candidate.ItagNo != selection.video.ItagNo {
-				videoFormats = append(videoFormats, candidate)
+		if errors.Is(vErr, errStorage) || errors.Is(aErr, errStorage) {
+			return result, errStorage
+		}
+		if vErr == nil {
+			videoSize, videoDone = vSize, true
+			downloaded = videoSize
+		} else {
+			nativeVideoErr = vErr
+		}
+		if aErr == nil {
+			audioSize, audioDone = aSize, true
+		} else {
+			nativeAudioErr = aErr
+		}
+		if !videoDone && (!canBrowser || !retryAudioWithBrowser(vErr)) {
+			if errors.Is(vErr, errRead) {
+				return fallback(vErr)
+			}
+			return result, vErr
+		}
+		if videoDone && !audioDone && (!canBrowser || !retryAudioWithBrowser(aErr)) {
+			if errors.Is(aErr, errRead) {
+				return fallback(aErr)
+			}
+			return result, aErr
+		}
+		if !videoDone && canBrowser && retryAudioWithBrowser(vErr) {
+			_ = os.Remove(videoPart)
+			if err := s.deleteDownloadPart(j, queueIndex, "video"); err != nil {
+				return result, errStorage
 			}
 		}
-		for formatIndex, videoFormat := range videoFormats {
-			if formatIndex > 0 {
-				// A partial representation cannot be resumed as another itag.
-				_ = os.Remove(videoPart)
-				if checkpointErr := s.deleteDownloadPart(j, queueIndex, "video"); checkpointErr != nil {
-					return result, errStorage
-				}
+		if !audioDone && canBrowser && retryAudioWithBrowser(aErr) {
+			_ = os.Remove(audioPart)
+			if err := s.deleteDownloadPart(j, queueIndex, "audio"); err != nil {
+				return result, errStorage
 			}
-			videoSize, videoBrowserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, videoFormat, videoPart, "video", queueIndex, budget, progress, rangeBrowserProvider)
-			if err == nil {
-				break
-			}
+		}
+	}
+
+	var browserProvider browserMediaProvider
+	if !videoDone || !audioDone {
+		browserProvider = s.acquireAdaptiveBrowser(ctx)
+		if browserProvider != nil {
+			defer browserProvider.Close()
+		}
+		_, dualAttempted := browserProvider.(browserDualTrackProvider)
+		if !videoDone && !audioDone && browserProvider != nil {
+			captureStarted := time.Now()
+			videoSize, audioSize, dualUsed, err = s.captureAdaptivePair(ctx, j, engine, video, selection, videoPart, audioPart, queueIndex, budget, func(v, a int64) { s.updateProgress(j, queueIndex, v+a, progressTotal) }, browserProvider)
+			capturePhase += time.Since(captureStarted)
 			if ctx.Err() != nil {
 				return result, ctx.Err()
 			}
-		}
-		capturePhase += time.Since(captureStarted)
-		if err != nil {
-			if errors.Is(err, errRead) {
-				return fallback(err)
+			if errors.Is(err, errStorage) {
+				return result, err
 			}
-			return result, err
-		}
-		downloaded = videoSize
-		if budget-videoSize <= 0 {
-			return result, errLimit
-		}
-		captureStarted = time.Now()
-		audioSize, audioBrowserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, selection.audio, audioPart, "audio", queueIndex, budget-videoSize, progress, rangeBrowserProvider)
-		capturePhase += time.Since(captureStarted)
-		if err != nil {
-			if errors.Is(err, errRead) {
-				return fallback(err)
+			if errors.Is(err, errItemReservation) && browserProvider != nil {
+				log.Printf("browser pair exceeded its item reservation; trying verified native ranges job_id=%s item=%d", j.ID, queueIndex)
+				_ = browserProvider.Close()
+				browserProvider = nil
 			}
-			return result, err
+			if dualUsed {
+				videoDone, audioDone = true, true
+				videoBrowserUsed, audioBrowserUsed = true, true
+			}
+		}
+		if !videoDone || !audioDone {
+			rangeBrowserProvider := browserProvider
+			if dualAttempted && !videoDone && !audioDone {
+				// A dual browser capture has already spent its bounded playback attempt.
+				// Retry through native ranges now instead of replaying the same browser
+				// session serially for video and audio.
+				rangeBrowserProvider = nil
+			}
+			if !videoDone {
+				captureStarted := time.Now()
+				videoFormats := []*youtube.Format{selection.video}
+				for _, candidate := range browserWebMVideoCandidates(video, selection.video) {
+					if candidate != nil && candidate.ItagNo != selection.video.ItagNo {
+						videoFormats = append(videoFormats, s.resolveRangeFormat(ctx, engine, video, candidate))
+					}
+				}
+				for formatIndex, videoFormat := range videoFormats {
+					if formatIndex > 0 {
+						// A partial representation cannot be resumed as another itag.
+						_ = os.Remove(videoPart)
+						if checkpointErr := s.deleteDownloadPart(j, queueIndex, "video"); checkpointErr != nil {
+							return result, errStorage
+						}
+					}
+					var policy []adaptiveRangePolicy
+					if formatIndex == 0 && nativeVideoErr != nil && rangeBrowserProvider != nil {
+						policy = []adaptiveRangePolicy{{nativeFailure: nativeVideoErr}}
+					}
+					videoSize, videoBrowserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, videoFormat, videoPart, "video", queueIndex, budget, progress, rangeBrowserProvider, policy...)
+					if err == nil {
+						videoDone = true
+						break
+					}
+					if ctx.Err() != nil {
+						return result, ctx.Err()
+					}
+				}
+				capturePhase += time.Since(captureStarted)
+				if err != nil {
+					if errors.Is(err, errRead) {
+						return fallback(err)
+					}
+					return result, err
+				}
+				downloaded = videoSize
+			}
+			if budget-videoSize <= 0 {
+				return result, errLimit
+			}
+			if !audioDone {
+				captureStarted := time.Now()
+				var policy []adaptiveRangePolicy
+				if nativeAudioErr != nil && rangeBrowserProvider != nil {
+					policy = []adaptiveRangePolicy{{nativeFailure: nativeAudioErr}}
+				}
+				audioSize, audioBrowserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, selection.audio, audioPart, "audio", queueIndex, budget-videoSize, progress, rangeBrowserProvider, policy...)
+				capturePhase += time.Since(captureStarted)
+				if err != nil {
+					if errors.Is(err, errRead) {
+						return fallback(err)
+					}
+					return result, err
+				}
+			}
 		}
 	}
 	if videoBrowserUsed || audioBrowserUsed {

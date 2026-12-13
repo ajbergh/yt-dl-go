@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kkdai/youtube/v2"
@@ -188,4 +189,154 @@ func (s *server) downloadAudioSource(ctx context.Context, j *jobState, engine na
 		log.Printf("audio acquisition browser=%t bytes=%d elapsed=%s error=%v", browserUsed, size, time.Since(started).Round(time.Millisecond), err)
 	}
 	return size, err
+}
+
+func (s *server) hasCheckpointMethod(j *jobState, itemIndex int, partKey, path, method string) (bool, error) {
+	if s.store == nil {
+		return false, nil
+	}
+	part, err := s.store.loadPart(j.ID, itemIndex, partKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errStorage
+	}
+	if part.Method != method || part.Path != path {
+		return false, nil
+	}
+	if method == "native-range" {
+		return part.CompletedBytes > 0, nil
+	}
+	return true, nil
+}
+
+// shouldTryNativeAdaptive reports whether an adaptive video/audio pair should
+// attempt fast parallel native HTTP ranges before lazily starting Chrome.
+func (s *server) shouldTryNativeAdaptive(j *jobState, itemIndex int, engine nativeClient, videoFormat, audioFormat *youtube.Format, videoPart, audioPart string) (bool, error) {
+	if videoFormat == nil || audioFormat == nil || videoFormat.URL == "" || audioFormat.URL == "" ||
+		videoFormat.ContentLength <= 0 || audioFormat.ContentLength <= 0 {
+		return false, nil
+	}
+	canBrowser := s.browserFactory != nil && !s.bandwidthLimited()
+	if !canBrowser {
+		return true, nil
+	}
+	for _, check := range []struct{ key, path string }{{"video", videoPart}, {"audio", audioPart}} {
+		if resumeBrowser, err := s.hasCheckpointMethod(j, itemIndex, check.key, check.path, "browser-sabr"); err != nil {
+			return false, err
+		} else if resumeBrowser {
+			return false, nil
+		}
+	}
+	now := time.Now()
+	videoResumeNative, err := s.hasCheckpointMethod(j, itemIndex, "video", videoPart, "native-range")
+	if err != nil {
+		return false, err
+	}
+	audioResumeNative, err := s.hasCheckpointMethod(j, itemIndex, "audio", audioPart, "native-range")
+	if err != nil {
+		return false, err
+	}
+	if !videoResumeNative && s.audioTransport.prefersBrowser(audioTransportKey(engine, videoFormat), now) {
+		return false, nil
+	}
+	if !audioResumeNative && s.audioTransport.prefersBrowser(audioTransportKey(engine, audioFormat), now) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (s *server) downloadNativeAdaptiveTrack(ctx context.Context, j *jobState, engine nativeClient, video *youtube.Video, format *youtube.Format, path, partKey string, itemIndex int, budget int64, canBrowser bool, progress func(int64)) (int64, error) {
+	nativeCtx := ctx
+	stopTimer := func() {}
+	var authorizationErr, rateLimitErr error
+	if canBrowser {
+		probeCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		timer := time.AfterFunc(audioNativeStartupTimeout, func() { cancel(errAudioNativeStartup) })
+		defer timer.Stop()
+		nativeCtx = probeCtx
+		stopTimer = func() { timer.Stop() }
+	}
+	size, _, err := s.downloadAdaptiveRanges(nativeCtx, j, engine, video, format, path, partKey, itemIndex, budget, func(written int64) {
+		if written > 0 {
+			stopTimer()
+		}
+		if progress != nil {
+			progress(written)
+		}
+	}, nil, adaptiveRangePolicy{
+		onNativeBytes:    func(int64) { stopTimer() },
+		onNativeProgress: func(int64) { stopTimer() },
+		onNativeFailure: func(failure error) {
+			if errors.Is(failure, errStreamAuthorization) {
+				authorizationErr = failure
+			}
+			if errors.Is(failure, errStreamRateLimited) {
+				rateLimitErr = failure
+				stopTimer()
+			}
+		},
+	})
+	stopTimer()
+	if ctx.Err() != nil {
+		return size, ctx.Err()
+	}
+	if errors.Is(context.Cause(nativeCtx), errAudioNativeStartup) {
+		if rateLimitErr != nil {
+			err = rateLimitErr
+		} else {
+			err = errAudioNativeStartup
+		}
+	}
+	cacheErr := err
+	if err != nil && authorizationErr != nil {
+		cacheErr = authorizationErr
+	}
+	s.audioTransport.record(audioTransportKey(engine, format), cacheErr, time.Now())
+	return size, err
+}
+
+// downloadNativeAdaptivePair downloads adaptive video and audio tracks
+// concurrently over native HTTP ranges before resorting to headless Chrome.
+func (s *server) downloadNativeAdaptivePair(ctx context.Context, j *jobState, engine nativeClient, video *youtube.Video, videoFormat, audioFormat *youtube.Format, videoPart, audioPart string, itemIndex int, budget int64, canBrowser bool, progress func(int64, int64)) (videoSize, audioSize int64, videoErr, audioErr error) {
+	if videoFormat.ContentLength <= 0 || audioFormat.ContentLength <= 0 {
+		return 0, 0, errLength, errLength
+	}
+	if videoFormat.ContentLength > budget || audioFormat.ContentLength > budget-videoFormat.ContentLength {
+		return 0, 0, errItemReservation, errItemReservation
+	}
+	pairCtx, cancelPair := context.WithCancel(ctx)
+	defer cancelPair()
+	var videoBytes, audioBytes atomic.Int64
+	report := func() {
+		if progress != nil {
+			progress(videoBytes.Load(), audioBytes.Load())
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		videoSize, videoErr = s.downloadNativeAdaptiveTrack(pairCtx, j, engine, video, videoFormat, videoPart, "video", itemIndex, videoFormat.ContentLength, canBrowser, func(n int64) {
+			videoBytes.Store(n)
+			report()
+		})
+		if videoErr != nil && (errors.Is(videoErr, errStorage) || errors.Is(videoErr, errLimit) || errors.Is(videoErr, errItemReservation) || errors.Is(videoErr, context.Canceled) || errors.Is(videoErr, context.DeadlineExceeded)) {
+			cancelPair()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		audioSize, audioErr = s.downloadNativeAdaptiveTrack(pairCtx, j, engine, video, audioFormat, audioPart, "audio", itemIndex, audioFormat.ContentLength, canBrowser, func(n int64) {
+			audioBytes.Store(n)
+			report()
+		})
+		if audioErr != nil && (errors.Is(audioErr, errStorage) || errors.Is(audioErr, errLimit) || errors.Is(audioErr, errItemReservation) || errors.Is(audioErr, context.Canceled) || errors.Is(audioErr, context.DeadlineExceeded)) {
+			cancelPair()
+		}
+	}()
+	wg.Wait()
+	return videoSize, audioSize, videoErr, audioErr
 }

@@ -14,8 +14,8 @@
 | `PERF-002` | 1 | Critical | Transport / Extractor | Reuse pooled HTTP transports (`rangeHTTPClient` + metadata), cache `visitorId`/`playerCache`, fix `X-Youtube-Client-Name`, make `/watch` HTML `PublishDate` optional | Done |
 | `PERF-003` | 1 | High | Native Ranges | Fix `200 OK` full-body handling on range requests & make `onSlow` format refresh non-blocking and resettable | Done |
 | `PERF-004` | 1 | Medium | URLs / Playlists | Align playlist ID regex (`2..200`), support `/embed/`, `/v/`, and `#fragment` URLs | Done |
-| `PERF-005` | 2 | Critical | Adaptive Video | Switch MP4/WebM adaptive video to native-first with lazy browser fallback + shared cooldown, and download video + audio in parallel | Pending |
-| `PERF-006` | 2 | Critical | Concurrency | Decouple/scale per-host HTTP & semaphore limits, raise `MaxConcurrentDownloads` ceiling (backend + UI), scale playlist worker pool | Pending |
+| `PERF-005` | 2 | Critical | Adaptive Video | Switch MP4/WebM adaptive video to native-first with lazy browser fallback + shared cooldown, and download video + audio in parallel | Done |
+| `PERF-006` | 2 | Critical | Concurrency | Decouple/scale per-host HTTP & semaphore limits, raise `MaxConcurrentDownloads` ceiling (backend + UI), scale playlist worker pool | Done |
 | `PERF-007` | 2 | High | Pipeline / Slots | Release video download slots before muxing/tagging, overlap video thumbnail fetch, deduplicate chapter MP3 thumbnails & sequentialize chapter encoders | Pending |
 | `PERF-008` | 2 | High | Muxing / Disk I/O | Interleave MP4 video/audio packets, preserve audio sample rate, buffer MP4/WebM muxer I/O, eliminate double `fsync` & optimize metadata tagging | Pending |
 | `PERF-009` | 2 | High | Browser / SABR | Batch SABR checkpoints instead of per-segment `fsync` + SQLite commit, avoid double CDP body fetch, unlock `browserPool.mu` during launch/teardown | Pending |
@@ -213,3 +213,4 @@
 
 - **2026-12-13:** Created review and implementation guide; baseline `go test -count=1 ./...` verified passing (`41.0s`).
 - **2026-12-13 (Phase 1):** Completed `PERF-001`–`PERF-004` (`decipher.go`, `client.go`, `player_cache.go`, `playlist.go`, `main.go`, `native.go`, `native_ranges.go`, `worker.go`, `server.go`) + added regression tests (`third_party/youtube/perf_fixes_test.go`, `perf_fixes_test.go`). Verified: `go test -count=1 ./...` passes in both modules.
+- **2026-12-13 (Phase 2A):** Completed `PERF-005`–`PERF-006` (`network.go`, `native_ranges.go`, `audio_transport.go`, `worker.go`, `server.go`, `src/pages/settings.tsx`, `browser_retry_test.go`, `perf_fixes_test.go`). Adaptive MP4/WebM now tries parallel native ranges first with lazy Chrome fallback & shared auth cooldown; per-host concurrency scaled to 24 and `MaxConcurrentDownloads` ceiling raised to 16. Verified: `go test -count=1 ./...` passes (`39.7s`).
