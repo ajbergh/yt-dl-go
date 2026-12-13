@@ -97,10 +97,13 @@ func (s *server) inspect(w http.ResponseWriter, r *http.Request) {
 		for _, option := range []struct {
 			value, label string
 			height       int
-		}{{"best", "Best available", 0}, {"2160", "Up to 2160p (4K)", 2160}, {"1440", "Up to 1440p", 1440}, {"1080", "Up to 1080p", 1080}, {"720", "Up to 720p", 720}, {"480", "Up to 480p", 480}} {
+		}{{"best", "Best available", 0}, {"4320", "Up to 4320p (8K)", 4320}, {"2160", "Up to 2160p (4K)", 2160}, {"1440", "Up to 1440p", 1440}, {"1080", "Up to 1080p", 1080}, {"720", "Up to 720p", 720}, {"480", "Up to 480p", 480}} {
 			if _, err := selectFormat(video, option.value); err == nil {
 				result.AvailableQuality = append(result.AvailableQuality, inspectedQuality{Value: option.value, Label: option.label, Height: option.height})
 			}
+		}
+		if len(result.AvailableQuality) == 0 && (video.HLSManifestURL != "" || video.DASHManifestURL != "") {
+			result.AvailableQuality = append(result.AvailableQuality, inspectedQuality{Value: "best", Label: "Best available", Height: 0})
 		}
 		if len(result.AvailableQuality) == 0 && !result.AudioOnlyAvailable {
 			fail(w, 422, "No supported MP4 or WebM video stream is available")

@@ -51,7 +51,7 @@ func hasContainerTags(metadata containerTagMetadata) bool {
 
 func supportsContainerMetadata(mimeType string) bool {
 	switch mimeType {
-	case "video/mp4", "audio/mp4", "video/webm", "audio/webm":
+	case "video/mp4", "audio/mp4", "video/webm", "audio/webm", "video/x-matroska":
 		return true
 	default:
 		return false
@@ -69,7 +69,7 @@ func rewriteContainerMetadata(ctx context.Context, j *jobState, file mediaFile, 
 	switch file.MimeType {
 	case "video/mp4", "audio/mp4":
 		return rewriteISOContainerFile(ctx, filepath.Join(j.dir, file.Name), metadata, maxBytes)
-	case "video/webm", "audio/webm":
+	case "video/webm", "audio/webm", "video/x-matroska":
 		return rewriteWebMContainerFile(ctx, filepath.Join(j.dir, file.Name), metadata, maxBytes)
 	default:
 		return file.Size, nil

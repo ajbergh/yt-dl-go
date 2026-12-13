@@ -42,6 +42,7 @@ export function queueItemKey({ job, item }: QueueRow): string {
 
 export const qualityLabels: Record<Quality, string> = {
   best: "Best available",
+  "4320": "Up to 4320p (8K)",
   "2160": "Up to 2160p (4K)",
   "1440": "Up to 1440p",
   "1080": "Up to 1080p",

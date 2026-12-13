@@ -500,8 +500,12 @@ func TestAdaptiveMP4WithoutProgressiveStream(t *testing.T) {
 		})
 	}
 	video.Formats = append(video.Formats[:3], video.Formats[4:]...)
-	if _, err := selectFormat(&video, "best"); !errors.Is(err, errCombined) {
-		t.Fatalf("selection without compatible AAC = %v, want %v", err, errCombined)
+	if _, err := selectFormatForStrategy(&video, "best", "compatibility"); !errors.Is(err, errCombined) {
+		t.Fatalf("compatibility selection without compatible AAC = %v, want %v", err, errCombined)
+	}
+	crossSel, err := selectFormat(&video, "best")
+	if err != nil || crossSel.kind != "video/x-matroska" || crossSel.video == nil || crossSel.video.ItagNo != 299 || crossSel.audio == nil || crossSel.audio.ItagNo != 251 {
+		t.Fatalf("cross-container MKV selection without AAC = %+v, err=%v", crossSel, err)
 	}
 }
 

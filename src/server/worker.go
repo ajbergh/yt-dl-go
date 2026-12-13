@@ -228,9 +228,33 @@ func browserWebMVideoCandidates(video *youtube.Video, selected *youtube.Format) 
 	return candidates
 }
 
+// formatQualityHeight returns the nominal resolution tier (short edge for
+// vertical/Shorts video, standard height for landscape) so a 1080x1920 Short
+// matches a 1080p quality ceiling instead of being downgraded.
+func formatQualityHeight(f *youtube.Format) int {
+	if f == nil {
+		return 0
+	}
+	if f.Width > 0 && f.Height > 0 && f.Width < f.Height {
+		return f.Width
+	}
+	return f.Height
+}
+
+func isAdaptiveEligible(f *youtube.Format) bool {
+	if f == nil {
+		return false
+	}
+	return (f.InitRange != nil && f.IndexRange != nil) || f.URL != "" || f.Cipher != ""
+}
+
 func betterVideoFormat(candidate, current *youtube.Format) bool {
-	return current == nil || candidate.Height > current.Height ||
-		(candidate.Height == current.Height && (candidate.FPS > current.FPS ||
+	if current == nil {
+		return true
+	}
+	ch, curh := formatQualityHeight(candidate), formatQualityHeight(current)
+	return ch > curh ||
+		(ch == curh && (candidate.FPS > current.FPS ||
 			(candidate.FPS == current.FPS && candidate.Bitrate > current.Bitrate)))
 }
 
@@ -238,8 +262,9 @@ func betterWebMVideoFormat(candidate, current *youtube.Format) bool {
 	if current == nil {
 		return true
 	}
-	if candidate.Height != current.Height {
-		return candidate.Height > current.Height
+	ch, curh := formatQualityHeight(candidate), formatQualityHeight(current)
+	if ch != curh {
+		return ch > curh
 	}
 	if candidate.FPS != current.FPS {
 		return candidate.FPS > current.FPS
@@ -332,13 +357,14 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 	for i := range video.Formats {
 		f := &video.Formats[i]
 		kind, codecs, ok := formatType(f)
-		if !ok || (kind != "video/mp4" && kind != "video/webm") || f.AudioChannels <= 0 || f.Height <= 0 || f.Width <= 0 || f.InitRange != nil || f.IndexRange != nil || (maxHeight > 0 && f.Height > maxHeight) {
+		qHeight := formatQualityHeight(f)
+		if !ok || (kind != "video/mp4" && kind != "video/webm") || f.AudioChannels <= 0 || f.Height <= 0 || f.Width <= 0 || f.InitRange != nil || f.IndexRange != nil || (maxHeight > 0 && qHeight > maxHeight) {
 			continue
 		}
 		if betterVideoFormat(f, progressive.video) {
 			progressive = streamSelection{video: f, kind: kind}
 		}
-		if kind == "video/mp4" && f.Height <= 360 && betterVideoFormat(f, progressiveFallback) {
+		if kind == "video/mp4" && qHeight <= 360 && betterVideoFormat(f, progressiveFallback) {
 			progressiveFallback = f
 		}
 		if kind == "video/mp4" {
@@ -365,7 +391,7 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 	for i := range video.Formats {
 		f := &video.Formats[i]
 		kind, codecs, ok := formatType(f)
-		if !ok || f.AudioChannels <= 0 || f.Height != 0 || f.InitRange == nil || f.IndexRange == nil {
+		if !ok || f.AudioChannels <= 0 || f.Height != 0 || !isAdaptiveEligible(f) {
 			continue
 		}
 		switch {
@@ -388,7 +414,8 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 		for i := range video.Formats {
 			f := &video.Formats[i]
 			kind, codecs, ok := formatType(f)
-			if !ok || kind != "video/mp4" || codecFamily(codecs) != "h264" || f.AudioChannels != 0 || f.Height <= 0 || f.Width <= 0 || f.InitRange == nil || f.IndexRange == nil || (maxHeight > 0 && f.Height > maxHeight) {
+			qHeight := formatQualityHeight(f)
+			if !ok || kind != "video/mp4" || codecFamily(codecs) != "h264" || f.AudioChannels != 0 || f.Height <= 0 || f.Width <= 0 || !isAdaptiveEligible(f) || (maxHeight > 0 && qHeight > maxHeight) {
 				continue
 			}
 			if betterVideoFormat(f, adaptiveMP4.video) {
@@ -407,7 +434,8 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 		for i := range video.Formats {
 			f := &video.Formats[i]
 			kind, codecs, ok := formatType(f)
-			if !ok || kind != "video/webm" || f.AudioChannels != 0 || f.Height <= 0 || f.Width <= 0 || f.InitRange == nil || f.IndexRange == nil || (maxHeight > 0 && f.Height > maxHeight) {
+			qHeight := formatQualityHeight(f)
+			if !ok || kind != "video/webm" || f.AudioChannels != 0 || f.Height <= 0 || f.Width <= 0 || !isAdaptiveEligible(f) || (maxHeight > 0 && qHeight > maxHeight) {
 				continue
 			}
 			family := codecFamily(codecs)
@@ -429,7 +457,46 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 			}
 		}
 	}
-	for _, selection := range []*streamSelection{&adaptiveWebM, &adaptiveVP9, &adaptiveAV1} {
+
+	// Support YouTube's primary AV1-in-MP4 streams (itags 394-402, 571, 694-702)
+	// as well as cross-container pairs (e.g. MP4 video + Opus audio or WebM video
+	// + AAC audio) via pure-Go Matroska (.mkv) remuxing.
+	bestAnyAudio := opusAudio
+	if bestAnyAudio == nil || (aacAudio != nil && betterAudioFormat(aacAudio, bestAnyAudio) && opusAudio == nil) {
+		bestAnyAudio = aacAudio
+	}
+	var adaptiveAV1MP4 streamSelection
+	var adaptiveCrossMKV streamSelection
+	if bestAnyAudio != nil {
+		for i := range video.Formats {
+			f := &video.Formats[i]
+			kind, codecs, ok := formatType(f)
+			qHeight := formatQualityHeight(f)
+			if !ok || (kind != "video/mp4" && kind != "video/webm") || f.AudioChannels != 0 || f.Height <= 0 || f.Width <= 0 || !isAdaptiveEligible(f) || (maxHeight > 0 && qHeight > maxHeight) {
+				continue
+			}
+			family := codecFamily(codecs)
+			if family != "h264" && family != "vp9" && family != "av1" {
+				continue
+			}
+			pairAudio := bestAnyAudio
+			if kind == "video/mp4" && aacAudio != nil {
+				pairAudio = aacAudio
+			} else if kind == "video/webm" && opusAudio != nil {
+				pairAudio = opusAudio
+			}
+			if kind == "video/mp4" && family == "av1" && betterVideoFormat(f, adaptiveAV1MP4.video) {
+				adaptiveAV1MP4 = streamSelection{video: f, audio: pairAudio, progressive: progressiveMP4, kind: "video/x-matroska"}
+			}
+			if betterWebMVideoFormat(f, adaptiveCrossMKV.video) {
+				adaptiveCrossMKV = streamSelection{video: f, audio: pairAudio, progressive: progressiveMP4, kind: "video/x-matroska"}
+			}
+		}
+	}
+	if adaptiveAV1MP4.video != nil && (adaptiveAV1.video == nil || betterVideoFormat(adaptiveAV1MP4.video, adaptiveAV1.video)) {
+		adaptiveAV1 = adaptiveAV1MP4
+	}
+	for _, selection := range []*streamSelection{&adaptiveWebM, &adaptiveVP9, &adaptiveAV1, &adaptiveAV1MP4, &adaptiveCrossMKV} {
 		if selection.video != nil {
 			selection.progressiveFallback = progressiveFallback
 		}
@@ -442,13 +509,19 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 	if adaptiveWebM.video != nil && (bestAutomatic.video == nil || betterVideoFormat(adaptiveWebM.video, bestAutomatic.video)) {
 		bestAutomatic = adaptiveWebM
 	}
+	if adaptiveAV1MP4.video != nil && (bestAutomatic.video == nil || formatQualityHeight(adaptiveAV1MP4.video) > formatQualityHeight(bestAutomatic.video)) {
+		bestAutomatic = adaptiveAV1MP4
+	}
 	if progressive.video != nil && (bestAutomatic.video == nil || !betterVideoFormat(bestAutomatic.video, progressive.video)) {
 		bestAutomatic = progressive
 	}
-	// Preserve existing selections, but allow a verified adaptive MP4 pair when
-	// no previously eligible representation exists.
+	// Preserve existing selections, but allow a verified adaptive MP4 or
+	// cross-container MKV pair when no previously eligible representation exists.
 	if bestAutomatic.video == nil && adaptiveMP4.video != nil {
 		bestAutomatic = adaptiveMP4
+	}
+	if bestAutomatic.video == nil && adaptiveCrossMKV.video != nil {
+		bestAutomatic = adaptiveCrossMKV
 	}
 	if bestAutomatic.video == nil {
 		if video.HLSManifestURL != "" || video.DASHManifestURL != "" {
@@ -501,27 +574,37 @@ func selectAudioFormat(video *youtube.Video) (*youtube.Format, string, error) {
 	if video == nil {
 		return nil, "", errMetadata
 	}
-	var selected *youtube.Format
-	var extension string
+	var preferredAAC, fallbackAAC, fallbackOpus *youtube.Format
 	for i := range video.Formats {
 		f := &video.Formats[i]
 		kind, codecs, ok := formatType(f)
-		if !ok || f.AudioChannels < 1 || f.AudioChannels > 2 || f.Height != 0 || f.Width != 0 || kind != "audio/mp4" ||
-			(f.AudioSampleRate != "44100" && f.AudioSampleRate != "48000") {
+		if !ok || f.AudioChannels < 1 || f.Height != 0 || f.Width != 0 {
 			continue
 		}
-		if !strings.Contains(codecs, "mp4a.40.2") {
-			continue
-		}
-		if betterAudioFormat(f, selected) {
-			selected = f
-			extension = "m4a"
+		if kind == "audio/mp4" && codecFamily(codecs) == "aac" {
+			if f.AudioChannels <= 2 && (f.AudioSampleRate == "44100" || f.AudioSampleRate == "48000") && strings.Contains(codecs, "mp4a.40.2") {
+				if betterAudioFormat(f, preferredAAC) {
+					preferredAAC = f
+				}
+			} else if betterAudioFormat(f, fallbackAAC) {
+				fallbackAAC = f
+			}
+		} else if kind == "audio/webm" && codecFamily(codecs) == "opus" {
+			if betterAudioFormat(f, fallbackOpus) {
+				fallbackOpus = f
+			}
 		}
 	}
-	if selected == nil {
-		return nil, "", errNoAudio
+	if preferredAAC != nil {
+		return preferredAAC, "m4a", nil
 	}
-	return selected, extension, nil
+	if fallbackAAC != nil {
+		return fallbackAAC, "m4a", nil
+	}
+	if fallbackOpus != nil {
+		return fallbackOpus, "webm", nil
+	}
+	return nil, "", errNoAudio
 }
 
 // start launches the bounded download scheduler and periodic retention pruning.
@@ -797,12 +880,12 @@ func estimatedItemBudget(j *jobState, video *youtube.Video, format *youtube.Form
 			return 0
 		}
 		kind, _, _ := formatType(selection.video)
-		if kind == "video/webm" {
+		if kind == "video/webm" || selection.kind == "video/x-matroska" {
 			if selection.audio.ContentLength <= 0 {
 				return 0
 			}
 			estimated = selection.video.ContentLength + selection.audio.ContentLength
-			// The muxer writes a new WebM container with clusters, cues, and seek
+			// The muxer writes a new WebM/MKV container with clusters, cues, and seek
 			// metadata, so its output can be larger than the two source tracks.
 			// Reserve bounded headroom instead of rejecting a valid final mux.
 			estimated += max(int64(1024*1024), estimated/20)
@@ -1203,12 +1286,17 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 	var selection streamSelection
 	var format *youtube.Format
 	var extension string
+	manifestFallback := false
 	if j.MediaType == "audio" {
 		format, extension, err = selectAudioFormat(video)
 	} else {
 		selection, err = selectFormatForStrategy(video, j.Quality, j.VideoStrategy)
 		if err == nil && selection.preferenceFallback != "" {
 			s.noteCodecPreferenceFallback(j, selection.preferenceFallback)
+		}
+		if errors.Is(err, errManifest) && (video.HLSManifestURL != "" || video.DASHManifestURL != "") {
+			manifestFallback = true
+			err = nil
 		}
 	}
 	if err != nil {
@@ -1244,6 +1332,10 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 			file, err = s.transferAudio(transferCtx, j, engine, video, format, extension, current, outputIndex, budget)
 			files = []mediaFile{file}
 		}
+	} else if manifestFallback {
+		var file mediaFile
+		file, err = s.transferManifest(transferCtx, j, video, current, outputIndex, budget)
+		files = []mediaFile{file}
 	} else {
 		var file mediaFile
 		file, err = s.transfer(transferCtx, j, engine, video, selection, current, outputIndex, budget)
@@ -1623,7 +1715,13 @@ func (s *server) transferOriginalAudio(ctx context.Context, j *jobState, engine 
 	if budget <= 0 || (format.ContentLength > 0 && format.ContentLength > budget) {
 		return result, errLimit
 	}
-	result = mediaFile{ID: randomID(16), Name: fmt.Sprintf("%06d-%s.m4a", outputIndex, video.ID), MimeType: "audio/mp4", MediaType: "audio", naming: formatNamingValues(format)}
+	ext := "m4a"
+	outMime := "audio/mp4"
+	if kind, _, ok := formatType(format); ok && kind == "audio/webm" {
+		ext = "webm"
+		outMime = "audio/webm"
+	}
+	result = mediaFile{ID: randomID(16), Name: fmt.Sprintf("%06d-%s.%s", outputIndex, video.ID, ext), MimeType: outMime, MediaType: "audio", naming: formatNamingValues(format)}
 	applyVideoMetadata(&result, video)
 	result.Category = j.Category
 	result.ManagedAvailable = true
@@ -1995,11 +2093,244 @@ func (s *server) transferProgressive(ctx context.Context, j *jobState, engine na
 }
 
 func (s *server) transferAdaptive(ctx context.Context, j *jobState, engine nativeClient, video *youtube.Video, selection streamSelection, queueIndex, outputIndex int, budget int64) (mediaFile, error) {
+	if selection.kind == "video/x-matroska" {
+		return s.transferAdaptiveMKV(ctx, j, engine, video, selection, queueIndex, outputIndex, budget)
+	}
 	kind, _, ok := formatType(selection.video)
 	if ok && kind == "video/webm" {
 		return s.transferAdaptiveWebM(ctx, j, engine, video, selection, queueIndex, outputIndex, budget)
 	}
 	return s.transferAdaptiveMP4(ctx, j, engine, video, selection, queueIndex, outputIndex, budget)
+}
+
+func (s *server) transferAdaptiveMKV(ctx context.Context, j *jobState, engine nativeClient, video *youtube.Video, selection streamSelection, queueIndex, outputIndex int, budget int64) (result mediaFile, err error) {
+	if selection.video == nil || selection.audio == nil || budget <= 0 {
+		return result, errLimit
+	}
+	result = mediaFile{
+		ID: randomID(16), Name: fmt.Sprintf("%06d-%s.mkv", outputIndex, video.ID),
+		Height: selection.video.Height, MimeType: "video/x-matroska", naming: formatNamingValues(selection.video),
+	}
+	applyVideoMetadata(&result, video)
+	defer func() {
+		if err != nil && result.ThumbnailLocalAvailable {
+			if thumbPath, pathErr := thumbnailPath(j, result); pathErr == nil {
+				_ = os.Remove(thumbPath)
+			}
+			result.ThumbnailLocalAvailable = false
+		}
+	}()
+	finishThumbnail := s.startAudioThumbnail(ctx, j, &result)
+	defer func() { finishThumbnail(err) }()
+	path := filepath.Join(j.dir, result.Name)
+	_ = os.Remove(path)
+	videoPart := path + ".video.part"
+	audioPart := path + ".audio.part"
+	outputPart := path + ".part"
+	finalized := false
+	defer func() {
+		if removeErr := os.Remove(outputPart); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && err == nil {
+			err = errStorage
+		}
+		if !s.keepPartial(j) {
+			for _, temporary := range []string{videoPart, audioPart} {
+				if removeErr := os.Remove(temporary); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && err == nil {
+					err = errStorage
+				}
+			}
+			for _, key := range []string{"video", "audio"} {
+				if deleteErr := s.deleteDownloadPart(j, queueIndex, key); deleteErr != nil && err == nil {
+					err = errStorage
+				}
+			}
+		}
+		if !finalized {
+			_ = os.Remove(path)
+		}
+	}()
+
+	selection.video = s.resolveRangeFormat(ctx, engine, video, selection.video)
+	selection.audio = s.resolveRangeFormat(ctx, engine, video, selection.audio)
+	videoKind, _, _ := formatType(selection.video)
+	audioKind, _, _ := formatType(selection.audio)
+
+	totalExpected := selection.video.ContentLength + selection.audio.ContentLength
+	progressTotal := int64(float64(totalExpected) * 100 / 90)
+	var downloaded int64
+	progress := func(current int64) {
+		if totalExpected <= 0 {
+			return
+		}
+		s.updateProgress(j, queueIndex, downloaded+current, progressTotal)
+	}
+	fallback := func(cause error) (mediaFile, error) {
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		if !adaptiveFallbackAllowed(j, selection) {
+			return result, cause
+		}
+		s.noteAdaptiveFallback(j)
+		return s.transferProgressive(ctx, j, engine, video, selection.progressiveFallback, "video/mp4", queueIndex, outputIndex, budget)
+	}
+
+	var videoSize, audioSize int64
+	var videoBrowserUsed, audioBrowserUsed bool
+	videoDone, audioDone := false, false
+	canBrowser := s.browserFactory != nil && !s.bandwidthLimited()
+	tryNative, checkErr := s.shouldTryNativeAdaptive(j, queueIndex, engine, selection.video, selection.audio, videoPart, audioPart)
+	if checkErr != nil {
+		return result, checkErr
+	}
+	var nativeVideoErr, nativeAudioErr error
+	if tryNative {
+		vSize, aSize, vErr, aErr := s.downloadNativeAdaptivePair(ctx, j, engine, video, selection.video, selection.audio, videoPart, audioPart, queueIndex, budget, canBrowser, func(v, a int64) {
+			if totalExpected > 0 {
+				s.updateProgress(j, queueIndex, v+a, progressTotal)
+			}
+		})
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		if errors.Is(vErr, errStorage) || errors.Is(aErr, errStorage) {
+			return result, errStorage
+		}
+		if vErr == nil {
+			videoSize, videoDone = vSize, true
+			downloaded = videoSize
+		} else {
+			nativeVideoErr = vErr
+		}
+		if aErr == nil {
+			audioSize, audioDone = aSize, true
+		} else {
+			nativeAudioErr = aErr
+		}
+		if !videoDone && (!canBrowser || !retryAudioWithBrowser(vErr)) {
+			if errors.Is(vErr, errRead) {
+				return fallback(vErr)
+			}
+			return result, vErr
+		}
+		if videoDone && !audioDone && (!canBrowser || !retryAudioWithBrowser(aErr)) {
+			if errors.Is(aErr, errRead) {
+				return fallback(aErr)
+			}
+			return result, aErr
+		}
+		if !videoDone && canBrowser && retryAudioWithBrowser(vErr) {
+			_ = os.Remove(videoPart)
+			if err := s.deleteDownloadPart(j, queueIndex, "video"); err != nil {
+				return result, errStorage
+			}
+		}
+		if !audioDone && canBrowser && retryAudioWithBrowser(aErr) {
+			_ = os.Remove(audioPart)
+			if err := s.deleteDownloadPart(j, queueIndex, "audio"); err != nil {
+				return result, errStorage
+			}
+		}
+	}
+
+	if !videoDone || !audioDone {
+		browserProvider := s.acquireAdaptiveBrowser(ctx)
+		if browserProvider != nil {
+			defer browserProvider.Close()
+		}
+		dualUsed := false
+		_, dualAttempted := browserProvider.(browserDualTrackProvider)
+		if !videoDone && !audioDone && browserProvider != nil {
+			videoSize, audioSize, dualUsed, err = s.captureAdaptivePair(ctx, j, engine, video, selection, videoPart, audioPart, queueIndex, budget, func(v, a int64) { s.updateProgress(j, queueIndex, v+a, progressTotal) }, browserProvider)
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+			if errors.Is(err, errStorage) {
+				return result, err
+			}
+			if errors.Is(err, errItemReservation) && browserProvider != nil {
+				_ = browserProvider.Close()
+				browserProvider = nil
+			}
+			if dualUsed {
+				videoDone, audioDone = true, true
+				videoBrowserUsed, audioBrowserUsed = true, true
+			}
+		}
+		if !videoDone || !audioDone {
+			rangeBrowserProvider := browserProvider
+			if dualAttempted && !videoDone && !audioDone {
+				rangeBrowserProvider = nil
+			}
+			if !videoDone {
+				var policy []adaptiveRangePolicy
+				if nativeVideoErr != nil && rangeBrowserProvider != nil {
+					policy = []adaptiveRangePolicy{{nativeFailure: nativeVideoErr}}
+				}
+				videoSize, videoBrowserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, selection.video, videoPart, "video", queueIndex, budget, progress, rangeBrowserProvider, policy...)
+				if err != nil {
+					if errors.Is(err, errRead) {
+						return fallback(err)
+					}
+					return result, err
+				}
+				downloaded = videoSize
+			}
+			if budget-videoSize <= 0 {
+				return result, errLimit
+			}
+			if !audioDone {
+				var policy []adaptiveRangePolicy
+				if nativeAudioErr != nil && rangeBrowserProvider != nil {
+					policy = []adaptiveRangePolicy{{nativeFailure: nativeAudioErr}}
+				}
+				audioSize, audioBrowserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, selection.audio, audioPart, "audio", queueIndex, budget-videoSize, progress, rangeBrowserProvider, policy...)
+				if err != nil {
+					if errors.Is(err, errRead) {
+						return fallback(err)
+					}
+					return result, err
+				}
+			}
+		}
+	}
+	if videoBrowserUsed || audioBrowserUsed {
+		s.noteBrowserAdaptive(j)
+	}
+	downloaded = videoSize + audioSize
+	s.setProcessing(j, queueIndex, true)
+	defer s.setProcessing(j, queueIndex, false)
+	if !s.beginConversion(ctx, j, queueIndex) {
+		return result, ctx.Err()
+	}
+	defer s.endConversion()
+	if err := muxMKVForDimensions(ctx, videoPart, audioPart, outputPart, videoKind, audioKind, selection.video.Width, selection.video.Height); err != nil {
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		return fallback(err)
+	}
+	info, err := os.Stat(outputPart)
+	if err != nil || info.Size() <= 0 {
+		return result, errLength
+	}
+	if info.Size() > budget {
+		return result, errItemReservation
+	}
+	if totalExpected > 0 {
+		s.updateProgress(j, queueIndex, progressTotal, progressTotal)
+	}
+	if durableRename(outputPart, path) != nil {
+		return result, errStorage
+	}
+	if err := s.deleteDownloadPart(j, queueIndex, "video"); err != nil {
+		return result, errStorage
+	}
+	if err := s.deleteDownloadPart(j, queueIndex, "audio"); err != nil {
+		return result, errStorage
+	}
+	result.Size = info.Size()
+	finalized = true
+	return result, nil
 }
 
 func (s *server) noteAdaptiveFallback(j *jobState) {

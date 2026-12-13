@@ -586,7 +586,10 @@ func TestInspectionPreferencesRetryAndRemoval(t *testing.T) {
 	if request(s, "POST", "/api/jobs", `{"url":"`+testVideo+`","quality":"best","mediaType":"audio","videoStrategy":"vp9","rightsConfirmed":true}`, nil).Code != 400 {
 		t.Fatal("video strategy was accepted for an audio-only job")
 	}
-	if request(s, "PUT", "/api/settings", `{"defaultQuality":"4320"}`, nil).Code != 400 {
+	if request(s, "PUT", "/api/settings", `{"defaultQuality":"4320"}`, nil).Code != 200 {
+		t.Fatal("8K quality preference 4320 was rejected")
+	}
+	if request(s, "PUT", "/api/settings", `{"defaultQuality":"9999"}`, nil).Code != 400 {
 		t.Fatal("unsupported quality preference was accepted")
 	}
 	if request(s, "PUT", "/api/settings", `{"storageMode":"unknown"}`, nil).Code != 400 {

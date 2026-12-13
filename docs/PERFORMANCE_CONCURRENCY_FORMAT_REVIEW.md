@@ -20,12 +20,12 @@
 | `PERF-008` | 2 | High | Muxing / Disk I/O | Interleave MP4 video/audio packets, preserve audio sample rate, buffer MP4/WebM muxer I/O, eliminate double `fsync` & optimize metadata tagging | Done |
 | `PERF-009` | 2 | High | Browser / SABR | Batch SABR checkpoints instead of per-segment `fsync` + SQLite commit, avoid double CDP body fetch, unlock `browserPool.mu` during launch/teardown | Done |
 | `PERF-010` | 2 | Medium | SQLite / SSE / Limiter | Enable `PRAGMA synchronous=NORMAL` in WAL, fix playlist progress clobbering (`99%`/`100%`), throttle/optimize SSE progress snapshots, fix `bandwidthLimiter` burst & spurious wake grants | Done |
-| `FMT-001` | 3 | High | Vertical / Shorts | Match quality ceiling on short edge (`min(Width, Height)`) / `QualityLabel` so 1080p vertical Shorts aren't downgraded | Pending |
-| `FMT-002` | 3 | High | AV1-in-MP4 | Support YouTube's primary AV1 `video/mp4` streams (`av01`, itags 394–402, 571, 694–702) in selection, muxing, and browser policy | Pending |
-| `FMT-003` | 3 | High | Cross-Container / MKV | Support cross-container pairing (H.264/VP9/AV1 + AAC/Opus) via Matroska (`.mkv`) muxing and allow adaptive streams without `InitRange`/`IndexRange` | Pending |
-| `FMT-004` | 3 | Medium | Audio Formats | Expand audio selection to support Opus (`audio/webm`), HE-AAC (`mp4a.40.5`), and multichannel AAC fallback | Pending |
-| `FMT-005` | 3 | Medium | 8K & Media Fidelity | Add `4320` (8K) quality ceiling option and preserve media metadata cleanly | Pending |
-| `FMT-006` | 3 | Medium | HLS / DASH Manifests | Support native HLS (M3U8) and DASH (MPD) manifest downloading for live/DVR/manifest-only videos | Pending |
+| `FMT-001` | 3 | High | Vertical / Shorts | Match quality ceiling on short edge (`min(Width, Height)`) / `QualityLabel` so 1080p vertical Shorts aren't downgraded | Done |
+| `FMT-002` | 3 | High | AV1-in-MP4 | Support YouTube's primary AV1 `video/mp4` streams (`av01`, itags 394–402, 571, 694–702) in selection, muxing, and browser policy | Done |
+| `FMT-003` | 3 | High | Cross-Container / MKV | Support cross-container pairing (H.264/VP9/AV1 + AAC/Opus) via Matroska (`.mkv`) muxing and allow adaptive streams without `InitRange`/`IndexRange` | Done |
+| `FMT-004` | 3 | Medium | Audio Formats | Expand audio selection to support Opus (`audio/webm`), HE-AAC (`mp4a.40.5`), and multichannel AAC fallback | Done |
+| `FMT-005` | 3 | Medium | 8K & Media Fidelity | Add `4320` (8K) quality ceiling option and preserve media metadata cleanly | Done |
+| `FMT-006` | 3 | Medium | HLS / DASH Manifests | Support native HLS (M3U8) and DASH (MPD) manifest downloading for live/DVR/manifest-only videos | Done |
 
 ---
 
@@ -215,3 +215,7 @@
 - **2026-12-13 (Phase 1):** Completed `PERF-001`–`PERF-004` (`decipher.go`, `client.go`, `player_cache.go`, `playlist.go`, `main.go`, `native.go`, `native_ranges.go`, `worker.go`, `server.go`) + added regression tests (`third_party/youtube/perf_fixes_test.go`, `perf_fixes_test.go`). Verified: `go test -count=1 ./...` passes in both modules.
 - **2026-12-13 (Phase 2A):** Completed `PERF-005`–`PERF-006` (`network.go`, `native_ranges.go`, `audio_transport.go`, `worker.go`, `server.go`, `src/pages/settings.tsx`, `browser_retry_test.go`, `perf_fixes_test.go`). Adaptive MP4/WebM now tries parallel native ranges first with lazy Chrome fallback & shared auth cooldown; per-host concurrency scaled to 24 and `MaxConcurrentDownloads` ceiling raised to 16. Verified: `go test -count=1 ./...` passes (`39.7s`).
 - **2026-12-13 (Phase 2B):** Completed `PERF-007`–`PERF-010` (`worker.go`, `webm_mux.go`, `container_metadata.go`, `thumbnail.go`, `conversion_queue.go`, `audio_chapters.go`, `sabr.go`, `sabr_checkpoint.go`, `store_sabr.go`, `browser_network_capture.go`, `browser_pool.go`, `store.go`, `bandwidth.go`, `server.go`, `perf_fixes_test.go`). Verified: `go test -count=1 ./...` passes (`33.1s`).
+- **2026-12-13 (Phase 3 & Final Validation):** Completed `FMT-001`–`FMT-006` (`mkv_mux.go`, `manifest.go`, `worker.go`, `download.go`, `output.go`, `container_metadata.go`, `browser_provider.go`, `server.go`, `bulk_actions.go`, `api_extra.go`, `native_ranges.go`, `native_test.go`, `server_test.go`, `perf_fixes_test.go`, `src/lib/downloader.ts`, `src/components/downloader/view-model.tsx`). Also fixed a multi-worker `200 OK` range-unsupported race in `native_ranges.go`. Verified:
+  - `src/server/third_party/youtube`: `go vet ./...` and `go test -count=1 ./...` pass (`0.19s`).
+  - `src/server`: `go vet ./...`, `go build .`, `go build -tags desktop .`, `go test -count=1 ./...` (`35.2s`), and 5× stress repeat on concurrency/MKV/manifest/SABR tests pass. (`go test -race` requires gcc/cgo which is not installed in this environment.)
+  - Frontend: `npm run check` (`tsc --noEmit`, `vite` production `build:check`, `eslint .` 0 errors, `node --test scripts/review-findings.test.mjs` 6/6) passes.

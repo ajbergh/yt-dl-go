@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -235,4 +237,214 @@ func TestBrowserPoolLaunchRespectsWaiterCancellationWithoutHoldingLock(t *testin
 		t.Fatalf("first Acquire failed: %v", err)
 	}
 	_ = pool.Close()
+}
+
+func TestVerticalShortsMatchesShortEdgeQualityCeiling(t *testing.T) {
+	video := fixtureVideo("dQw4w9WgXcQ")
+	video.Formats = youtube.FormatList{
+		{ItagNo: 18, MimeType: `video/mp4; codecs="avc1.42001E, mp4a.40.2"`, Width: 360, Height: 640, FPS: 30, AudioChannels: 2, ContentLength: 500},
+		{ItagNo: 137, MimeType: `video/mp4; codecs="avc1.640028"`, Width: 1080, Height: 1920, FPS: 30, Bitrate: 4_000_000, ContentLength: 5000, URL: "https://example.invalid/v1080"},
+		{ItagNo: 140, MimeType: `audio/mp4; codecs="mp4a.40.2"`, AudioChannels: 2, AudioSampleRate: "44100", Bitrate: 128_000, ContentLength: 1000, URL: "https://example.invalid/a140"},
+	}
+	sel, err := selectFormatForStrategy(video, "1080", "best")
+	if err != nil || sel.video == nil || sel.video.ItagNo != 137 || sel.video.Width != 1080 || sel.video.Height != 1920 {
+		t.Fatalf("expected 1080x1920 Short under 1080p ceiling, got sel=%+v err=%v", sel, err)
+	}
+	sel720, err := selectFormatForStrategy(video, "720", "best")
+	if err != nil || sel720.video == nil || sel720.video.ItagNo != 18 {
+		t.Fatalf("expected 360x640 Short under 720p ceiling, got sel=%+v err=%v", sel720, err)
+	}
+}
+
+func TestAV1InMP4AndCrossContainerMKVSelection(t *testing.T) {
+	video := fixtureVideo("dQw4w9WgXcQ")
+	video.Formats = youtube.FormatList{
+		{ItagNo: 401, MimeType: `video/mp4; codecs="av01.0.12M.08"`, Width: 3840, Height: 2160, FPS: 60, Bitrate: 12_000_000, ContentLength: 12000, URL: "https://example.invalid/av1"},
+		{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, AudioChannels: 2, Bitrate: 160_000, ContentLength: 1200, URL: "https://example.invalid/opus"},
+	}
+	sel, err := selectFormatForStrategy(video, "2160", "av1")
+	if err != nil || sel.video == nil || sel.video.ItagNo != 401 || sel.audio == nil || sel.audio.ItagNo != 251 || sel.kind != "video/x-matroska" {
+		t.Fatalf("AV1-in-MP4 selection failed: sel=%+v err=%v", sel, err)
+	}
+	if _, ok := playbackPolicy(sel.video); !ok {
+		t.Fatal("playbackPolicy rejected video/mp4 av01")
+	}
+
+	// Cross-container WebM VP9 + MP4 AAC (without InitRange/IndexRange, URL present).
+	cross := fixtureVideo("dQw4w9WgXcQ")
+	cross.Formats = youtube.FormatList{
+		{ItagNo: 248, MimeType: `video/webm; codecs="vp09.00.40.08"`, Width: 1920, Height: 1080, FPS: 30, Bitrate: 2_500_000, ContentLength: 4000, URL: "https://example.invalid/vp9"},
+		{ItagNo: 140, MimeType: `audio/mp4; codecs="mp4a.40.2"`, AudioChannels: 2, AudioSampleRate: "44100", Bitrate: 128_000, ContentLength: 1000, URL: "https://example.invalid/aac"},
+	}
+	crossSel, err := selectFormatForStrategy(cross, "best", "best")
+	if err != nil || crossSel.video == nil || crossSel.audio == nil || crossSel.kind != "video/x-matroska" {
+		t.Fatalf("cross-container MKV selection failed: sel=%+v err=%v", crossSel, err)
+	}
+}
+
+func TestSelectAudioFormatFallbackChain(t *testing.T) {
+	heAACOnly := fixtureVideo("dQw4w9WgXcQ")
+	heAACOnly.Formats = youtube.FormatList{
+		{ItagNo: 139, MimeType: `audio/mp4; codecs="mp4a.40.5"`, AudioChannels: 2, AudioSampleRate: "22050", Bitrate: 48_000, ContentLength: 500},
+	}
+	f, ext, err := selectAudioFormat(heAACOnly)
+	if err != nil || f.ItagNo != 139 || ext != "m4a" {
+		t.Fatalf("HE-AAC fallback failed: format=%+v ext=%q err=%v", f, ext, err)
+	}
+
+	opusOnly := fixtureVideo("dQw4w9WgXcQ")
+	opusOnly.Formats = youtube.FormatList{
+		{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, AudioChannels: 2, Bitrate: 160_000, ContentLength: 800},
+	}
+	f, ext, err = selectAudioFormat(opusOnly)
+	if err != nil || f.ItagNo != 251 || ext != "webm" {
+		t.Fatalf("Opus-only fallback failed: format=%+v ext=%q err=%v", f, ext, err)
+	}
+}
+
+func buildSyntheticAV1FragmentedMP4(t *testing.T, width, height uint16, framePayload []byte) []byte {
+	t.Helper()
+	ftyp := mustISOBox(t, "ftyp", append([]byte("iso5"), 0, 0, 0, 0, 'i', 's', 'o', '5'))
+	mdhdPayload := make([]byte, 24)
+	binary.BigEndian.PutUint32(mdhdPayload[12:16], 1000) // timescale=1000
+	mdhd := mustISOBox(t, "mdhd", mdhdPayload)
+
+	av1c := mustISOBox(t, "av1C", []byte{0x81, 0x04, 0x0c, 0x00})
+	av01Body := make([]byte, 78)
+	binary.BigEndian.PutUint16(av01Body[24:26], width)
+	binary.BigEndian.PutUint16(av01Body[26:28], height)
+	av01Body = append(av01Body, av1c...)
+	av01 := mustISOBox(t, "av01", av01Body)
+	stsdPayload := make([]byte, 8)
+	binary.BigEndian.PutUint32(stsdPayload[4:8], 1)
+	stsdPayload = append(stsdPayload, av01...)
+	stsd := mustISOBox(t, "stsd", stsdPayload)
+	stbl := mustISOBox(t, "stbl", stsd)
+	minf := mustISOBox(t, "minf", stbl)
+	mdia := mustISOBox(t, "mdia", append(mdhd, minf...))
+	trak := mustISOBox(t, "trak", mdia)
+	trexPayload := make([]byte, 24)
+	binary.BigEndian.PutUint32(trexPayload[4:8], 1)
+	binary.BigEndian.PutUint32(trexPayload[12:16], 33)
+	mvex := mustISOBox(t, "mvex", mustISOBox(t, "trex", trexPayload))
+	moov := mustISOBox(t, "moov", append(trak, mvex...))
+
+	tfhdPayload := make([]byte, 8)
+	binary.BigEndian.PutUint32(tfhdPayload[0:4], 0x020000) // default-base-is-moof
+	binary.BigEndian.PutUint32(tfhdPayload[4:8], 1)
+	tfhd := mustISOBox(t, "tfhd", tfhdPayload)
+	tfdtPayload := make([]byte, 8)
+	tfdt := mustISOBox(t, "tfdt", tfdtPayload)
+
+	// Build trun twice so data_offset points accurately to mdat payload.
+	buildMoof := func(dataOffset uint32) []byte {
+		trunPayload := make([]byte, 16)
+		binary.BigEndian.PutUint32(trunPayload[0:4], 0x000201) // data-offset + sample-size
+		binary.BigEndian.PutUint32(trunPayload[4:8], 1)        // 1 sample
+		binary.BigEndian.PutUint32(trunPayload[8:12], dataOffset)
+		binary.BigEndian.PutUint32(trunPayload[12:16], uint32(len(framePayload)))
+		trun := mustISOBox(t, "trun", trunPayload)
+		traf := mustISOBox(t, "traf", append(append(append([]byte(nil), tfhd...), tfdt...), trun...))
+		return mustISOBox(t, "moof", traf)
+	}
+	moof := buildMoof(0)
+	moof = buildMoof(uint32(len(moof) + 8))
+	mdat := mustISOBox(t, "mdat", framePayload)
+	out := append(append(append([]byte(nil), ftyp...), moov...), moof...)
+	return append(out, mdat...)
+}
+
+func TestMuxMKVFromAV1FragmentedMP4AndOpusWebM(t *testing.T) {
+	dir := t.TempDir()
+	videoPath := filepath.Join(dir, "video.mp4")
+	audioPath := filepath.Join(dir, "audio.webm")
+	outPath := filepath.Join(dir, "output.mkv")
+
+	av1Data := buildSyntheticAV1FragmentedMP4(t, 3840, 2160, []byte{0x12, 0x00, 0x0a, 0x0b})
+	if err := os.WriteFile(videoPath, av1Data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeWebMFixture(t, audioPath, webm.TrackEntry{
+		TrackNumber: 1, TrackUID: 2, TrackType: 2, CodecID: "A_OPUS",
+		CodecPrivate: []byte("OpusHead\x01\x02"), Audio: &webm.Audio{SamplingFrequency: 48000, Channels: 2},
+	}, []webMFrame{{data: []byte{0x01, 0x02}, keyframe: true, timestamp: 0}})
+
+	if err := muxMKVForDimensions(context.Background(), videoPath, audioPath, outPath, "video/mp4", "audio/webm", 3840, 2160); err != nil {
+		t.Fatalf("muxMKVForDimensions failed: %v", err)
+	}
+	docType, err := readMKVDocType(outPath)
+	if err != nil || docType != "matroska" {
+		t.Fatalf("MKV DocType = %q, err = %v", docType, err)
+	}
+	vTrack, err := readWebMTrackEntry(outPath, webMVideoTrackType)
+	if err != nil || vTrack.CodecID != "V_AV1" || vTrack.Video.PixelWidth != 3840 || vTrack.Video.PixelHeight != 2160 {
+		t.Fatalf("unexpected MKV video track: %+v err=%v", vTrack, err)
+	}
+	aTrack, err := readWebMTrackEntry(outPath, webMAudioTrackType)
+	if err != nil || aTrack.CodecID != "A_OPUS" {
+		t.Fatalf("unexpected MKV audio track: %+v err=%v", aTrack, err)
+	}
+}
+
+func TestDASHAndHLSManifestParsingAndTransfer(t *testing.T) {
+	dir := t.TempDir()
+	videoBytes := buildSyntheticAV1FragmentedMP4(t, 1280, 720, []byte{0x12, 0x00, 0x0a})
+	audioPath := filepath.Join(dir, "audio.webm")
+	writeWebMFixture(t, audioPath, webm.TrackEntry{
+		TrackNumber: 1, TrackUID: 2, TrackType: 2, CodecID: "A_OPUS",
+		CodecPrivate: []byte("OpusHead\x01\x02"), Audio: &webm.Audio{SamplingFrequency: 48000, Channels: 2},
+	}, []webMFrame{{data: []byte{0x01, 0x02}, keyframe: true, timestamp: 0}})
+	audioBytes, err := os.ReadFile(audioPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var fixtureURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/dash.mpd", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="static">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v720" codecs="av01.0.05M.08" width="1280" height="720" bandwidth="2000000">
+        <SegmentList>
+          <Initialization sourceURL="%s/v_init"/>
+          <SegmentURL media="%s/v_seg1"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/webm">
+      <Representation id="a251" codecs="opus" bandwidth="160000">
+        <BaseURL>%s/audio.webm</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`, fixtureURL, fixtureURL, fixtureURL)
+	})
+	mux.HandleFunc("/v_init", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(videoBytes[:len(videoBytes)/2]) })
+	mux.HandleFunc("/v_seg1", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(videoBytes[len(videoBytes)/2:]) })
+	mux.HandleFunc("/audio.webm", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(audioBytes) })
+	mux.HandleFunc("/live.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:2.0,\nseg1.ts\n"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	fixtureURL = srv.URL
+
+	s := &server{ctx: context.Background(), rangeHTTPClient: srv.Client()}
+	j := &jobState{Job: Job{ID: "dash-vod", Quality: "best", Status: "downloading"}, dir: t.TempDir(), itemProgress: map[int]*itemProgress{}}
+	video := &youtube.Video{ID: "abcdefghijk", Title: "DASH VOD", DASHManifestURL: srv.URL + "/dash.mpd"}
+	file, err := s.transferManifest(context.Background(), j, video, 1, 1, 10<<20)
+	if err != nil {
+		t.Fatalf("transferManifest DASH VOD failed: %v", err)
+	}
+	if file.MimeType != "video/x-matroska" || !strings.HasSuffix(file.Name, ".mkv") || file.Size <= 0 {
+		t.Fatalf("unexpected DASH output: %+v", file)
+	}
+
+	// Unbounded live HLS without #EXT-X-ENDLIST must cleanly return errManifest.
+	liveVideo := &youtube.Video{ID: "abcdefghijk", HLSManifestURL: srv.URL + "/live.m3u8"}
+	if _, err := s.transferManifest(context.Background(), j, liveVideo, 1, 1, 10<<20); err != errManifest {
+		t.Fatalf("expected errManifest for live HLS without ENDLIST, got %v", err)
+	}
 }

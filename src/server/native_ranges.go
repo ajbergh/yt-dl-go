@@ -205,7 +205,7 @@ func (s *server) readNativeRange(ctx context.Context, client *http.Client, profi
 			status:           response.StatusCode,
 			delay:            retryAfterDelay(response.Header.Get("Retry-After"), time.Now()),
 			expired:          sourceURLExpired(format.URL, time.Now()),
-			rangeUnsupported: response.StatusCode == http.StatusOK && chunk.start == 0 && chunk.end+1 < format.ContentLength,
+			rangeUnsupported: response.StatusCode == http.StatusOK && (chunk.start > 0 || chunk.end+1 < format.ContentLength),
 		}
 	}
 	reader := idleDeadlineReader{reader: response.Body, timeout: transferIdleTimeout, onIdle: func() { _ = response.Body.Close() }}

@@ -1046,6 +1046,8 @@ func playbackPolicy(format *youtube.Format) (playbackCodecPolicy, bool) {
 		return playbackCodecPolicy{unsupportedPattern: "(?:av01|av1)", av1Preference: "480"}, true
 	case kind == "video/webm" && family == "av1":
 		return playbackCodecPolicy{unsupportedPattern: "(?:vp09|vp9|vp8)"}, true
+	case kind == "video/mp4" && family == "av1":
+		return playbackCodecPolicy{unsupportedPattern: "(?:vp09|vp9|vp8|avc1)"}, true
 	case kind == "audio/webm" && family == "opus":
 		return playbackCodecPolicy{unsupportedPattern: "(?:mp4a|audio\\/mp4)"}, true
 	case kind == "audio/mp4" && family == "aac":

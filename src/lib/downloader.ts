@@ -3,7 +3,7 @@
  * browser UI uses its page origin, while desktop bootstrapping supplies a
  * private API origin/token. Address selection lives outside this client module.
  */
-export type Quality = "best" | "2160" | "1440" | "1080" | "720" | "480";
+export type Quality = "best" | "4320" | "2160" | "1440" | "1080" | "720" | "480";
 export type VideoStrategy = "best" | "compatibility" | "vp9" | "av1";
 export type JobStatus = "queued" | "downloading" | "processing" | "paused" | "completed" | "partial" | "failed" | "cancelled";
 export interface SubtitleFile {

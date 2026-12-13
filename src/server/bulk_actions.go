@@ -252,8 +252,8 @@ func (s *server) handleJobConfiguration(w http.ResponseWriter, r *http.Request, 
 	if request.Quality != nil {
 		updated.Quality = strings.TrimSpace(*request.Quality)
 	}
-	if updated.Quality != "best" && updated.Quality != "2160" && updated.Quality != "1440" && updated.Quality != "1080" && updated.Quality != "720" && updated.Quality != "480" {
-		fail(w, http.StatusBadRequest, "quality must be best, 2160, 1440, 1080, 720, or 480")
+	if updated.Quality != "best" && updated.Quality != "4320" && updated.Quality != "2160" && updated.Quality != "1440" && updated.Quality != "1080" && updated.Quality != "720" && updated.Quality != "480" {
+		fail(w, http.StatusBadRequest, "quality must be best, 4320, 2160, 1440, 1080, 720, or 480")
 		return
 	}
 	if request.VideoStrategy != nil {
