@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -81,9 +84,38 @@ func newYouTubeExtractor(timeout time.Duration) *youtubeExtractor {
 	return &youtubeExtractor{timeout: timeout}
 }
 
+var sharedProfileTransports = struct {
+	mu       sync.Mutex
+	proxyKey string
+	base     *http.Client
+}{}
+
+func pooledNativeHTTPClient(timeout time.Duration) *http.Client {
+	proxyKey := strings.TrimSpace(os.Getenv("HTTPS_PROXY"))
+	if proxyKey == "" {
+		proxyKey = strings.TrimSpace(os.Getenv("https_proxy"))
+	}
+	sharedProfileTransports.mu.Lock()
+	if sharedProfileTransports.base == nil || sharedProfileTransports.proxyKey != proxyKey {
+		if sharedProfileTransports.base != nil {
+			sharedProfileTransports.base.CloseIdleConnections()
+		}
+		sharedProfileTransports.base = nativeHTTPClient(0)
+		sharedProfileTransports.proxyKey = proxyKey
+	}
+	base := sharedProfileTransports.base
+	sharedProfileTransports.mu.Unlock()
+	return &http.Client{
+		Transport:     base.Transport,
+		CheckRedirect: base.CheckRedirect,
+		Timeout:       timeout,
+	}
+}
+
 func withYouTubeProfile[T any](profile youtubeClientProfile, timeout time.Duration, call func(*youtube.Client) (T, error)) (value T, err error) {
-	client := &youtube.Client{HTTPClient: nativeHTTPClient(timeout), MaxRoutines: 4, ChunkSize: 1024 * 1024}
-	client.HTTPClient.Transport = playerAssetTransport{base: client.HTTPClient.Transport, cache: sharedPlayerAssets, profile: profile.id}
+	httpClient := pooledNativeHTTPClient(timeout)
+	httpClient.Transport = playerAssetTransport{base: httpClient.Transport, cache: sharedPlayerAssets, profile: profile.id}
+	client := &youtube.Client{HTTPClient: httpClient, MaxRoutines: 4, ChunkSize: 1024 * 1024}
 	return withYouTubeProfileClient(profile, client, call)
 }
 

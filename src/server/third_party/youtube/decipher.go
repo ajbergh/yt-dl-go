@@ -74,7 +74,7 @@ func (c *Client) unThrottle(ctx context.Context, videoID string, urlString strin
 
 func (c *Client) decryptNParam(config playerConfig, query url.Values) (url.Values, error) {
 	// decrypt n-parameter
-	nSig := query.Get("v")
+	nSig := query.Get("n")
 	log := Logger.With("n", nSig)
 
 	if nSig != "" {
@@ -82,7 +82,7 @@ func (c *Client) decryptNParam(config playerConfig, query url.Values) (url.Value
 		if err != nil {
 			return nil, fmt.Errorf("unable to decode nSig: %w", err)
 		}
-		query.Set("v", nDecoded)
+		query.Set("n", nDecoded)
 		log = log.With("decoded", nDecoded)
 	}
 
@@ -169,17 +169,22 @@ func (config playerConfig) extraFunction(name string) (string, error) {
 	// find the beginning of the function
 	def := []byte(name + "=function(")
 	start := bytes.Index(config, def)
-	if start < 1 {
+	if start < 0 {
 		return "", fmt.Errorf("unable to extract n-function body: looking for '%s'", def)
 	}
 
 	// start after the first curly bracket
-	pos := start + bytes.IndexByte(config[start:], '{') + 1
+	openOffset := bytes.IndexByte(config[start:], '{')
+	if openOffset < 0 {
+		return "", fmt.Errorf("unable to find opening brace for n-function '%s'", name)
+	}
+	pos := start + openOffset + 1
 
 	var strChar byte
 
 	// find the bracket closing the function
-	for brackets := 1; brackets > 0; pos++ {
+	brackets := 1
+	for ; brackets > 0 && pos < len(config); pos++ {
 		b := config[pos]
 		switch b {
 		case '{':
@@ -191,7 +196,11 @@ func (config playerConfig) extraFunction(name string) (string, error) {
 				brackets--
 			}
 		case '`', '"', '\'':
-			if config[pos-1] == '\\' && config[pos-2] != '\\' {
+			backslashes := 0
+			for check := pos - 1; check >= start && config[check] == '\\'; check-- {
+				backslashes++
+			}
+			if backslashes%2 == 1 {
 				continue
 			}
 			if strChar == 0 {
@@ -200,6 +209,9 @@ func (config playerConfig) extraFunction(name string) (string, error) {
 				strChar = 0
 			}
 		}
+	}
+	if brackets != 0 {
+		return "", fmt.Errorf("unterminated n-function body for '%s'", name)
 	}
 
 	return string(config[start:pos]), nil

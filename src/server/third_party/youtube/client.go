@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -96,18 +97,16 @@ func (c *Client) videoFromID(ctx context.Context, id string) (*Video, error) {
 
 	// return early if all good
 	if err = v.parseVideoInfo(body); err == nil {
-		//We still need to get additional informations about the video from the HTML page
-		videoFromHtml := Video{ID: id}
-		html, err := c.httpGetBodyBytes(ctx, "https://www.youtube.com/watch?v="+id+"&bpctr=9999999999&has_verified=1")
-		if err != nil {
-			return nil, err
+		// Only fetch the HTML watch page when Innertube did not already return
+		// a publish date, and never fail an otherwise valid video over it.
+		if v.PublishDate.IsZero() {
+			if html, htmlErr := c.httpGetBodyBytes(ctx, "https://www.youtube.com/watch?v="+id+"&bpctr=9999999999&has_verified=1"); htmlErr == nil {
+				videoFromHtml := Video{ID: id}
+				if videoFromHtml.parseVideoPage(html) == nil && !videoFromHtml.PublishDate.IsZero() {
+					v.PublishDate = videoFromHtml.PublishDate
+				}
+			}
 		}
-
-		err = videoFromHtml.parseVideoPage(html)
-		if err != nil {
-			return nil, err
-		}
-		v.PublishDate = videoFromHtml.PublishDate
 
 		return &v, nil
 	}
@@ -617,6 +616,23 @@ func (c *Client) httpGetBodyBytes(ctx context.Context, url string) ([]byte, erro
 	return io.ReadAll(resp.Body)
 }
 
+func innertubeClientNameHeader(name string) string {
+	switch name {
+	case "WEB":
+		return "1"
+	case "ANDROID":
+		return "3"
+	case "IOS":
+		return "5"
+	case "ANDROID_VR":
+		return "28"
+	case "WEB_EMBEDDED_PLAYER":
+		return "56"
+	default:
+		return "3"
+	}
+}
+
 // httpPost does a HTTP POST request with a body, checks the response to be a 200 OK and returns it
 func (c *Client) httpPost(ctx context.Context, url string, body interface{}) (*http.Response, error) {
 	data, err := json.Marshal(body)
@@ -629,14 +645,14 @@ func (c *Client) httpPost(ctx context.Context, url string, body interface{}) (*h
 		return nil, err
 	}
 
-	req.Header.Set("X-Youtube-Client-Name", "3")
+	req.Header.Set("X-Youtube-Client-Name", innertubeClientNameHeader(c.client.Name))
 	req.Header.Set("X-Youtube-Client-Version", c.client.Version)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
-	if xgoogvisitorid, err := c.getVisitorId(); err != nil {
+	if xgoogvisitorid, err := c.getVisitorId(ctx); err != nil {
 		return nil, err
-	} else {
+	} else if xgoogvisitorid != "" {
 		req.Header.Set("x-goog-visitor-id", xgoogvisitorid)
 	}
 
@@ -655,19 +671,39 @@ func (c *Client) httpPost(ctx context.Context, url string, body interface{}) (*h
 
 var VisitorIdMaxAge = 10 * time.Hour
 
-func (c *Client) getVisitorId() (string, error) {
-	var err error
-	if c.visitorId.value == "" || time.Since(c.visitorId.updated) > VisitorIdMaxAge {
-		err = c.refreshVisitorId()
-	}
+var sharedVisitorID struct {
+	mu      sync.Mutex
+	value   string
+	updated time.Time
+}
 
+func (c *Client) getVisitorId(ctx context.Context) (string, error) {
+	if c.visitorId.value != "" && time.Since(c.visitorId.updated) <= VisitorIdMaxAge {
+		return c.visitorId.value, nil
+	}
+	sharedVisitorID.mu.Lock()
+	if sharedVisitorID.value != "" && time.Since(sharedVisitorID.updated) <= VisitorIdMaxAge {
+		c.visitorId.value = sharedVisitorID.value
+		c.visitorId.updated = sharedVisitorID.updated
+		sharedVisitorID.mu.Unlock()
+		return c.visitorId.value, nil
+	}
+	sharedVisitorID.mu.Unlock()
+
+	err := c.refreshVisitorId(ctx)
+	if err == nil && c.visitorId.value != "" {
+		sharedVisitorID.mu.Lock()
+		sharedVisitorID.value = c.visitorId.value
+		sharedVisitorID.updated = c.visitorId.updated
+		sharedVisitorID.mu.Unlock()
+	}
 	return c.visitorId.value, err
 }
 
-func (c *Client) refreshVisitorId() error {
+func (c *Client) refreshVisitorId(ctx context.Context) error {
 	const sep = "\nytcfg.set("
 
-	req, err := http.NewRequest(http.MethodGet, "https://www.youtube.com", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.youtube.com", nil)
 	if err != nil {
 		return err
 	}
@@ -683,7 +719,7 @@ func (c *Client) refreshVisitorId() error {
 	}
 	_, data1, found := strings.Cut(string(data), sep)
 	if !found {
-		return err
+		return nil
 	}
 	var value struct {
 		InnertubeContext struct {

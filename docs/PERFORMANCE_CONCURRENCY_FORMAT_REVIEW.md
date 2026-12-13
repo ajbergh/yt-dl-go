@@ -10,10 +10,10 @@
 
 | ID | Phase | Severity / Impact | Area | Summary | Status |
 | --- | --- | --- | --- | --- | --- |
-| `PERF-001` | 1 | Critical | Extractor / Decipher | Fix `decryptNParam` (`"v"` -> `"n"`) & bounds-check `extraFunction` | Pending |
-| `PERF-002` | 1 | Critical | Transport / Extractor | Reuse pooled HTTP transports (`rangeHTTPClient` + metadata), cache `visitorId`/`playerCache`, fix `X-Youtube-Client-Name`, make `/watch` HTML `PublishDate` optional | Pending |
-| `PERF-003` | 1 | High | Native Ranges | Fix `200 OK` full-body handling on range requests & make `onSlow` format refresh non-blocking and resettable | Pending |
-| `PERF-004` | 1 | Medium | URLs / Playlists | Align playlist ID regex (`2..200`), support `/embed/`, `/v/`, and `#fragment` URLs | Pending |
+| `PERF-001` | 1 | Critical | Extractor / Decipher | Fix `decryptNParam` (`"v"` -> `"n"`) & bounds-check `extraFunction` | Done |
+| `PERF-002` | 1 | Critical | Transport / Extractor | Reuse pooled HTTP transports (`rangeHTTPClient` + metadata), cache `visitorId`/`playerCache`, fix `X-Youtube-Client-Name`, make `/watch` HTML `PublishDate` optional | Done |
+| `PERF-003` | 1 | High | Native Ranges | Fix `200 OK` full-body handling on range requests & make `onSlow` format refresh non-blocking and resettable | Done |
+| `PERF-004` | 1 | Medium | URLs / Playlists | Align playlist ID regex (`2..200`), support `/embed/`, `/v/`, and `#fragment` URLs | Done |
 | `PERF-005` | 2 | Critical | Adaptive Video | Switch MP4/WebM adaptive video to native-first with lazy browser fallback + shared cooldown, and download video + audio in parallel | Pending |
 | `PERF-006` | 2 | Critical | Concurrency | Decouple/scale per-host HTTP & semaphore limits, raise `MaxConcurrentDownloads` ceiling (backend + UI), scale playlist worker pool | Pending |
 | `PERF-007` | 2 | High | Pipeline / Slots | Release video download slots before muxing/tagging, overlap video thumbnail fetch, deduplicate chapter MP3 thumbnails & sequentialize chapter encoders | Pending |
@@ -212,3 +212,4 @@
 ## Progress Log
 
 - **2026-12-13:** Created review and implementation guide; baseline `go test -count=1 ./...` verified passing (`41.0s`).
+- **2026-12-13 (Phase 1):** Completed `PERF-001`–`PERF-004` (`decipher.go`, `client.go`, `player_cache.go`, `playlist.go`, `main.go`, `native.go`, `native_ranges.go`, `worker.go`, `server.go`) + added regression tests (`third_party/youtube/perf_fixes_test.go`, `perf_fixes_test.go`). Verified: `go test -count=1 ./...` passes in both modules.

@@ -2537,9 +2537,9 @@ func adaptiveRangeRetryDelay(retry int) time.Duration {
 func validRangeResponse(response *http.Response, start, end, total int64) bool {
 	if response.StatusCode == http.StatusOK {
 		// Some servers ignore Range and return the entire source. Accept that
-		// only for the initial request, where byte zero still matches the
-		// requested offset; never append a full response at a resume offset.
-		return start == 0
+		// directly in the range worker only when the single chunk covers the
+		// whole file; multi-chunk 200 OK responses fall back to sequential streaming.
+		return start == 0 && (total <= 0 || end+1 == total)
 	}
 	if response.StatusCode != http.StatusPartialContent {
 		return false

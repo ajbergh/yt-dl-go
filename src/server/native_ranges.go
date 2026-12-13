@@ -24,9 +24,10 @@ var (
 )
 
 type nativeRangeFailure struct {
-	status  int
-	delay   time.Duration
-	expired bool
+	status           int
+	delay            time.Duration
+	expired          bool
+	rangeUnsupported bool
 }
 
 func (failure *nativeRangeFailure) Error() string {
@@ -197,7 +198,12 @@ func (s *server) readNativeRange(ctx context.Context, client *http.Client, profi
 	}
 	defer response.Body.Close()
 	if !validRangeResponse(response, chunk.start, chunk.end, format.ContentLength) {
-		return &nativeRangeFailure{status: response.StatusCode, delay: retryAfterDelay(response.Header.Get("Retry-After"), time.Now()), expired: sourceURLExpired(format.URL, time.Now())}
+		return &nativeRangeFailure{
+			status:           response.StatusCode,
+			delay:            retryAfterDelay(response.Header.Get("Retry-After"), time.Now()),
+			expired:          sourceURLExpired(format.URL, time.Now()),
+			rangeUnsupported: response.StatusCode == http.StatusOK && chunk.start == 0 && chunk.end+1 < format.ContentLength,
+		}
 	}
 	reader := idleDeadlineReader{reader: response.Body, timeout: transferIdleTimeout, onIdle: func() { _ = response.Body.Close() }}
 	// The range length is known and bounded. Avoid ReadAll's repeated growth
@@ -307,6 +313,8 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 		checkpointed = prefix
 		return nil
 	}
+	var slowWG sync.WaitGroup
+	defer slowWG.Wait()
 	slowChecked := false
 	for result := range results {
 		if result.err != nil {
@@ -334,7 +342,11 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 			}
 			if shouldRefreshSlowRange(result.end-result.start, result.elapsed, limit) {
 				slowChecked = true
-				onSlow()
+				slowWG.Add(1)
+				go func() {
+					defer slowWG.Done()
+					onSlow()
+				}()
 			}
 		}
 		if prefix-checkpointed >= nativeRangeConcurrency*chunkSize || prefix >= total {
@@ -357,6 +369,69 @@ type nativeRangeObserver struct {
 	bytesProgress func(int64)
 }
 
+func (s *server) downloadNativeSequential(ctx context.Context, client *http.Client, profile youtubeClientProfile, format *youtube.Format, file *os.File, checkpoint func(int64) error, observer nativeRangeObserver) (int64, error) {
+	parsed, err := url.Parse(format.URL)
+	if err != nil {
+		return 0, errRead
+	}
+	query := parsed.Query()
+	query.Del("range")
+	parsed.RawQuery = query.Encode()
+	release, err := acquireNativeHost(ctx, parsed.Host)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		return 0, errRead
+	}
+	request.Header.Set("User-Agent", profile.client.UserAgent)
+	request.Header.Set("Origin", profile.origin)
+	request.Header.Set("Sec-Fetch-Mode", "navigate")
+	request.Header.Set("Accept-Encoding", "identity")
+	response, err := client.Do(request)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, &nativeRangeFailure{}
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return 0, &nativeRangeFailure{
+			status:  response.StatusCode,
+			delay:   retryAfterDelay(response.Header.Get("Retry-After"), time.Now()),
+			expired: sourceURLExpired(format.URL, time.Now()),
+		}
+	}
+	if err := file.Truncate(0); err != nil {
+		return 0, errStorage
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return 0, errStorage
+	}
+	reader := nativeByteReader{
+		reader:   s.bandwidthReader(ctx, idleDeadlineReader{reader: response.Body, timeout: transferIdleTimeout, onIdle: func() { _ = response.Body.Close() }}),
+		progress: observer.bytesProgress,
+	}
+	written, err := copyStream(ctx, file, reader, format.ContentLength, format.ContentLength, func(n int64) {
+		if observer.progress != nil {
+			observer.progress(n)
+		}
+	})
+	if err != nil {
+		return written, err
+	}
+	if err := file.Sync(); err != nil {
+		return written, errStorage
+	}
+	if err := checkpoint(written); err != nil {
+		return written, err
+	}
+	return written, nil
+}
+
 func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeClient, videoID string, selected *youtube.Format, file *os.File, start int64, profileID string, checkpoint func(int64) error, observers ...nativeRangeObserver) (int64, error) {
 	var observer nativeRangeObserver
 	if len(observers) > 0 {
@@ -364,7 +439,7 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 	}
 	client := s.rangeHTTPClient
 	if client == nil {
-		client = nativeHTTPClient(0)
+		client = pooledNativeHTTPClient(0)
 	}
 	var formatLock sync.RWMutex
 	current := selected
@@ -378,19 +453,6 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 		current = format
 		formatLock.Unlock()
 	}
-	var onSlow func()
-	if engine != nil {
-		refreshedSlow := false
-		onSlow = func() {
-			if refreshedSlow {
-				return
-			}
-			refreshedSlow = true
-			if refreshed, refreshErr := s.refreshMatchingFormat(ctx, engine, videoID, selected, profileID); refreshErr == nil && nativeProfileID(engine) == profileID {
-				setFormat(refreshed)
-			}
-		}
-	}
 	attempt := 0
 	for start < selected.ContentLength {
 		if err := ctx.Err(); err != nil {
@@ -399,6 +461,18 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 		profile := youtubeClientProfile{id: "android", client: youtube.AndroidClient, origin: "https://youtube.com"}
 		if source, ok := engine.(interface{ RequestProfile() youtubeClientProfile }); ok {
 			profile = source.RequestProfile()
+		}
+		var onSlow func()
+		if engine != nil {
+			var refreshedSlow atomic.Bool
+			onSlow = func() {
+				if !refreshedSlow.CompareAndSwap(false, true) {
+					return
+				}
+				if refreshed, refreshErr := s.refreshMatchingFormat(ctx, engine, videoID, selected, profileID); refreshErr == nil && nativeProfileID(engine) == profileID {
+					setFormat(refreshed)
+				}
+			}
 		}
 		next, err := s.runNativeRangePipeline(ctx, client, profile, currentFormat, onSlow, file, start, selected.ContentLength, checkpoint, observer.progress, observer.bytesProgress)
 		if next > start {
@@ -421,6 +495,18 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 		}
 		var failure *nativeRangeFailure
 		errors.As(err, &failure)
+		if start == 0 && failure != nil && failure.rangeUnsupported {
+			written, seqErr := s.downloadNativeSequential(ctx, client, profile, currentFormat(), file, checkpoint, observer)
+			if seqErr == nil {
+				return written, nil
+			}
+			err = seqErr
+			failure = nil
+			errors.As(err, &failure)
+			if ctx.Err() != nil {
+				return written, ctx.Err()
+			}
+		}
 		if attempt+1 >= adaptiveRangeAttempts {
 			return start, err
 		}

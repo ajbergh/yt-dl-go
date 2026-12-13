@@ -539,7 +539,7 @@ var playlistID = regexp.MustCompile(`^[A-Za-z0-9_-]{2,200}$`)
 func canonicalURL(raw string) (string, string, error) {
 	bad := errors.New("use an HTTPS YouTube video, shorts, live, show, or playlist URL with valid IDs")
 	u, err := url.Parse(raw)
-	if err != nil || len(raw) > 2048 || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.RawPath != "" || u.Fragment != "" {
+	if err != nil || len(raw) > 2048 || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.RawPath != "" {
 		return "", "", bad
 	}
 	host := strings.ToLower(u.Host)
@@ -558,7 +558,7 @@ func canonicalURL(raw string) (string, string, error) {
 		id = parts[0]
 	case host != "youtu.be" && u.Path == "/watch":
 		id = q.Get("v")
-	case host != "youtu.be" && len(parts) == 2 && (parts[0] == "shorts" || parts[0] == "live"):
+	case host != "youtu.be" && len(parts) == 2 && (parts[0] == "shorts" || parts[0] == "live" || parts[0] == "embed" || parts[0] == "v"):
 		id = parts[1]
 	case show:
 		if !strings.HasPrefix(parts[1], "VL") {

@@ -292,11 +292,12 @@ func newServer(c config) (*server, error) {
 		cfg: c, settings: settings, jobs: map[string]*jobState{}, tickets: map[string]ticket{},
 		slots: make(chan struct{}, c.downloadSlots), scheduleChanged: make(chan struct{}),
 		ctx: ctx, stop: cancel,
-		store:          store,
-		bandwidth:      newBandwidthLimiter(settings.BandwidthLimitBytesPerSec),
-		events:         newEventBroker(),
-		engine:         newNativeClient(0),
-		browserFactory: browserPool.Acquire,
+		store:           store,
+		bandwidth:       newBandwidthLimiter(settings.BandwidthLimitBytesPerSec),
+		events:          newEventBroker(),
+		engine:          newNativeClient(0),
+		rangeHTTPClient: nativeHTTPClient(0),
+		browserFactory:  browserPool.Acquire,
 	}
 	// Browser E2E fixtures are compiled only with the e2e build tag. The normal
 	// production executable links a no-op implementation and therefore cannot
@@ -305,6 +306,9 @@ func newServer(c config) (*server, error) {
 	s.stop = func() {
 		cancel()
 		s.wg.Wait()
+		if s.rangeHTTPClient != nil {
+			s.rangeHTTPClient.CloseIdleConnections()
+		}
 		_ = browserPool.Close()
 		if s.persistenceWriter != nil {
 			s.persistenceWriter.close()
