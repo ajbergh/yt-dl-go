@@ -292,8 +292,7 @@ func stereoAACFormat(video *youtube.Video) *youtube.Format {
 	return selected
 }
 
-// selectFormat preserves the automatic P2.4 policy for callers that do not
-// need an explicit codec/container strategy.
+// selectFormat uses the automatic policy for callers without an explicit strategy.
 func selectFormat(video *youtube.Video, quality string) (streamSelection, error) {
 	return selectFormatForStrategy(video, quality, "best")
 }
@@ -437,10 +436,6 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 	}
 
 	var bestAutomatic streamSelection
-	// Preserve the P2.4 automatic MP4 invariant: adaptive H.264/AAC participates
-	// in automatic selection only when a progressive MP4 exists as the verified
-	// fallback. The explicit compatibility strategy may still attempt adaptive
-	// MP4 without that fallback because the user selected a strict MP4 policy.
 	if adaptiveMP4.video != nil && progressiveMP4 != nil {
 		bestAutomatic = adaptiveMP4
 	}
@@ -449,6 +444,11 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 	}
 	if progressive.video != nil && (bestAutomatic.video == nil || !betterVideoFormat(bestAutomatic.video, progressive.video)) {
 		bestAutomatic = progressive
+	}
+	// Preserve existing selections, but allow a verified adaptive MP4 pair when
+	// no previously eligible representation exists.
+	if bestAutomatic.video == nil && adaptiveMP4.video != nil {
+		bestAutomatic = adaptiveMP4
 	}
 	if bestAutomatic.video == nil {
 		if video.HLSManifestURL != "" || video.DASHManifestURL != "" {

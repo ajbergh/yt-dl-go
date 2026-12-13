@@ -386,9 +386,8 @@ func TestFormatSelection(t *testing.T) {
 		t.Fatalf("invalid strategy error = %v", err)
 	}
 
-	// Best quality preserves the P2.4 safety invariant that adaptive MP4 only
-	// participates in automatic selection when a progressive MP4 fallback is
-	// available. Explicit Compatibility MP4 may still choose the adaptive pair.
+	// Preserve an existing automatic choice, while allowing explicit
+	// compatibility to select adaptive MP4 without a progressive fallback.
 	noMP4Fallback := fixtureVideo("dQw4w9WgXcQ")
 	noMP4Fallback.Formats[0].MimeType = `video/webm; codecs="vp9, opus"`
 	noMP4Fallback.Formats = append(noMP4Fallback.Formats, h264, aac)
@@ -459,6 +458,50 @@ func TestFormatSelection(t *testing.T) {
 	video.HLSManifestURL, video.DASHManifestURL = "", "https://public.invalid/manifest"
 	if _, err := selectFormat(video, "best"); !errors.Is(err, errManifest) {
 		t.Fatal("DASH manifest source was accepted")
+	}
+}
+
+func TestAdaptiveMP4WithoutProgressiveStream(t *testing.T) {
+	var video youtube.Video
+	err := json.Unmarshal([]byte(`{"formats":[
+		{"itag":299,"mimeType":"video/mp4; codecs=\"avc1.64002a\"","height":1080,"width":1920,"fps":60,"contentLength":"403296934","initRange":{"start":"0","end":"1"},"indexRange":{"start":"2","end":"3"}},
+		{"itag":298,"mimeType":"video/mp4; codecs=\"avc1.640020\"","height":720,"width":1280,"fps":60,"contentLength":"194828755","initRange":{"start":"0","end":"1"},"indexRange":{"start":"2","end":"3"}},
+		{"itag":134,"mimeType":"video/mp4; codecs=\"avc1.4d401e\"","height":360,"width":640,"fps":30,"contentLength":"32840526","initRange":{"start":"0","end":"1"},"indexRange":{"start":"2","end":"3"}},
+		{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","audioChannels":2,"contentLength":"13934313","initRange":{"start":"0","end":"1"},"indexRange":{"start":"2","end":"3"}},
+		{"itag":251,"mimeType":"audio/webm; codecs=\"opus\"","audioChannels":2,"contentLength":"13647626","initRange":{"start":"0","end":"1"},"indexRange":{"start":"2","end":"3"}}
+	]}`), &video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		quality, strategy string
+		itag              int
+		fallback          string
+	}{
+		{"best", "best", 299, ""},
+		{"720", "best", 298, ""},
+		{"480", "best", 134, ""},
+		{"best", "compatibility", 299, ""},
+		{"best", "vp9", 299, "vp9"},
+		{"best", "av1", 299, "av1"},
+	} {
+		t.Run(tc.quality+"-"+tc.strategy, func(t *testing.T) {
+			selection, err := selectFormatForStrategy(&video, tc.quality, tc.strategy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if selection.video == nil || selection.video.ItagNo != tc.itag || selection.audio == nil || selection.audio.ItagNo != 140 ||
+				selection.progressive != nil || selection.progressiveFallback != nil || selection.preferenceFallback != tc.fallback {
+				t.Fatalf("unexpected selection: %+v", selection)
+			}
+			if adaptiveFallbackAllowed(&jobState{Job: Job{Allow360pFallback: true}}, selection) {
+				t.Fatal("enabled progressive fallback without a progressive stream")
+			}
+		})
+	}
+	video.Formats = append(video.Formats[:3], video.Formats[4:]...)
+	if _, err := selectFormat(&video, "best"); !errors.Is(err, errCombined) {
+		t.Fatalf("selection without compatible AAC = %v, want %v", err, errCombined)
 	}
 }
 
@@ -556,6 +599,16 @@ func TestAdaptiveMP4AudioPreservesReadFailureWhenProgressiveLengthIsUnknown(t *t
 	})
 	if !errors.Is(err, errRead) || calls != 1 {
 		t.Fatalf("original transport failure was replaced: calls=%d error=%v", calls, err)
+	}
+}
+
+func TestAdaptiveMP4AudioFailsWithoutFallback(t *testing.T) {
+	preferred := &youtube.Format{ItagNo: 140, ContentLength: 1000}
+	used, fallback, err := downloadAdaptiveMP4Audio(preferred, nil, func(*youtube.Format) error {
+		return errRead
+	})
+	if !errors.Is(err, errRead) || used != nil || fallback {
+		t.Fatalf("read failure without a fallback: format=%+v fallback=%t error=%v", used, fallback, err)
 	}
 }
 

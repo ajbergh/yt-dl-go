@@ -3,14 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/at-wat/ebml-go/webm"
 	"github.com/kkdai/youtube/v2"
@@ -25,6 +29,76 @@ type dualRetryFixture struct {
 func (p *dualRetryFixture) Close() error { p.closed = true; return nil }
 func (p *dualRetryFixture) CaptureTracks(_ context.Context, _ string, _ *youtube.Format, _ []*youtube.Format, _ *youtube.Format, video, audio string, _, _ int64, _ func(int64, int64)) (int64, int64, error) {
 	return p.capture(video, audio)
+}
+
+func TestAdaptiveOnlyMP4Job(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is required to generate and verify the MP4 fixture")
+	}
+	encoders, err := exec.Command(ffmpeg, "-hide_banner", "-encoders").CombinedOutput()
+	if err != nil {
+		t.Fatalf("list ffmpeg encoders: %v: %s", err, encoders)
+	}
+	if !strings.Contains(string(encoders), "libx264 ") {
+		t.Skip("ffmpeg libx264 encoder is required to generate the MP4 fixture")
+	}
+	videoPath := filepath.Join(t.TempDir(), "video.mp4")
+	cmd := exec.Command(ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=c=black:s=320x240:r=10", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", videoPath)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate video: %v: %s", err, output)
+	}
+	videoBytes, err := os.ReadFile(videoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audioBytes, err := os.ReadFile(filepath.Join("testdata", "audio", "silence.m4a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake := fixtureClient(0)
+	fake.videoFn = func(_ context.Context, id string) (*youtube.Video, error) {
+		video := fixtureVideo(id)
+		video.Duration = time.Second
+		video.Formats = nil
+		err := json.Unmarshal([]byte(fmt.Sprintf(`[
+			{"itag":299,"mimeType":"video/mp4; codecs=\"avc1.64002a\"","height":240,"width":320,"fps":10,"contentLength":"%d","initRange":{"start":"0","end":"1"},"indexRange":{"start":"2","end":"3"}},
+			{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","audioChannels":2,"audioSampleRate":"44100","contentLength":"%d","initRange":{"start":"0","end":"1"},"indexRange":{"start":"2","end":"3"}}
+		]`, len(videoBytes), len(audioBytes))), &video.Formats)
+		return video, err
+	}
+	s := testServer(t, fake, nil)
+	provider := &dualRetryFixture{capture: func(video, audio string) (int64, int64, error) {
+		if err := os.WriteFile(video, videoBytes, 0600); err != nil {
+			return 0, 0, err
+		}
+		if err := os.WriteFile(audio, audioBytes, 0600); err != nil {
+			return 0, 0, err
+		}
+		return int64(len(videoBytes)), int64(len(audioBytes)), nil
+	}}
+	s.browserFactory = func(context.Context) (browserMediaProvider, error) { return provider, nil }
+
+	response := request(s, "POST", "/api/inspect", `{"url":"`+testVideo+`"}`, nil)
+	var inspected inspection
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &inspected) != nil || len(inspected.AvailableQuality) == 0 {
+		t.Fatalf("adaptive-only inspection: %d %s", response.Code, response.Body.String())
+	}
+	job := createJob(t, s, testVideo)
+	completed := waitTerminal(t, s, job.ID)
+	if completed.Status != "completed" || len(completed.Files) != 1 {
+		t.Fatalf("adaptive-only job: status=%s error=%q failures=%v", completed.Status, completed.Error, completed.Failures)
+	}
+	file := completed.Files[0]
+	if file.Height != 240 || file.MimeType != "video/mp4" {
+		t.Fatalf("unexpected output: %+v", file)
+	}
+	path := liveMediaPath(t, s, job.ID, file)
+	assertLiveContainer(t, path, file.MimeType, file.Height, time.Second)
+	if output, err := exec.Command(ffmpeg, "-v", "error", "-nostdin", "-i", path, "-f", "null", "-").CombinedOutput(); err != nil || len(output) != 0 {
+		t.Fatalf("decode output: %v: %s", err, output)
+	}
 }
 
 func TestAdaptiveWebMRecoversWithFreshDualCapture(t *testing.T) {
