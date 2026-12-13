@@ -104,10 +104,6 @@ func replaceManagedFile(path string, maxBytes int64, rewrite func(*os.File, *os.
 		}
 		return 0, errStorage
 	}
-	if err := temporary.Sync(); err != nil {
-		_ = temporary.Close()
-		return 0, errStorage
-	}
 	outputInfo, err := temporary.Stat()
 	if err != nil || outputInfo.Size() <= 0 {
 		_ = temporary.Close()
@@ -417,6 +413,7 @@ func rewriteISOContainer(ctx context.Context, source *os.File, destination *os.F
 	if err != nil {
 		return errMux
 	}
+	copyBuf := make([]byte, 1<<20)
 	for _, box := range boxes {
 		if box.kind == "moov" {
 			continue
@@ -424,7 +421,7 @@ func rewriteISOContainer(ctx context.Context, source *os.File, destination *os.F
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := io.CopyN(destination, io.NewSectionReader(source, box.start, box.size), box.size); err != nil {
+		if _, err := io.CopyBuffer(destination, io.NewSectionReader(source, box.start, box.size), copyBuf); err != nil {
 			return err
 		}
 	}
@@ -868,15 +865,16 @@ func rewriteWebMContainer(ctx context.Context, source *os.File, destination *os.
 
 func copySection(ctx context.Context, destination io.Writer, source io.ReaderAt, offset, size int64) error {
 	reader := io.NewSectionReader(source, offset, size)
+	buf := make([]byte, 1<<20)
 	for size > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		chunk := int64(256 * 1024)
+		chunk := int64(len(buf))
 		if chunk > size {
 			chunk = size
 		}
-		written, err := io.CopyN(destination, reader, chunk)
+		written, err := io.CopyBuffer(destination, io.LimitReader(reader, chunk), buf)
 		size -= written
 		if err != nil {
 			return err

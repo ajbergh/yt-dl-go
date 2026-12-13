@@ -39,8 +39,8 @@ func (l *bandwidthLimiter) burstCapacityLocked() int64 {
 	if capacity < 1024 {
 		capacity = 1024
 	}
-	if capacity > 64*1024 {
-		capacity = 64 * 1024
+	if capacity > 1024*1024 {
+		capacity = 1024 * 1024
 	}
 	if capacity > l.limit {
 		capacity = l.limit
@@ -121,11 +121,19 @@ func (l *bandwidthLimiter) tryGrantLocked(waiter *bandwidthWaiter, requested int
 		return requested
 	}
 	l.refillLocked(now)
-	if len(l.queue) == 0 || l.queue[0] != waiter || l.tokens < 1 {
+	if len(l.queue) == 0 || l.queue[0] != waiter {
+		return 0
+	}
+	capacity := int(l.burstCapacityLocked())
+	minGrant := min(requested, min(capacity, 1024))
+	if minGrant < 1 {
+		minGrant = 1
+	}
+	if l.tokens < float64(minGrant) {
 		return 0
 	}
 	grant := requested
-	if capacity := int(l.burstCapacityLocked()); grant > capacity {
+	if grant > capacity {
 		grant = capacity
 	}
 	if available := int(l.tokens); grant > available {

@@ -27,6 +27,7 @@ type browserPool struct {
 	root        context.Context
 	rootClose   context.CancelFunc
 	allocClose  context.CancelFunc
+	launching   chan struct{}
 	idleTimer   *time.Timer
 	idleTimeout time.Duration
 	launch      browserPoolLauncher
@@ -49,25 +50,66 @@ func (p *browserPool) Acquire(ctx context.Context) (browserMediaProvider, error)
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.ctx.Err() != nil || ctx.Err() != nil {
-		return nil, errBrowserUnavailable
-	}
-	if p.idleTimer != nil {
-		p.idleTimer.Stop()
-		p.idleTimer = nil
-	}
-	// A crashed or disconnected browser can leave its root context cached.
-	// Never hand new downloads tabs backed by that dead process.
-	if p.root != nil && !browserSessionAlive(p.root) {
-		p.closeRootLocked()
-	}
-	if p.root == nil {
+	for {
+		p.mu.Lock()
+		if p.closed || p.ctx.Err() != nil || ctx.Err() != nil {
+			p.mu.Unlock()
+			return nil, errBrowserUnavailable
+		}
+		if p.idleTimer != nil {
+			p.idleTimer.Stop()
+			p.idleTimer = nil
+		}
+		// A crashed or disconnected browser can leave its root context cached.
+		// Never hand new downloads tabs backed by that dead process.
+		if p.root != nil && !browserSessionAlive(p.root) {
+			cleanup := p.detachRootLocked()
+			p.mu.Unlock()
+			cleanup()
+			continue
+		}
+		if p.root != nil {
+			leaseCtx, leaseCancel := p.newTab(p.root)
+			leasedRoot := p.root
+			p.active++
+			p.mu.Unlock()
+			stopCaller := context.AfterFunc(ctx, leaseCancel)
+			var releaseOnce sync.Once
+			release := func() {
+				releaseOnce.Do(func() {
+					stopCaller()
+					leaseCancel()
+					p.release(leasedRoot)
+				})
+			}
+			return &chromeBrowserProvider{ctx: leaseCtx, cancel: leaseCancel, release: release, reopen: p.Acquire}, nil
+		}
+		if p.launching != nil {
+			wait := p.launching
+			p.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, errBrowserUnavailable
+			case <-p.ctx.Done():
+				return nil, errBrowserUnavailable
+			}
+		}
+		launching := make(chan struct{})
+		p.launching = launching
+		launchParent := context.WithoutCancel(p.ctx)
+		p.mu.Unlock()
+
 		// The pool owns process shutdown. Job/server cancellation still stops
 		// leases, but must not kill the CDP connection before Browser.close.
-		root, rootClose, allocClose, err := p.launch(context.WithoutCancel(p.ctx))
+		root, rootClose, allocClose, err := p.launch(launchParent)
+
+		p.mu.Lock()
+		p.launching = nil
+		close(launching)
 		if err != nil {
+			p.mu.Unlock()
 			if rootClose != nil {
 				rootClose()
 			}
@@ -76,21 +118,14 @@ func (p *browserPool) Acquire(ctx context.Context) (browserMediaProvider, error)
 			}
 			return nil, errBrowserUnavailable
 		}
+		if p.closed || p.ctx.Err() != nil {
+			p.mu.Unlock()
+			closeBrowserRoot(root, rootClose, allocClose, 10*time.Second)
+			return nil, errBrowserUnavailable
+		}
 		p.root, p.rootClose, p.allocClose = root, rootClose, allocClose
+		p.mu.Unlock()
 	}
-	leaseCtx, leaseCancel := p.newTab(p.root)
-	leasedRoot := p.root
-	p.active++
-	stopCaller := context.AfterFunc(ctx, leaseCancel)
-	var releaseOnce sync.Once
-	release := func() {
-		releaseOnce.Do(func() {
-			stopCaller()
-			leaseCancel()
-			p.release(leasedRoot)
-		})
-	}
-	return &chromeBrowserProvider{ctx: leaseCtx, cancel: leaseCancel, release: release, reopen: p.Acquire}, nil
 }
 
 func browserSessionAlive(ctx context.Context) bool {
@@ -128,12 +163,13 @@ func (p *browserPool) release(leasedRoot context.Context) {
 			p.mu.Unlock()
 			return
 		}
-		p.closeRootLocked()
+		cleanup := p.detachRootLocked()
 		p.mu.Unlock()
+		cleanup()
 	})
 }
 
-func (p *browserPool) closeRootLocked() {
+func (p *browserPool) detachRootLocked() func() {
 	root := p.root
 	rootClose, allocClose := p.rootClose, p.allocClose
 	p.root, p.rootClose, p.allocClose = nil, nil, nil
@@ -142,7 +178,9 @@ func (p *browserPool) closeRootLocked() {
 		p.idleTimer.Stop()
 		p.idleTimer = nil
 	}
-	closeBrowserRoot(root, rootClose, allocClose, 10*time.Second)
+	return func() {
+		closeBrowserRoot(root, rootClose, allocClose, 10*time.Second)
+	}
 }
 
 func closeBrowserRoot(root context.Context, rootClose, allocClose context.CancelFunc, maximum time.Duration) {
@@ -179,7 +217,8 @@ func closeBrowserRoot(root context.Context, rootClose, allocClose context.Cancel
 func (p *browserPool) Close() error {
 	p.mu.Lock()
 	p.closed = true
-	p.closeRootLocked()
+	cleanup := p.detachRootLocked()
 	p.mu.Unlock()
+	cleanup()
 	return nil
 }

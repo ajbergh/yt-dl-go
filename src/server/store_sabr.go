@@ -66,12 +66,20 @@ func (s *jobStore) saveSABRCheckpoint(jobID string, item int, key string, part d
 	if err != nil {
 		return err
 	}
-	segment := state.Segments[len(state.Segments)-1]
-	_, err = tx.Exec(`INSERT INTO download_sabr_segments(job_id,item_index,part_key,sequence,start_byte,end_byte,duration_ms,hash) VALUES(?,?,?,?,?,?,?,?)
-	ON CONFLICT(job_id,item_index,part_key,sequence) DO UPDATE SET start_byte=excluded.start_byte,end_byte=excluded.end_byte,duration_ms=excluded.duration_ms,hash=excluded.hash`,
-		jobID, item, key, segment.Sequence, segment.Start, segment.End, segment.Duration, segment.Hash[:])
+	startIdx := state.PersistedFrom
+	if startIdx < 0 || startIdx >= len(state.Segments) {
+		startIdx = len(state.Segments) - 1
+	}
+	stmt, err := tx.Prepare(`INSERT INTO download_sabr_segments(job_id,item_index,part_key,sequence,start_byte,end_byte,duration_ms,hash) VALUES(?,?,?,?,?,?,?,?)
+	ON CONFLICT(job_id,item_index,part_key,sequence) DO UPDATE SET start_byte=excluded.start_byte,end_byte=excluded.end_byte,duration_ms=excluded.duration_ms,hash=excluded.hash`)
 	if err != nil {
 		return err
+	}
+	defer stmt.Close()
+	for _, segment := range state.Segments[startIdx:] {
+		if _, err = stmt.Exec(jobID, item, key, segment.Sequence, segment.Start, segment.End, segment.Duration, segment.Hash[:]); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

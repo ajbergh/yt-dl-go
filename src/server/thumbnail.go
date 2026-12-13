@@ -38,7 +38,7 @@ func fetchThumbnail(ctx context.Context, timeout time.Duration, rawURL, destinat
 	if timeout > 0 && timeout < thumbTimeout {
 		thumbTimeout = timeout
 	}
-	client := nativeHTTPClient(thumbTimeout)
+	client := pooledNativeHTTPClient(thumbTimeout)
 	baseRedirect := client.CheckRedirect
 	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
 		if safeInspectedThumbnailURL(r.URL.String()) == "" {
@@ -163,6 +163,39 @@ func (s *server) captureThumbnail(ctx context.Context, j *jobState, file *mediaF
 	}
 	file.ThumbnailMimeType = mimeType
 	file.ThumbnailLocalAvailable = true
+}
+
+// cloneLocalThumbnail copies an already-fetched local thumbnail onto another
+// file entry in the same job (e.g. chapter splits), avoiding repeated network
+// requests for identical artwork.
+func cloneLocalThumbnail(j *jobState, source mediaFile, dest *mediaFile) bool {
+	if j == nil || dest == nil || !source.ThumbnailLocalAvailable || !allowedThumbnailMime(source.ThumbnailMimeType) {
+		return false
+	}
+	srcPath, err := thumbnailPath(j, source)
+	if err != nil {
+		return false
+	}
+	dstPath, err := thumbnailPath(j, *dest)
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile(srcPath)
+	if err != nil || len(data) == 0 || int64(len(data)) > maxThumbnailBytes {
+		return false
+	}
+	part := dstPath + ".part"
+	_ = os.Remove(part)
+	if err := os.WriteFile(part, data, 0600); err != nil {
+		return false
+	}
+	if err := durableRename(part, dstPath); err != nil {
+		_ = os.Remove(part)
+		return false
+	}
+	dest.ThumbnailMimeType = source.ThumbnailMimeType
+	dest.ThumbnailLocalAvailable = true
+	return true
 }
 
 // Audio artwork and media acquisition are independent. Keep the worker's

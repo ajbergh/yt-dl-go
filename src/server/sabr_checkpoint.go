@@ -28,6 +28,7 @@ type sabrCheckpoint struct {
 	NextSequence, EndSegment    uint64
 	SequenceSet, Complete       bool
 	Segments                    []sabrSavedSegment `json:"-"`
+	PersistedFrom               int                `json:"-"`
 }
 type sabrCheckpointIO interface {
 	Load(string, *youtube.Format) (*sabrCheckpoint, error)
@@ -114,16 +115,29 @@ func (checkpoints *jobSABRCheckpoints) Discard(path string) error {
 }
 
 func (capture *sabrCapture) checkpointState() sabrCheckpoint {
-	return sabrCheckpoint{VideoID: capture.expectedVideoID, Itag: capture.selectedItag, Duration: capture.expectedDurationMs, Bytes: capture.totalWritten, Cumulative: capture.cumulativeMs, FormatDigest: capture.formatDigest, InitDigest: capture.initDigest, NextSequence: capture.nextSequence, EndSegment: capture.endSegment, SequenceSet: capture.sequenceSet, Complete: capture.complete, Segments: capture.savedSegments}
+	return sabrCheckpoint{
+		VideoID: capture.expectedVideoID, Itag: capture.selectedItag, Duration: capture.expectedDurationMs,
+		Bytes: capture.totalWritten, Cumulative: capture.cumulativeMs, FormatDigest: capture.formatDigest,
+		InitDigest: capture.initDigest, NextSequence: capture.nextSequence, EndSegment: capture.endSegment,
+		SequenceSet: capture.sequenceSet, Complete: capture.complete, Segments: capture.savedSegments,
+		PersistedFrom: capture.checkpointedSegments,
+	}
 }
 func (capture *sabrCapture) persistCheckpoint() error {
 	if capture.saveCheckpoint == nil {
+		capture.checkpointedSegments = len(capture.savedSegments)
+		capture.checkpointedBytes = capture.totalWritten
 		return nil
 	}
 	if err := capture.file.Sync(); err != nil {
 		return errStorage
 	}
-	return capture.saveCheckpoint(capture.checkpointState())
+	if err := capture.saveCheckpoint(capture.checkpointState()); err != nil {
+		return err
+	}
+	capture.checkpointedSegments = len(capture.savedSegments)
+	capture.checkpointedBytes = capture.totalWritten
+	return nil
 }
 func (capture *sabrCapture) restoreCheckpoint(state *sabrCheckpoint) error {
 	if state == nil {
@@ -202,6 +216,8 @@ func (capture *sabrCapture) restoreCheckpoint(state *sabrCheckpoint) error {
 		log.Printf("SABR checkpoint restored itag=%d bytes=%d duration_ms=%d complete=%t", state.Itag, state.Bytes, state.Cumulative, state.Complete)
 	}
 	capture.savedSegments = state.Segments
+	capture.checkpointedSegments = len(state.Segments)
+	capture.checkpointedBytes = state.Bytes
 	for _, segment := range state.Segments[1:] {
 		capture.written[uint64(segment.Sequence)] = segment.Hash
 	}

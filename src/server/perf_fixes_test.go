@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/at-wat/ebml-go/webm"
+	"github.com/chromedp/cdproto/network"
 	"github.com/kkdai/youtube/v2"
 )
 
@@ -168,4 +169,70 @@ func TestNativeHostConcurrencyExceedsFourAndMaxConcurrentDownloadsAllows16(t *te
 	if resp := request(s, "PUT", "/api/settings", `{"defaultQuality":"best","maxConcurrentDownloads":17}`, nil); resp.Code != 400 {
 		t.Fatalf("expected maxConcurrentDownloads=17 to be rejected, got %d", resp.Code)
 	}
+}
+
+func TestCompletedNetworkBodySkipsSecondCDPReadWhenStreamComplete(t *testing.T) {
+	provider := &chromeBrowserProvider{}
+	response := provider.registerNetworkResponse("media", 6)
+	response.setBuffered([]byte("abcdef"))
+	response.finish(nil)
+	readCalled := false
+	body, err := completedNetworkBody(context.Background(), response, func() (network.GetResponseBodyResult, error) {
+		readCalled = true
+		return network.GetResponseBodyResult{Body: []byte("abcdef")}, nil
+	})
+	if err != nil || !bytes.Equal(body, []byte("abcdef")) {
+		t.Fatalf("completedNetworkBody = %q, %v", body, err)
+	}
+	if readCalled {
+		t.Fatal("expected completedNetworkBody to reuse already-verified streamed body without second GetResponseBody call")
+	}
+}
+
+func TestBandwidthLimiterScalesBurstForHighRates(t *testing.T) {
+	limiter := newBandwidthLimiter(100 * 1024 * 1024) // 100 MiB/s
+	grant, err := limiter.acquire(context.Background(), 512*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant != 512*1024 {
+		t.Fatalf("high-rate grant = %d, want 524288 (should not be capped at 64 KiB)", grant)
+	}
+}
+
+func TestBrowserPoolLaunchRespectsWaiterCancellationWithoutHoldingLock(t *testing.T) {
+	started := make(chan struct{})
+	releaseLaunch := make(chan struct{})
+	pool := &browserPool{
+		ctx:         context.Background(),
+		idleTimeout: time.Minute,
+		launch: func(parent context.Context) (context.Context, context.CancelFunc, context.CancelFunc, error) {
+			close(started)
+			<-releaseLaunch
+			c, cancel := context.WithCancel(parent)
+			return c, cancel, func() {}, nil
+		},
+		newTab: func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithCancel(parent)
+		},
+	}
+	doneFirst := make(chan error, 1)
+	go func() {
+		p, err := pool.Acquire(context.Background())
+		if p != nil {
+			_ = p.Close()
+		}
+		doneFirst <- err
+	}()
+	<-started
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelWait()
+	if _, err := pool.Acquire(waitCtx); err == nil {
+		t.Fatal("expected second waiter with short timeout to cancel while first launch is running")
+	}
+	close(releaseLaunch)
+	if err := <-doneFirst; err != nil {
+		t.Fatalf("first Acquire failed: %v", err)
+	}
+	_ = pool.Close()
 }

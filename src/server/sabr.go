@@ -30,6 +30,9 @@ const (
 	// Keep a generous count guard for long media with many small multiplexed
 	// UMP parts; the independent byte limits still bound payload memory.
 	maxSABRParts = 100000
+	// Batch intermediate SABR fsync+SQLite checkpoints to avoid per-segment disk
+	// stalls while still persisting at response boundaries, init, and completion.
+	sabrCheckpointIntervalBytes = 4 * 1024 * 1024
 )
 
 var (
@@ -67,9 +70,11 @@ type sabrCapture struct {
 	totalWritten      int64
 	complete          bool
 	trace             bool
-	savedSegments     []sabrSavedSegment
-	saveCheckpoint    func(sabrCheckpoint) error
-	restored          bool
+	savedSegments        []sabrSavedSegment
+	checkpointedSegments int
+	checkpointedBytes    int64
+	saveCheckpoint       func(sabrCheckpoint) error
+	restored             bool
 	repairPending     bool
 	repairThrough     uint64
 	sawRequestedMedia bool
@@ -248,6 +253,17 @@ func (set *sabrCaptureSet) consumeParsed(parse func(func(uint64, []byte) error) 
 	}
 	for _, capture := range set.captures {
 		capture.mu.Lock()
+		var checkpointErr error
+		if len(capture.savedSegments) > capture.checkpointedSegments {
+			checkpointErr = capture.persistCheckpoint()
+		}
+		capture.mu.Unlock()
+		if checkpointErr != nil {
+			return checkpointErr
+		}
+	}
+	for _, capture := range set.captures {
+		capture.mu.Lock()
 		complete := capture.complete
 		capture.mu.Unlock()
 		if !complete {
@@ -348,7 +364,13 @@ func (capture *sabrCapture) consumeParsed(parse func(func(uint64, []byte) error)
 		return nil
 	}
 	capture.acceptSelected = capture.formatVerified
-	return parse(capture.consumePart)
+	if err := parse(capture.consumePart); err != nil {
+		return err
+	}
+	if len(capture.savedSegments) > capture.checkpointedSegments {
+		return capture.persistCheckpoint()
+	}
+	return nil
 }
 
 func (capture *sabrCapture) consumePart(partType uint64, payload []byte) error {
@@ -564,8 +586,10 @@ func (capture *sabrCapture) flushReady() error {
 			capture.succeed()
 			return nil
 		}
-		if err := capture.persistCheckpoint(); err != nil {
-			return err
+		if capture.totalWritten-capture.checkpointedBytes >= sabrCheckpointIntervalBytes {
+			if err := capture.persistCheckpoint(); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -596,6 +620,8 @@ func (capture *sabrCapture) resetShortCandidate() error {
 	capture.cumulativeMs = 0
 	capture.totalWritten = 0
 	capture.savedSegments = nil
+	capture.checkpointedSegments = 0
+	capture.checkpointedBytes = 0
 	capture.repairPending = false
 	capture.repairThrough = 0
 	capture.sawRequestedMedia = false

@@ -1136,8 +1136,9 @@ func (s *server) updateProgress(j *jobState, index int, downloaded, total int64)
 	}
 	s.refreshQueueItemLocked(j, index)
 	s.refreshProgressLocked(j)
-	if item.eventAt.IsZero() || now.Sub(item.eventAt) >= 200*time.Millisecond || (total > 0 && downloaded >= total) {
+	if j.progressEventAt.IsZero() || now.Sub(j.progressEventAt) >= 200*time.Millisecond || (total > 0 && downloaded >= total) {
 		item.eventAt = now
+		j.progressEventAt = now
 		s.publishJobEventLocked("job-progress", j)
 	}
 }
@@ -1284,7 +1285,9 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 			applyVideoMetadata(file, video)
 			file.Category = j.Category
 			file.ManagedAvailable = true
-			s.captureThumbnail(ctx, j, file)
+			if !file.ThumbnailLocalAvailable {
+				s.captureThumbnail(ctx, j, file)
+			}
 		} else if !video.PublishDate.IsZero() && file.PublishDate == "" {
 			file.PublishDate = video.PublishDate.UTC().Format("2006-01-02")
 		}
@@ -1348,8 +1351,12 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 	setItemFiles(j, current, files)
 	s.rebuildFilesLocked(j)
 	s.refreshQueueItemLocked(j, current)
-	progress := 100.0
-	j.Progress = &progress
+	if j.TotalCount == nil || j.CompletedCount >= *j.TotalCount {
+		progress := 100.0
+		j.Progress = &progress
+	} else {
+		s.refreshProgressLocked(j)
+	}
 	s.persistJobLocked(j)
 	s.publishJobEventLocked("job-file-finalized", j)
 	s.mu.Unlock()
@@ -1389,7 +1396,11 @@ func (s *server) reuseLibraryAudio(ctx context.Context, j *jobState, existing me
 	setItemFiles(j, current, []mediaFile{file})
 	s.rebuildFilesLocked(j)
 	s.refreshQueueItemLocked(j, current)
-	j.Progress = floatPointer(100)
+	if j.TotalCount == nil || j.CompletedCount >= *j.TotalCount {
+		j.Progress = floatPointer(100)
+	} else {
+		s.refreshProgressLocked(j)
+	}
 	s.persistJobLocked(j)
 	s.publishJobEventLocked("job-file-finalized", j)
 	s.mu.Unlock()
@@ -1555,7 +1566,9 @@ func (s *server) transferAudio(ctx context.Context, j *jobState, engine nativeCl
 		return result, errStorage
 	}
 	s.mu.Lock()
-	j.Progress = floatPointer(99)
+	if j.TotalCount == nil || *j.TotalCount <= 1 {
+		j.Progress = floatPointer(99)
+	}
 	s.persistJobLocked(j)
 	s.mu.Unlock()
 	source, openErr := os.Open(sourcePath)
@@ -1843,6 +1856,17 @@ func (s *server) transferProgressive(ctx context.Context, j *jobState, engine na
 		return result, errLimit
 	}
 	result = mediaFile{ID: randomID(16), Name: fmt.Sprintf("%06d-%s.%s", outputIndex, video.ID, strings.TrimPrefix(kind, "video/")), Height: format.Height, MimeType: kind, naming: formatNamingValues(format)}
+	applyVideoMetadata(&result, video)
+	defer func() {
+		if err != nil && result.ThumbnailLocalAvailable {
+			if thumbPath, pathErr := thumbnailPath(j, result); pathErr == nil {
+				_ = os.Remove(thumbPath)
+			}
+			result.ThumbnailLocalAvailable = false
+		}
+	}()
+	finishThumbnail := s.startAudioThumbnail(ctx, j, &result)
+	defer func() { finishThumbnail(err) }()
 	path := filepath.Join(j.dir, result.Name)
 	part := path + ".part"
 	rangeFormat := s.resolveRangeFormat(ctx, engine, video, format)
@@ -2156,6 +2180,17 @@ func (s *server) transferAdaptiveMP4(ctx context.Context, j *jobState, engine na
 		ID: randomID(16), Name: fmt.Sprintf("%06d-%s.mp4", outputIndex, video.ID),
 		Height: selection.video.Height, MimeType: "video/mp4", naming: formatNamingValues(selection.video),
 	}
+	applyVideoMetadata(&result, video)
+	defer func() {
+		if err != nil && result.ThumbnailLocalAvailable {
+			if thumbPath, pathErr := thumbnailPath(j, result); pathErr == nil {
+				_ = os.Remove(thumbPath)
+			}
+			result.ThumbnailLocalAvailable = false
+		}
+	}()
+	finishThumbnail := s.startAudioThumbnail(ctx, j, &result)
+	defer func() { finishThumbnail(err) }()
 	path := filepath.Join(j.dir, result.Name)
 	_ = os.Remove(path)
 	videoPart := path + ".video.part"
@@ -2400,6 +2435,12 @@ func (s *server) transferAdaptiveMP4(ctx context.Context, j *jobState, engine na
 		}
 	}
 	downloaded += audioSize
+	s.setProcessing(j, queueIndex, true)
+	defer s.setProcessing(j, queueIndex, false)
+	if !s.beginConversion(ctx, j, queueIndex) {
+		return result, ctx.Err()
+	}
+	defer s.endConversion()
 	if err := muxMP4(ctx, videoPart, audioPart, outputPart, selection.video, actualAudio); err != nil {
 		if errors.Is(err, errStorage) {
 			s.recordPersistenceFailure("finalize MP4 output", j.ID, err)
@@ -2445,6 +2486,17 @@ func (s *server) transferAdaptiveWebM(ctx context.Context, j *jobState, engine n
 		ID: randomID(16), Name: fmt.Sprintf("%06d-%s.webm", outputIndex, video.ID),
 		Height: selection.video.Height, MimeType: "video/webm", naming: formatNamingValues(selection.video),
 	}
+	applyVideoMetadata(&result, video)
+	defer func() {
+		if err != nil && result.ThumbnailLocalAvailable {
+			if thumbPath, pathErr := thumbnailPath(j, result); pathErr == nil {
+				_ = os.Remove(thumbPath)
+			}
+			result.ThumbnailLocalAvailable = false
+		}
+	}()
+	finishThumbnail := s.startAudioThumbnail(ctx, j, &result)
+	defer func() { finishThumbnail(err) }()
 	path := filepath.Join(j.dir, result.Name)
 	_ = os.Remove(path)
 	videoPart := path + ".video.part"
@@ -2657,6 +2709,12 @@ func (s *server) transferAdaptiveWebM(ctx context.Context, j *jobState, engine n
 		s.noteBrowserAdaptive(j)
 	}
 	downloaded = videoSize + audioSize
+	s.setProcessing(j, queueIndex, true)
+	defer s.setProcessing(j, queueIndex, false)
+	if !s.beginConversion(ctx, j, queueIndex) {
+		return result, ctx.Err()
+	}
+	defer s.endConversion()
 	muxStarted := time.Now()
 	if err := muxWebMForDimensions(ctx, videoPart, audioPart, outputPart, selection.video.Width, selection.video.Height); err != nil {
 		muxPhase += time.Since(muxStarted)
@@ -3132,20 +3190,96 @@ func muxMP4(ctx context.Context, videoPath, audioPath, outputPath string, videoF
 			}
 		}
 	}()
-	muxer, err := mp4.CreateMp4Muxer(out)
+	bufferedOut := newBufferedWriteSeeker(out, muxIOBufferSize)
+	muxer, err := mp4.CreateMp4Muxer(bufferedOut)
 	if err != nil {
 		return err
 	}
 	videoTrack := muxer.AddVideoTrack(mp4.MP4_CODEC_H264, mp4.WithVideoWidth(uint32(videoFormat.Width)), mp4.WithVideoHeight(uint32(videoFormat.Height)))
-	audioTrack := muxer.AddAudioTrack(mp4.MP4_CODEC_AAC, mp4.WithAudioChannelCount(uint8(audioFormat.AudioChannels)))
-	if err := muxMP4Track(ctx, videoPath, muxer, videoTrack, mp4.MP4_CODEC_H264); err != nil {
+	audioOpts := []mp4.TrackOption{mp4.WithAudioChannelCount(uint8(audioFormat.AudioChannels))}
+	if sampleRate, parseErr := strconv.Atoi(audioFormat.AudioSampleRate); parseErr == nil && sampleRate > 0 {
+		audioOpts = append(audioOpts, mp4.WithAudioSampleRate(uint32(sampleRate)))
+	}
+	audioTrack := muxer.AddAudioTrack(mp4.MP4_CODEC_AAC, audioOpts...)
+
+	videoFile, err := os.Open(videoPath)
+	if err != nil {
 		return err
 	}
-	if err := muxMP4Track(ctx, audioPath, muxer, audioTrack, mp4.MP4_CODEC_AAC); err != nil {
+	defer videoFile.Close()
+	audioFile, err := os.Open(audioPath)
+	if err != nil {
 		return err
+	}
+	defer audioFile.Close()
+
+	videoDemuxer := mp4.CreateMp4Demuxer(newBufferedReadSeeker(videoFile, muxIOBufferSize))
+	if _, err := videoDemuxer.ReadHead(); err != nil {
+		return err
+	}
+	audioDemuxer := mp4.CreateMp4Demuxer(newBufferedReadSeeker(audioFile, muxIOBufferSize))
+	if _, err := audioDemuxer.ReadHead(); err != nil {
+		return err
+	}
+
+	nextPacket := func(demuxer *mp4.MovDemuxer, codec mp4.MP4_CODEC_TYPE) (*mp4.AVPacket, error) {
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			packet, err := demuxer.ReadPacket()
+			if err == io.EOF {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if packet == nil || packet.Cid != codec || len(packet.Data) == 0 {
+				continue
+			}
+			return packet, nil
+		}
+	}
+
+	videoPkt, err := nextPacket(videoDemuxer, mp4.MP4_CODEC_H264)
+	if err != nil {
+		return err
+	}
+	audioPkt, err := nextPacket(audioDemuxer, mp4.MP4_CODEC_AAC)
+	if err != nil {
+		return err
+	}
+	var wroteVideo, wroteAudio bool
+	for videoPkt != nil || audioPkt != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		writeVideo := audioPkt == nil || (videoPkt != nil && videoPkt.Dts <= audioPkt.Dts)
+		if writeVideo {
+			if err := muxer.Write(videoTrack, videoPkt.Data, videoPkt.Pts, videoPkt.Dts); err != nil {
+				return err
+			}
+			wroteVideo = true
+			videoPkt, err = nextPacket(videoDemuxer, mp4.MP4_CODEC_H264)
+		} else {
+			if err := muxer.Write(audioTrack, audioPkt.Data, audioPkt.Pts, audioPkt.Dts); err != nil {
+				return err
+			}
+			wroteAudio = true
+			audioPkt, err = nextPacket(audioDemuxer, mp4.MP4_CODEC_AAC)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if !wroteVideo || !wroteAudio {
+		return errMux
 	}
 	if err := muxer.WriteTrailer(); err != nil {
 		return err
+	}
+	if err := bufferedOut.Flush(); err != nil {
+		return fmt.Errorf("%w: flush MP4 output: %v", errStorage, err)
 	}
 	if err := out.Sync(); err != nil {
 		return fmt.Errorf("%w: sync MP4 output: %v", errStorage, err)
@@ -3155,42 +3289,6 @@ func muxMP4(ctx context.Context, videoPath, audioPath, outputPath string, videoF
 		return fmt.Errorf("%w: close MP4 output: %v", errStorage, err)
 	}
 	closed = true
-	return nil
-}
-
-func muxMP4Track(ctx context.Context, path string, muxer *mp4.Movmuxer, track uint32, codec mp4.MP4_CODEC_TYPE) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	demuxer := mp4.CreateMp4Demuxer(f)
-	if _, err := demuxer.ReadHead(); err != nil {
-		return err
-	}
-	written := false
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		packet, err := demuxer.ReadPacket()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if packet == nil || packet.Cid != codec || len(packet.Data) == 0 {
-			continue
-		}
-		if err := muxer.Write(track, packet.Data, packet.Pts, packet.Dts); err != nil {
-			return err
-		}
-		written = true
-	}
-	if !written {
-		return errMux
-	}
 	return nil
 }
 

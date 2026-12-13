@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +12,88 @@ import (
 	"github.com/at-wat/ebml-go/mkvcore"
 	"github.com/at-wat/ebml-go/webm"
 )
+
+const muxIOBufferSize = 256 * 1024
+
+// bufferedWriteSeeker buffers sequential writes while flushing cleanly before
+// Seek or Read calls so MP4 and WebM muxers avoid per-frame write syscalls.
+type bufferedWriteSeeker struct {
+	file *os.File
+	bw   *bufio.Writer
+}
+
+func newBufferedWriteSeeker(file *os.File, size int) *bufferedWriteSeeker {
+	return &bufferedWriteSeeker{file: file, bw: bufio.NewWriterSize(file, size)}
+}
+
+func (b *bufferedWriteSeeker) Write(p []byte) (int, error) {
+	return b.bw.Write(p)
+}
+
+func (b *bufferedWriteSeeker) Read(p []byte) (int, error) {
+	if err := b.bw.Flush(); err != nil {
+		return 0, err
+	}
+	return b.file.Read(p)
+}
+
+func (b *bufferedWriteSeeker) Seek(offset int64, whence int) (int64, error) {
+	if err := b.bw.Flush(); err != nil {
+		return 0, err
+	}
+	return b.file.Seek(offset, whence)
+}
+
+func (b *bufferedWriteSeeker) Flush() error {
+	return b.bw.Flush()
+}
+
+func (b *bufferedWriteSeeker) Close() error {
+	return b.bw.Flush()
+}
+
+// bufferedReadSeeker buffers sequential reads while staying coherent across
+// Seek calls for MP4 demuxing.
+type bufferedReadSeeker struct {
+	file *os.File
+	br   *bufio.Reader
+	pos  int64
+}
+
+func newBufferedReadSeeker(file *os.File, size int) *bufferedReadSeeker {
+	return &bufferedReadSeeker{file: file, br: bufio.NewReaderSize(file, size)}
+}
+
+func (b *bufferedReadSeeker) Read(p []byte) (int, error) {
+	n, err := b.br.Read(p)
+	b.pos += int64(n)
+	return n, err
+}
+
+func (b *bufferedReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	if whence == io.SeekCurrent {
+		if offset == 0 {
+			return b.pos, nil
+		}
+		target := b.pos + offset
+		if offset > 0 && offset <= int64(b.br.Buffered()) {
+			_, err := b.br.Discard(int(offset))
+			if err == nil {
+				b.pos = target
+				return b.pos, nil
+			}
+		}
+		whence = io.SeekStart
+		offset = target
+	}
+	pos, err := b.file.Seek(offset, whence)
+	if err != nil {
+		return pos, err
+	}
+	b.br.Reset(b.file)
+	b.pos = pos
+	return pos, nil
+}
 
 const (
 	webMVideoTrackType = uint64(1)
@@ -99,7 +182,7 @@ func openWebMTrackSource(path string, trackType uint64) (*webMTrackSource, error
 	}
 	fatal := &muxAsyncError{}
 	readers, err := mkvcore.NewSimpleBlockReader(
-		file,
+		bufio.NewReaderSize(file, muxIOBufferSize),
 		mkvcore.WithOnFatalHandler(fatal.set),
 		mkvcore.WithUnmarshalOptions(ebml.WithMaxLeafElementSize(64<<20)),
 	)
@@ -235,8 +318,9 @@ func muxWebMForDimensions(ctx context.Context, videoPath, audioPath, outputPath 
 		}
 	}()
 	writerFatal := &muxAsyncError{}
+	bufferedOut := newBufferedWriteSeeker(output, muxIOBufferSize)
 	writers, err := webm.NewSimpleBlockWriter(
-		nonClosingWriteCloser{File: output},
+		bufferedOut,
 		[]webm.TrackEntry{videoTrack, audioTrack},
 		mkvcore.WithSeekHead(true),
 		mkvcore.WithCues(256*1024),

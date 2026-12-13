@@ -28,17 +28,22 @@ func (s *server) conversionLimit() int {
 // Callers pair a true result with endConversion.
 func (s *server) beginConversion(ctx context.Context, j *jobState, index int) bool {
 	s.mu.Lock()
-	if progress := j.itemProgress[index]; progress != nil && !progress.slotReleased {
-		progress.slotReleased = true
-		if s.activeItems > 0 {
-			s.activeItems--
-		}
-		s.notifySchedulerLocked()
+	if s.scheduleChanged == nil {
+		s.scheduleChanged = make(chan struct{})
 	}
-	if progress := j.itemProgress[index]; progress != nil {
-		progress.waiting, progress.speed = true, 0
-		s.refreshQueueItemLocked(j, index)
-		s.publishJobEventLocked("job-status", j)
+	if j != nil && j.itemProgress != nil {
+		if progress := j.itemProgress[index]; progress != nil && !progress.slotReleased {
+			progress.slotReleased = true
+			if s.activeItems > 0 {
+				s.activeItems--
+			}
+			s.notifySchedulerLocked()
+		}
+		if progress := j.itemProgress[index]; progress != nil {
+			progress.waiting, progress.speed = true, 0
+			s.refreshQueueItemLocked(j, index)
+			s.publishJobEventLocked("job-status", j)
+		}
 	}
 	s.mu.Unlock()
 	for {
@@ -49,10 +54,12 @@ func (s *server) beginConversion(ctx context.Context, j *jobState, index int) bo
 		}
 		if s.activeConversions < s.conversionLimit() {
 			s.activeConversions++
-			if progress := j.itemProgress[index]; progress != nil {
-				progress.waiting = false
-				s.refreshQueueItemLocked(j, index)
-				s.publishJobEventLocked("job-status", j)
+			if j != nil && j.itemProgress != nil {
+				if progress := j.itemProgress[index]; progress != nil {
+					progress.waiting = false
+					s.refreshQueueItemLocked(j, index)
+					s.publishJobEventLocked("job-status", j)
+				}
 			}
 			s.mu.Unlock()
 			return true

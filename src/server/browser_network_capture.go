@@ -409,8 +409,27 @@ func (p *chromeBrowserProvider) streamNetworkSABR(id network.RequestID, response
 	}
 }
 
-// Prefer Chrome's completed body. When its inspector cache evicts that body,
-// wait for a length-verified streamed copy, including any late data events.
+// tryStreamedBody returns the streamed response body immediately without
+// waiting if Chrome already delivered all expected bytes cleanly.
+func (r *networkSABRResponse) tryStreamedBody() ([]byte, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err != nil || !r.ready || !r.closed {
+		return nil, false
+	}
+	expected := r.expectedBytes
+	if expected < 0 && r.expectedEncodedBytes >= 0 && r.encodedBytes == r.expectedEncodedBytes {
+		expected = r.decodedBytes
+	}
+	if expected < 0 || int64(r.body.Len()) != expected {
+		return nil, false
+	}
+	return bytes.Clone(r.body.Bytes()), true
+}
+
+// Prefer a length-verified streamed copy already in memory to avoid transferring
+// the full response a second time over CDP via GetResponseBody. Fall back to
+// Chrome's completed body and streamed wait when data events are still pending.
 func completedNetworkBody(ctx context.Context, response *networkSABRResponse, read func() (network.GetResponseBodyResult, error)) ([]byte, error) {
 	select {
 	case <-response.done:
@@ -422,6 +441,9 @@ func completedNetworkBody(ctx context.Context, response *networkSABRResponse, re
 	response.mu.Unlock()
 	if responseErr != nil {
 		return nil, responseErr
+	}
+	if body, ok := response.tryStreamedBody(); ok {
+		return body, nil
 	}
 	completed, err := read()
 	if err == nil {

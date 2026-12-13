@@ -141,6 +141,7 @@ type jobState struct {
 	done                time.Time
 	readers             int
 	itemProgress        map[int]*itemProgress
+	progressEventAt     time.Time
 	processingItems     int
 	playlistItemCount   int
 	persistenceFailed   bool

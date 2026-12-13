@@ -42,6 +42,17 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 		return nil, errLimit
 	}
 	sourcePath := filepath.Join(j.dir, fmt.Sprintf("%06d-%s.source.%s", outputIndex, video.ID, extension))
+	sharedThumb := mediaFile{ID: randomID(16), MediaType: "audio"}
+	applyVideoMetadata(&sharedThumb, video)
+	finishThumbnail := s.startAudioThumbnail(ctx, j, &sharedThumb)
+	defer func() {
+		finishThumbnail(err)
+		if sharedThumb.ThumbnailLocalAvailable {
+			if path, pathErr := thumbnailPath(j, sharedThumb); pathErr == nil {
+				_ = os.Remove(path)
+			}
+		}
+	}()
 	sourceSize, err := s.downloadSource(ctx, j, engine, video, format, sourcePath, "mp3-source", queueIndex, budget, func(written int64) {
 		s.updateProgress(j, queueIndex, written, format.ContentLength)
 	})
@@ -70,6 +81,7 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 		return nil, ctx.Err()
 	}
 	defer s.endConversion()
+	finishThumbnail(nil)
 	source, err := os.Open(sourcePath)
 	if err != nil {
 		return nil, errStorage
@@ -90,6 +102,7 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 		for index := range outputs {
 			if outputs[index].output != nil {
 				_ = outputs[index].output.Close()
+				outputs[index].output = nil
 			}
 			_ = os.Remove(outputs[index].part)
 			_ = os.Remove(outputs[index].final)
@@ -116,46 +129,12 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 		file.DurationSeconds = max(int64(0), (chapter.EndMs-chapter.StartMs)/1000)
 		file.Chapters = []mediaChapter{{StartMs: 0, EndMs: chapter.EndMs - chapter.StartMs, Title: chapter.Title}}
 		file.Category = j.Category
-		s.captureThumbnail(ctx, j, &file)
+		cloneLocalThumbnail(j, sharedThumb, &file)
 		part := filepath.Join(j.dir, file.Name+".part")
 		final := filepath.Join(j.dir, file.Name)
 		outputs[index] = chapterMP3Output{file: file, part: part, final: final}
 		_ = os.Remove(part)
 		_ = os.Remove(final)
-		output, openErr := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if openErr != nil {
-			cleanup()
-			_ = closeSource()
-			return nil, errStorage
-		}
-		metadata := mp3MetadataFor(j, file, video.ID, index+1)
-		metadata.TrackTotal = len(chapters)
-		tag, tagErr := buildID3v23Tag(metadata)
-		if tagErr != nil {
-			tag = nil
-		}
-		outputs[index].output = output
-		outputs[index].buffered = bufio.NewWriterSize(output, audioOutputBufferSize)
-		outputs[index].encoder, err = mp3.NewEncoder(mp3.EncoderConfig{SampleRate: info.SampleRate, Channels: info.Channels, Bitrate: bitrateKbps * 1000, RateControl: mp3.RateControlFast})
-		if err != nil {
-			cleanup()
-			_ = closeSource()
-			return nil, errAudioConvert
-		}
-		outputs[index].pending = make([][]float32, info.Channels)
-		for channel := range outputs[index].pending {
-			outputs[index].pending[channel] = make([]float32, mp3.FrameSize)
-		}
-		if len(tag) > 0 {
-			n, writeErr := outputs[index].buffered.Write(tag)
-			if writeErr != nil || n != len(tag) || int64(n) > outputBudget {
-				cleanup()
-				_ = closeSource()
-				return nil, errStorage
-			}
-			outputs[index].bytes = int64(n)
-			outputs[index].count = 0
-		}
 	}
 	defer func() {
 		if err != nil {
@@ -171,8 +150,41 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 	frames := make([][]float32, info.Channels)
 	encoded := make([]byte, 0, 8192)
 	var totalWritten int64
-	for index := range outputs {
-		totalWritten += outputs[index].bytes
+	openChapter := func(index int) error {
+		output := &outputs[index]
+		if output.output != nil {
+			return nil
+		}
+		fileHandle, openErr := os.OpenFile(output.part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if openErr != nil {
+			return errStorage
+		}
+		output.output = fileHandle
+		output.buffered = bufio.NewWriterSize(fileHandle, audioOutputBufferSize)
+		enc, encErr := mp3.NewEncoder(mp3.EncoderConfig{SampleRate: info.SampleRate, Channels: info.Channels, Bitrate: bitrateKbps * 1000, RateControl: mp3.RateControlFast})
+		if encErr != nil {
+			return errAudioConvert
+		}
+		output.encoder = enc
+		output.pending = make([][]float32, info.Channels)
+		for channel := range output.pending {
+			output.pending[channel] = make([]float32, mp3.FrameSize)
+		}
+		metadata := mp3MetadataFor(j, output.file, video.ID, index+1)
+		metadata.TrackTotal = len(chapters)
+		tag, tagErr := buildID3v23Tag(metadata)
+		if tagErr == nil && len(tag) > 0 {
+			if int64(len(tag)) > outputBudget-totalWritten {
+				return errLimit
+			}
+			n, writeErr := output.buffered.Write(tag)
+			if writeErr != nil || n != len(tag) {
+				return errStorage
+			}
+			output.bytes = int64(n)
+			totalWritten += int64(n)
+		}
+		return nil
 	}
 	var decodedSamples int64
 	activeChapter := 0
@@ -199,7 +211,11 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 		output.count = 0
 		return nil
 	}
-	flushChapter := func(output *chapterMP3Output) error {
+	flushChapter := func(index int) error {
+		if err := openChapter(index); err != nil {
+			return err
+		}
+		output := &outputs[index]
 		if err := writeFrame(output, output.count); err != nil {
 			return err
 		}
@@ -216,6 +232,15 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 		}
 		output.bytes += int64(n)
 		totalWritten += int64(n)
+		// Flush, sync, close, and free the encoder as soon as this chapter ends.
+		if output.bytes <= 0 || output.buffered.Flush() != nil || output.output.Sync() != nil || output.output.Close() != nil {
+			output.output = nil
+			return errStorage
+		}
+		output.output = nil
+		output.buffered = nil
+		output.encoder = nil
+		output.pending = nil
 		return nil
 	}
 	for {
@@ -236,7 +261,7 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 		for sample := 0; sample < sampleCount; sample++ {
 			absoluteSample := decodedSamples + int64(sample)
 			for activeChapter < len(chapters) && absoluteSample >= chapterSample(chapters[activeChapter].EndMs, info.SampleRate) {
-				if err := flushChapter(&outputs[activeChapter]); err != nil {
+				if err := flushChapter(activeChapter); err != nil {
 					_ = closeSource()
 					return nil, err
 				}
@@ -244,6 +269,10 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 			}
 			if activeChapter >= len(chapters) || absoluteSample < chapterSample(chapters[activeChapter].StartMs, info.SampleRate) {
 				continue
+			}
+			if err := openChapter(activeChapter); err != nil {
+				_ = closeSource()
+				return nil, err
 			}
 			output := &outputs[activeChapter]
 			for channel := 0; channel < info.Channels; channel++ {
@@ -282,7 +311,7 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 					outputs[activeChapter].file.DurationSeconds = durationMs / 1000
 					outputs[activeChapter].file.Chapters[0].EndMs = durationMs
 				}
-				if err := flushChapter(&outputs[activeChapter]); err != nil {
+				if err := flushChapter(activeChapter); err != nil {
 					_ = closeSource()
 					return nil, err
 				}
@@ -302,7 +331,7 @@ finalized:
 	files = make([]mediaFile, len(outputs))
 	for index := range outputs {
 		output := &outputs[index]
-		if output.bytes <= 0 || output.buffered.Flush() != nil || output.output.Sync() != nil || output.output.Close() != nil {
+		if output.bytes <= 0 {
 			return nil, errStorage
 		}
 		output.file.Size = output.bytes
