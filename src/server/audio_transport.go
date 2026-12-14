@@ -74,6 +74,50 @@ func (state *audioTransportState) record(key string, err error, now time.Time) {
 	state.rejected[key] = now.Add(audioAuthorizationCooldown)
 }
 
+type nativeStartupProbe struct {
+	mu      sync.Mutex
+	cancel  context.CancelCauseFunc
+	timer   *time.Timer
+	stopped bool
+}
+
+func newNativeStartupProbe(parent context.Context) (context.Context, *nativeStartupProbe) {
+	probeCtx, cancel := context.WithCancelCause(parent)
+	return probeCtx, &nativeStartupProbe{cancel: cancel}
+}
+
+func (p *nativeStartupProbe) Arm() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped || p.timer != nil {
+		return
+	}
+	p.timer = time.AfterFunc(audioNativeStartupTimeout, func() { p.cancel(errAudioNativeStartup) })
+}
+
+func (p *nativeStartupProbe) Stop() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopped = true
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+}
+
+func (p *nativeStartupProbe) Close() {
+	if p == nil {
+		return
+	}
+	p.Stop()
+	p.cancel(nil)
+}
+
 func retryAudioWithBrowser(err error) bool {
 	if errors.Is(err, errStreamRateLimited) || errors.Is(err, errStorage) || errors.Is(err, errLimit) || errors.Is(err, errItemReservation) {
 		return false
@@ -110,38 +154,38 @@ func (s *server) downloadAudioSource(ctx context.Context, j *jobState, engine na
 	}
 	var nativeErr error
 	if provider == nil {
-		// Bound only startup when browser recovery is possible. Once a verified
-		// prefix arrives, normal transfer idle deadlines apply. Capped native
-		// downloads keep their full budget and never start unmetered Chrome.
+		// Bound only startup after a host slot is actually acquired so queuing
+		// behind concurrent downloads never trips spurious browser fallbacks.
 		nativeCtx := ctx
-		stopTimer := func() {}
+		var probe *nativeStartupProbe
 		var authorizationErr, rateLimitErr error
 		if canBrowser {
-			probeCtx, cancel := context.WithCancelCause(ctx)
-			defer cancel(nil)
-			timer := time.AfterFunc(audioNativeStartupTimeout, func() { cancel(errAudioNativeStartup) })
-			defer timer.Stop()
-			nativeCtx = probeCtx
-			stopTimer = func() { timer.Stop() }
+			nativeCtx, probe = newNativeStartupProbe(ctx)
+			defer probe.Close()
 		}
 		size, _, err := s.downloadAdaptiveRanges(nativeCtx, j, engine, video, format, path, partKey, itemIndex, budget, func(written int64) {
 			if written > 0 {
-				stopTimer()
+				probe.Stop()
 			}
 			if progress != nil {
 				progress(written)
 			}
-		}, nil, adaptiveRangePolicy{onNativeBytes: func(int64) { stopTimer() }, onNativeProgress: func(int64) { stopTimer() }, onNativeFailure: func(err error) {
-			if errors.Is(err, errStreamAuthorization) {
-				authorizationErr = err
-			}
-			if errors.Is(err, errStreamRateLimited) {
-				rateLimitErr = err
-				// An explicit server delay takes precedence over startup probing.
-				stopTimer()
-			}
-		}})
-		stopTimer()
+		}, nil, adaptiveRangePolicy{
+			onNativeAcquired: func() { probe.Arm() },
+			onNativeBytes:    func(int64) { probe.Stop() },
+			onNativeProgress: func(int64) { probe.Stop() },
+			onNativeFailure: func(err error) {
+				if errors.Is(err, errStreamAuthorization) {
+					authorizationErr = err
+				}
+				if errors.Is(err, errStreamRateLimited) {
+					rateLimitErr = err
+					// An explicit server delay takes precedence over startup probing.
+					probe.Stop()
+				}
+			},
+		})
+		probe.Stop()
 		if ctx.Err() != nil {
 			return size, ctx.Err()
 		}
@@ -249,37 +293,34 @@ func (s *server) shouldTryNativeAdaptive(j *jobState, itemIndex int, engine nati
 
 func (s *server) downloadNativeAdaptiveTrack(ctx context.Context, j *jobState, engine nativeClient, video *youtube.Video, format *youtube.Format, path, partKey string, itemIndex int, budget int64, canBrowser bool, progress func(int64)) (int64, error) {
 	nativeCtx := ctx
-	stopTimer := func() {}
+	var probe *nativeStartupProbe
 	var authorizationErr, rateLimitErr error
 	if canBrowser {
-		probeCtx, cancel := context.WithCancelCause(ctx)
-		defer cancel(nil)
-		timer := time.AfterFunc(audioNativeStartupTimeout, func() { cancel(errAudioNativeStartup) })
-		defer timer.Stop()
-		nativeCtx = probeCtx
-		stopTimer = func() { timer.Stop() }
+		nativeCtx, probe = newNativeStartupProbe(ctx)
+		defer probe.Close()
 	}
 	size, _, err := s.downloadAdaptiveRanges(nativeCtx, j, engine, video, format, path, partKey, itemIndex, budget, func(written int64) {
 		if written > 0 {
-			stopTimer()
+			probe.Stop()
 		}
 		if progress != nil {
 			progress(written)
 		}
 	}, nil, adaptiveRangePolicy{
-		onNativeBytes:    func(int64) { stopTimer() },
-		onNativeProgress: func(int64) { stopTimer() },
+		onNativeAcquired: func() { probe.Arm() },
+		onNativeBytes:    func(int64) { probe.Stop() },
+		onNativeProgress: func(int64) { probe.Stop() },
 		onNativeFailure: func(failure error) {
 			if errors.Is(failure, errStreamAuthorization) {
 				authorizationErr = failure
 			}
 			if errors.Is(failure, errStreamRateLimited) {
 				rateLimitErr = failure
-				stopTimer()
+				probe.Stop()
 			}
 		},
 	})
-	stopTimer()
+	probe.Stop()
 	if ctx.Err() != nil {
 		return size, ctx.Err()
 	}
@@ -315,6 +356,9 @@ func (s *server) downloadNativeAdaptivePair(ctx context.Context, j *jobState, en
 			progress(videoBytes.Load(), audioBytes.Load())
 		}
 	}
+	shouldCancelPeer := func(err error) bool {
+		return errors.Is(err, errStreamRateLimited) || errors.Is(err, errStorage) || errors.Is(err, errLimit) || errors.Is(err, errItemReservation) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -323,7 +367,7 @@ func (s *server) downloadNativeAdaptivePair(ctx context.Context, j *jobState, en
 			videoBytes.Store(n)
 			report()
 		})
-		if videoErr != nil && (errors.Is(videoErr, errStorage) || errors.Is(videoErr, errLimit) || errors.Is(videoErr, errItemReservation) || errors.Is(videoErr, context.Canceled) || errors.Is(videoErr, context.DeadlineExceeded)) {
+		if videoErr != nil && shouldCancelPeer(videoErr) {
 			cancelPair()
 		}
 	}()
@@ -333,7 +377,7 @@ func (s *server) downloadNativeAdaptivePair(ctx context.Context, j *jobState, en
 			audioBytes.Store(n)
 			report()
 		})
-		if audioErr != nil && (errors.Is(audioErr, errStorage) || errors.Is(audioErr, errLimit) || errors.Is(audioErr, errItemReservation) || errors.Is(audioErr, context.Canceled) || errors.Is(audioErr, context.DeadlineExceeded)) {
+		if audioErr != nil && shouldCancelPeer(audioErr) {
 			cancelPair()
 		}
 	}()

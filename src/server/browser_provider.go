@@ -248,7 +248,7 @@ func (p *chromeBrowserProvider) Prepare(ctx context.Context, id string, format *
 	videoURL := browserWatchURL(id)
 	p.playbackVideoID = id
 	p.playbackRate = browserPlaybackRate
-	if format.Height >= 2160 {
+	if formatQualityHeight(format) >= 2160 {
 		p.playbackRate = 1
 	}
 	quality := browserPlaybackQuality(format)
@@ -343,7 +343,7 @@ func browserPlaybackQuality(format *youtube.Format) string {
 	if valid[format.Quality] {
 		return format.Quality
 	}
-	height := format.Height
+	height := formatQualityHeight(format)
 	if label, _, ok := strings.Cut(format.QualityLabel, "p"); ok {
 		if nominal, err := strconv.Atoi(label); err == nil && nominal > 0 {
 			height = nominal

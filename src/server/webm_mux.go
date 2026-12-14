@@ -381,6 +381,9 @@ func muxWebMForDimensions(ctx context.Context, videoPath, audioPath, outputPath 
 	if fatal := audioSource.fatal.get(); fatal != nil {
 		return fatal
 	}
+	if err := bufferedOut.Flush(); err != nil {
+		return err
+	}
 	if err := output.Sync(); err != nil {
 		return err
 	}

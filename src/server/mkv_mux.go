@@ -20,18 +20,27 @@ const maxMP4Samples = 2_000_000
 type mkvTrackReader interface {
 	trackEntry() webm.TrackEntry
 	nextFrame(context.Context) (webMFrame, error)
+	minPTSMs() int64
+	shiftTimestamps(int64)
 	close()
 	fatalErr() error
 }
 
 type webMMKVTrackAdapter struct {
-	entry  webm.TrackEntry
-	source *webMTrackSource
+	entry   webm.TrackEntry
+	source  *webMTrackSource
+	shiftMs int64
 }
 
 func (a *webMMKVTrackAdapter) trackEntry() webm.TrackEntry { return a.entry }
+func (a *webMMKVTrackAdapter) minPTSMs() int64             { return 0 }
+func (a *webMMKVTrackAdapter) shiftTimestamps(delta int64) { a.shiftMs += delta }
 func (a *webMMKVTrackAdapter) nextFrame(ctx context.Context) (webMFrame, error) {
-	return nextWebMFrame(ctx, a.source)
+	frame, err := nextWebMFrame(ctx, a.source)
+	if err == nil && !frame.eof && a.shiftMs != 0 {
+		frame.timestamp += a.shiftMs
+	}
+	return frame, err
 }
 func (a *webMMKVTrackAdapter) close()          { a.source.close() }
 func (a *webMMKVTrackAdapter) fatalErr() error { return a.source.fatal.get() }
@@ -48,10 +57,14 @@ type mp4TrackSampleSource struct {
 	rs      *bufferedReadSeeker
 	entry   webm.TrackEntry
 	samples []mp4SampleMeta
+	minPTS  int64
+	shiftMs int64
 	index   int
 }
 
 func (s *mp4TrackSampleSource) trackEntry() webm.TrackEntry { return s.entry }
+func (s *mp4TrackSampleSource) minPTSMs() int64             { return s.minPTS }
+func (s *mp4TrackSampleSource) shiftTimestamps(delta int64) { s.shiftMs += delta }
 func (s *mp4TrackSampleSource) fatalErr() error             { return nil }
 func (s *mp4TrackSampleSource) close() {
 	if s != nil && s.file != nil {
@@ -84,7 +97,7 @@ func (s *mp4TrackSampleSource) nextFrame(ctx context.Context) (webMFrame, error)
 	} else if _, err := s.file.ReadAt(data, sample.offset); err != nil {
 		return webMFrame{}, err
 	}
-	ts := sample.ptsMs
+	ts := sample.ptsMs + s.shiftMs
 	if ts < 0 {
 		ts = 0
 	}
@@ -271,6 +284,14 @@ func parseMP4SampleEntry(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry
 				}
 				return nil
 			})
+		case "hvc1", "hev1":
+			codecID = "V_MPEGH/ISO/HEVC"
+			_ = iterISOChildBoxes(entryBody[78:], func(kind string, body []byte) error {
+				if kind == "hvcC" {
+					codecPrivate = append([]byte(nil), body...)
+				}
+				return nil
+			})
 		case "vp09":
 			codecID = "V_VP9"
 			_ = iterISOChildBoxes(entryBody[78:], func(kind string, body []byte) error {
@@ -279,6 +300,8 @@ func parseMP4SampleEntry(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry
 				}
 				return nil
 			})
+		case "vp08":
+			codecID = "V_VP8"
 		default:
 			return webm.TrackEntry{}, errMux
 		}
@@ -320,6 +343,10 @@ func parseMP4SampleEntry(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry
 				}
 				return nil
 			})
+		case "ec-3":
+			codecID = "A_EAC3"
+		case "ac-3":
+			codecID = "A_AC3"
 		default:
 			return webm.TrackEntry{}, errMux
 		}
@@ -599,6 +626,10 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 			pos := chunkOffsets[chunkIdx]
 			for s := uint32(0); s < spc && sampleIdx < len(stsz); s++ {
 				sz := int64(stsz[sampleIdx])
+				if pos < 0 || sz <= 0 || pos+sz > fileSize {
+					_ = file.Close()
+					return nil, errMux
+				}
 				var t int64
 				if sampleIdx < len(dts) {
 					t = dts[sampleIdx]
@@ -621,13 +652,23 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 
 	// Also parse fragmented MP4 (moof + mdat) segments if present.
 	var runningDTS int64
-	for _, b := range boxes {
+	for boxIdx, b := range boxes {
 		if b.kind != "moof" {
 			continue
 		}
 		if b.size > 16<<20 {
 			_ = file.Close()
 			return nil, errMux
+		}
+		var mdatPayloadOffset int64
+		for nextIdx := boxIdx + 1; nextIdx < len(boxes); nextIdx++ {
+			if boxes[nextIdx].kind == "moof" {
+				break
+			}
+			if boxes[nextIdx].kind == "mdat" {
+				mdatPayloadOffset = boxes[nextIdx].offset + int64(boxes[nextIdx].headerBytes)
+				break
+			}
 		}
 		moofPayload := make([]byte, b.size-int64(b.headerBytes))
 		if _, err := file.ReadAt(moofPayload, b.offset+int64(b.headerBytes)); err != nil {
@@ -640,9 +681,11 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 			}
 			var trafTrackID uint32
 			baseOffset := b.offset
+			hasBaseOffset := false
 			defDuration := trex.duration
 			defSize := trex.size
 			defFlags := trex.flags
+			hasDefFlags := trex.flags != 0
 			tfdtSet := false
 			var baseTime int64
 			type trunInfo struct {
@@ -660,6 +703,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 					pos := 8
 					if flags&0x000001 != 0 && pos+8 <= len(tbody) {
 						baseOffset = int64(binary.BigEndian.Uint64(tbody[pos : pos+8]))
+						hasBaseOffset = true
 						pos += 8
 					}
 					if flags&0x000002 != 0 && pos+4 <= len(tbody) {
@@ -675,6 +719,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 					}
 					if flags&0x000020 != 0 && pos+4 <= len(tbody) {
 						defFlags = binary.BigEndian.Uint32(tbody[pos : pos+4])
+						hasDefFlags = true
 					}
 				case "tfdt":
 					if len(tbody) >= 8 && tbody[0] == 0 {
@@ -696,7 +741,10 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 				runningDTS = baseTime
 			}
 			dataPos := baseOffset
-			for _, tr := range truns {
+			if !hasBaseOffset && mdatPayloadOffset > 0 {
+				dataPos = mdatPayloadOffset
+			}
+			for trunIdx, tr := range truns {
 				tb := tr.body
 				if len(tb) < 8 {
 					continue
@@ -724,8 +772,10 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 					dur := defDuration
 					sz := defSize
 					sf := defFlags
+					hasFlags := hasDefFlags
 					if i == 0 && hasFirstFlags {
 						sf = firstFlags
+						hasFlags = true
 					}
 					var cto int64
 					if flags&0x000100 != 0 {
@@ -747,6 +797,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 							break
 						}
 						sf = binary.BigEndian.Uint32(tb[pos : pos+4])
+						hasFlags = true
 						pos += 4
 					}
 					if flags&0x000800 != 0 {
@@ -760,10 +811,20 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 						}
 						pos += 4
 					}
+					if dataPos < 0 || sz == 0 || dataPos+int64(sz) > fileSize {
+						return errMux
+					}
 					// ISO BMFF sample_is_non_sync_sample is bit 16 (0x00010000).
-					keyframe := trackType == webMAudioTrackType || (sf&0x00010000) == 0
-					if i == 0 && trackType == webMVideoTrackType && sf == 0 {
+					// When sample flags are omitted entirely, only mark the first
+					// sample of the first trun in a fragment as a keyframe rather
+					// than flagging every P/B-frame as a sync sample.
+					var keyframe bool
+					if trackType == webMAudioTrackType {
 						keyframe = true
+					} else if hasFlags {
+						keyframe = (sf & 0x00010000) == 0
+					} else {
+						keyframe = trunIdx == 0 && i == 0
 					}
 					samples = append(samples, mp4SampleMeta{
 						offset:   dataPos,
@@ -785,21 +846,15 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 		_ = file.Close()
 		return nil, errMux
 	}
-	// Normalize negative composition offsets so track timestamps start at >= 0
-	// without collapsing leading B-frames onto timestamp 0.
+	// Record minimum PTS without shifting this track alone; muxMKVForDimensions
+	// applies a common shift across both video and audio to preserve A/V sync.
 	var minPTS int64
 	for _, s := range samples {
 		if s.ptsMs < minPTS {
 			minPTS = s.ptsMs
 		}
 	}
-	if minPTS < 0 {
-		shift := -minPTS
-		for i := range samples {
-			samples[i].ptsMs += shift
-		}
-	}
-	return &mp4TrackSampleSource{file: file, rs: newBufferedReadSeeker(file, muxIOBufferSize), entry: entry, samples: samples}, nil
+	return &mp4TrackSampleSource{file: file, rs: newBufferedReadSeeker(file, muxIOBufferSize), entry: entry, samples: samples, minPTS: minPTS}, nil
 }
 
 func openMKVTrack(path, kind string, trackType uint64) (mkvTrackReader, error) {
@@ -830,6 +885,15 @@ func muxMKVForDimensions(ctx context.Context, videoPath, audioPath, outputPath, 
 		return err
 	}
 	defer audioReader.close()
+
+	// Shift both video and audio by the same positive offset whenever either
+	// track has negative composition offsets, keeping A/V sync intact.
+	commonMin := min(int64(0), min(videoReader.minPTSMs(), audioReader.minPTSMs()))
+	if commonMin < 0 {
+		shift := -commonMin
+		videoReader.shiftTimestamps(shift)
+		audioReader.shiftTimestamps(shift)
+	}
 
 	videoTrack := normalizeWebMTrack(videoReader.trackEntry(), 1, webMVideoTrackType)
 	audioTrack := normalizeWebMTrack(audioReader.trackEntry(), 2, webMAudioTrackType)

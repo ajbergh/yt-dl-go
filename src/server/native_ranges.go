@@ -86,7 +86,11 @@ type nativeHostSlot struct {
 const nativeRangeConcurrency = 4
 const nativeVideoLargeRangeConcurrency = 6
 const nativeVideoLargeThreshold int64 = 64 * 1024 * 1024
-const maxNativeHostRequests = 24
+const maxNativeHostRequests = 64
+const maxNativeTransportConnsPerHost = 32
+const nativeChunkTransientRetries = 2
+const nativeCheckpointMinInterval = 3 * time.Second
+const nativeCheckpointMaxIntervalBytes int64 = 32 * 1024 * 1024
 
 const audioRangeMaxChunkSize int64 = 1024 * 1024
 const videoRangeMinChunkSize int64 = 1024 * 1024
@@ -193,6 +197,10 @@ func putNativeRangeBuffer(buffer []byte) {
 }
 
 func (s *server) readNativeRange(ctx context.Context, client *http.Client, profile youtubeClientProfile, format *youtube.Format, chunk *nativeRangeChunk, progress ...func(int64)) error {
+	return s.readNativeRangeWithAcquired(ctx, client, profile, format, chunk, nil, progress...)
+}
+
+func (s *server) readNativeRangeWithAcquired(ctx context.Context, client *http.Client, profile youtubeClientProfile, format *youtube.Format, chunk *nativeRangeChunk, onAcquired func(), progress ...func(int64)) error {
 	parsed, err := url.Parse(format.URL)
 	if err != nil {
 		return errRead
@@ -205,6 +213,9 @@ func (s *server) readNativeRange(ctx context.Context, client *http.Client, profi
 		return err
 	}
 	defer release()
+	if onAcquired != nil {
+		onAcquired()
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return errRead
@@ -271,7 +282,26 @@ func (e nativeStopError) Unwrap() error { return e.err }
 // slots and disk syncs never stall the network. Only the contiguous prefix of
 // written chunks is synced and checkpointed, preserving resume semantics. It
 // returns the durable contiguous offset even when it fails.
-func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client, profile youtubeClientProfile, format func() *youtube.Format, onSlow func(), file *os.File, start, total int64, checkpoint func(int64) error, progress ...func(int64)) (int64, error) {
+func isTransientChunkFailure(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var failure *nativeRangeFailure
+	if !errors.As(err, &failure) || failure == nil {
+		return false
+	}
+	if failure.rangeUnsupported || failure.expired || failure.delay > 0 {
+		return false
+	}
+	switch failure.status {
+	case 0, 500, 502, 503, 504:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client, profile youtubeClientProfile, format func() *youtube.Format, onSlow func(), onAcquired func(), file *os.File, start, total int64, checkpoint func(int64) error, progress ...func(int64)) (int64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	currentFmt := format()
@@ -300,7 +330,27 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 				if len(progress) > 1 {
 					bytesProgress = progress[1]
 				}
-				err := s.readNativeRange(ctx, client, profile, format(), &chunk, bytesProgress)
+				var err error
+				for chunkAttempt := 0; chunkAttempt <= nativeChunkTransientRetries; chunkAttempt++ {
+					if chunkAttempt > 0 {
+						backoff := time.Duration(chunkAttempt) * 150 * time.Millisecond
+						timer := time.NewTimer(backoff)
+						select {
+						case <-ctx.Done():
+							timer.Stop()
+							err = ctx.Err()
+						case <-timer.C:
+							err = nil
+						}
+						if err != nil {
+							break
+						}
+					}
+					err = s.readNativeRangeWithAcquired(ctx, client, profile, format(), &chunk, onAcquired, bytesProgress)
+					if err == nil || ctx.Err() != nil || !isTransientChunkFailure(err) {
+						break
+					}
+				}
 				if err == nil {
 					written, writeErr := file.WriteAt(chunk.data, chunk.start)
 					putNativeRangeBuffer(chunk.data)
@@ -319,6 +369,7 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 
 	completed := make(map[int64]int64, 2*workerCount)
 	prefix, checkpointed := start, start
+	lastFlush := time.Now()
 	var firstErr error
 	fail := func(err error) {
 		if firstErr == nil {
@@ -339,6 +390,7 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 			return nativeStopError{err}
 		}
 		checkpointed = prefix
+		lastFlush = time.Now()
 		return nil
 	}
 	var slowWG sync.WaitGroup
@@ -377,7 +429,10 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 				}()
 			}
 		}
-		if prefix-checkpointed >= int64(workerCount)*chunkSize || prefix >= total {
+		pendingBytes := prefix - checkpointed
+		if prefix >= total ||
+			(pendingBytes >= int64(workerCount)*chunkSize &&
+				(time.Since(lastFlush) >= nativeCheckpointMinInterval || pendingBytes >= nativeCheckpointMaxIntervalBytes)) {
 			if err := flush(); err != nil {
 				fail(err)
 			}
@@ -395,6 +450,7 @@ type nativeRangeObserver struct {
 	failure       func(error)
 	progress      func(int64)
 	bytesProgress func(int64)
+	acquired      func()
 }
 
 func (s *server) downloadNativeSequential(ctx context.Context, client *http.Client, profile youtubeClientProfile, format *youtube.Format, file *os.File, checkpoint func(int64) error, observer nativeRangeObserver) (int64, error) {
@@ -439,6 +495,9 @@ func (s *server) downloadNativeSequential(ctx context.Context, client *http.Clie
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return 0, errStorage
 	}
+	if err := checkpoint(0); err != nil {
+		return 0, nativeStopError{err}
+	}
 	reader := nativeByteReader{
 		reader:   s.bandwidthReader(ctx, newIdleDeadlineReader(response.Body, transferIdleTimeout, func() { _ = response.Body.Close() })),
 		progress: observer.bytesProgress,
@@ -455,7 +514,7 @@ func (s *server) downloadNativeSequential(ctx context.Context, client *http.Clie
 		return written, errStorage
 	}
 	if err := checkpoint(written); err != nil {
-		return written, err
+		return written, nativeStopError{err}
 	}
 	return written, nil
 }
@@ -482,6 +541,7 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 		formatLock.Unlock()
 	}
 	attempt := 0
+	forceSequential := false
 	for start < selected.ContentLength {
 		if err := ctx.Err(); err != nil {
 			return start, err
@@ -490,26 +550,40 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 		if source, ok := engine.(interface{ RequestProfile() youtubeClientProfile }); ok {
 			profile = source.RequestProfile()
 		}
-		var onSlow func()
-		if engine != nil {
-			var refreshedSlow atomic.Bool
-			onSlow = func() {
-				if !refreshedSlow.CompareAndSwap(false, true) {
-					return
-				}
-				if refreshed, refreshErr := s.refreshMatchingFormat(ctx, engine, videoID, selected, profileID); refreshErr == nil && nativeProfileID(engine) == profileID {
-					setFormat(refreshed)
+		var next int64
+		var err error
+		if forceSequential {
+			start = 0
+			written, seqErr := s.downloadNativeSequential(ctx, client, profile, currentFormat(), file, checkpoint, observer)
+			if seqErr == nil {
+				return written, nil
+			}
+			err = seqErr
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+		} else {
+			var onSlow func()
+			if engine != nil {
+				var refreshedSlow atomic.Bool
+				onSlow = func() {
+					if !refreshedSlow.CompareAndSwap(false, true) {
+						return
+					}
+					if refreshed, refreshErr := s.refreshMatchingFormat(ctx, engine, videoID, selected, profileID); refreshErr == nil && nativeProfileID(engine) == profileID {
+						setFormat(refreshed)
+					}
 				}
 			}
-		}
-		next, err := s.runNativeRangePipeline(ctx, client, profile, currentFormat, onSlow, file, start, selected.ContentLength, checkpoint, observer.progress, observer.bytesProgress)
-		if next > start {
-			// Progress was made and checkpointed; retry budget starts over.
-			attempt = 0
-		}
-		start = next
-		if err == nil {
-			continue
+			next, err = s.runNativeRangePipeline(ctx, client, profile, currentFormat, onSlow, observer.acquired, file, start, selected.ContentLength, checkpoint, observer.progress, observer.bytesProgress)
+			if next > start {
+				// Progress was made and checkpointed; retry budget starts over.
+				attempt = 0
+			}
+			start = next
+			if err == nil {
+				continue
+			}
 		}
 		if observer.failure != nil {
 			observer.failure(err)
@@ -524,15 +598,20 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 		var failure *nativeRangeFailure
 		errors.As(err, &failure)
 		if failure != nil && failure.rangeUnsupported {
+			forceSequential = true
+			start = 0
 			written, seqErr := s.downloadNativeSequential(ctx, client, profile, currentFormat(), file, checkpoint, observer)
 			if seqErr == nil {
 				return written, nil
 			}
 			err = seqErr
+			if errors.As(err, &stop) {
+				return 0, stop.err
+			}
 			failure = nil
 			errors.As(err, &failure)
 			if ctx.Err() != nil {
-				return written, ctx.Err()
+				return 0, ctx.Err()
 			}
 		}
 		if attempt+1 >= adaptiveRangeAttempts {

@@ -165,12 +165,20 @@ type playerAssetEntry struct {
 	headers http.Header
 	expires time.Time
 }
+type playerAssetFlight struct {
+	done chan struct{}
+}
+
 type playerAssetCache struct {
 	mu      sync.Mutex
 	entries map[string]playerAssetEntry
+	flights map[string]*playerAssetFlight
 }
 
-var sharedPlayerAssets = &playerAssetCache{entries: make(map[string]playerAssetEntry)}
+var sharedPlayerAssets = &playerAssetCache{
+	entries: make(map[string]playerAssetEntry),
+	flights: make(map[string]*playerAssetFlight),
+}
 
 type playerAssetTransport struct {
 	base    http.RoundTripper
@@ -234,42 +242,75 @@ func (transport playerAssetTransport) RoundTrip(request *http.Request) (*http.Re
 		return nil, err
 	}
 	key := "kkdai-2.10.6:" + transport.profile + ":" + request.URL.String()
-	transport.cache.mu.Lock()
-	entry, ok := transport.cache.entries[key]
-	transport.cache.mu.Unlock()
-	if ok && time.Now().Before(entry.expires) {
-		return &http.Response{StatusCode: 200, Status: "200 OK", Header: entry.headers.Clone(), Body: io.NopCloser(bytes.NewReader(entry.body)), ContentLength: int64(len(entry.body)), Request: request}, nil
-	}
-	response, err := transport.base.RoundTrip(request)
-	if err != nil || response.StatusCode != 200 || response.Header.Get("Set-Cookie") != "" {
-		return response, err
-	}
-	lifetime := publicPlayerAssetLifetime(response.Header, time.Now())
-	if lifetime <= 0 {
-		return response, nil
-	}
-	const maximum = 4 * 1024 * 1024
-	body, readErr := io.ReadAll(io.LimitReader(response.Body, maximum+1))
-	if readErr != nil {
-		response.Body.Close()
-		return nil, readErr
-	}
-	if len(body) > maximum {
-		response.Body = &prefixResponseBody{Reader: io.MultiReader(bytes.NewReader(body), response.Body), closer: response.Body}
-		return response, nil
-	}
-	response.Body.Close()
-	response.Body = io.NopCloser(bytes.NewReader(body))
-	transport.cache.mu.Lock()
-	if len(transport.cache.entries) >= 8 {
-		for k := range transport.cache.entries {
-			delete(transport.cache.entries, k)
-			break
+	for {
+		transport.cache.mu.Lock()
+		if transport.cache.entries == nil {
+			transport.cache.entries = make(map[string]playerAssetEntry)
 		}
+		if transport.cache.flights == nil {
+			transport.cache.flights = make(map[string]*playerAssetFlight)
+		}
+		if entry, ok := transport.cache.entries[key]; ok && time.Now().Before(entry.expires) {
+			transport.cache.mu.Unlock()
+			return &http.Response{StatusCode: 200, Status: "200 OK", Header: entry.headers.Clone(), Body: io.NopCloser(bytes.NewReader(entry.body)), ContentLength: int64(len(entry.body)), Request: request}, nil
+		}
+		if flight := transport.cache.flights[key]; flight != nil {
+			transport.cache.mu.Unlock()
+			select {
+			case <-flight.done:
+				continue
+			case <-request.Context().Done():
+				return nil, request.Context().Err()
+			}
+		}
+		flight := &playerAssetFlight{done: make(chan struct{})}
+		transport.cache.flights[key] = flight
+		transport.cache.mu.Unlock()
+
+		releaseFlight := func() {
+			transport.cache.mu.Lock()
+			delete(transport.cache.flights, key)
+			close(flight.done)
+			transport.cache.mu.Unlock()
+		}
+
+		response, err := transport.base.RoundTrip(request)
+		if err != nil || response.StatusCode != 200 || response.Header.Get("Set-Cookie") != "" {
+			releaseFlight()
+			return response, err
+		}
+		lifetime := publicPlayerAssetLifetime(response.Header, time.Now())
+		if lifetime <= 0 {
+			releaseFlight()
+			return response, nil
+		}
+		const maximum = 4 * 1024 * 1024
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, maximum+1))
+		if readErr != nil {
+			response.Body.Close()
+			releaseFlight()
+			return nil, readErr
+		}
+		if len(body) > maximum {
+			response.Body = &prefixResponseBody{Reader: io.MultiReader(bytes.NewReader(body), response.Body), closer: response.Body}
+			releaseFlight()
+			return response, nil
+		}
+		response.Body.Close()
+		response.Body = io.NopCloser(bytes.NewReader(body))
+		transport.cache.mu.Lock()
+		if len(transport.cache.entries) >= 8 {
+			for k := range transport.cache.entries {
+				delete(transport.cache.entries, k)
+				break
+			}
+		}
+		transport.cache.entries[key] = playerAssetEntry{body: body, headers: response.Header.Clone(), expires: time.Now().Add(lifetime)}
+		delete(transport.cache.flights, key)
+		close(flight.done)
+		transport.cache.mu.Unlock()
+		return response, nil
 	}
-	transport.cache.entries[key] = playerAssetEntry{body: body, headers: response.Header.Clone(), expires: time.Now().Add(lifetime)}
-	transport.cache.mu.Unlock()
-	return response, nil
 }
 
 type prefixResponseBody struct {

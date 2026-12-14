@@ -172,3 +172,73 @@ func TestGetVisitorIdDeduplicatesConcurrentColdStarts(t *testing.T) {
 		t.Fatalf("cold-start visitorId fetches = %d, want 1", got)
 	}
 }
+
+func TestRound2ParseVideoPageBalancedJSONAndUploadDate(t *testing.T) {
+	// Description contains `};` which breaks non-greedy regex parsing, and only uploadDate is set.
+	html := []byte(`<html><script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Code }; Test","shortDescription":"function() { return 1; }; end"},"microformat":{"playerMicroformatRenderer":{"uploadDate":"2026-06-15"}},"streamingData":{"formats":[{"itag":18,"url":"https://example.invalid/v","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\""}]}};</script></html>`)
+	v := Video{ID: "dQw4w9WgXcQ"}
+	if err := v.parseVideoPage(html); err != nil {
+		t.Fatalf("parseVideoPage failed on description containing }; : %v", err)
+	}
+	if v.Title != "Code }; Test" {
+		t.Fatalf("title = %q, want %q", v.Title, "Code }; Test")
+	}
+	if v.PublishDate.UTC().Format("2006-01-02") != "2026-06-15" {
+		t.Fatalf("PublishDate = %v, want 2026-06-15 from uploadDate", v.PublishDate)
+	}
+}
+
+func TestRound2RefreshVisitorIDNegativeCooldown(t *testing.T) {
+	sharedVisitorID.mu.Lock()
+	origVal, origUpdated := sharedVisitorID.value, sharedVisitorID.updated
+	sharedVisitorID.value, sharedVisitorID.updated = "", time.Time{}
+	sharedVisitorID.mu.Unlock()
+	defer func() {
+		sharedVisitorID.mu.Lock()
+		sharedVisitorID.value, sharedVisitorID.updated = origVal, origUpdated
+		sharedVisitorID.mu.Unlock()
+	}()
+
+	var calls atomic.Int32
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("<html>no ytcfg here</html>")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	for range 3 {
+		c := &Client{HTTPClient: httpClient}
+		c.SetClientProfile(AndroidClient)
+		val, err := c.getVisitorId(context.Background())
+		if err != nil || val == "" {
+			t.Fatalf("getVisitorId returned val=%q err=%v", val, err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("homepage fetched %d times when ytcfg missing, want 1 (cooldown)", got)
+	}
+}
+
+func TestRound2DecipherDirectNamedNFuncAndTimeout(t *testing.T) {
+	// Direct call `.get("n"))&&(b=decodeN(b)` with `function decodeN(a){...}` declaration.
+	cfg := playerConfig(`function decodeN(a){return a+"-unthrottled"} var x=c.get("n"))&&(b=decodeN(b));`)
+	got, err := cfg.decodeNsig("tok123")
+	if err != nil || got != "tok123-unthrottled" {
+		t.Fatalf("decodeNsig = %q err=%v, want tok123-unthrottled", got, err)
+	}
+	// Cached repeat returns the same result.
+	got2, err := cfg.decodeNsig("tok123")
+	if err != nil || got2 != "tok123-unthrottled" {
+		t.Fatalf("cached decodeNsig = %q err=%v", got2, err)
+	}
+	// Infinite loop must time out via vm.Interrupt instead of hanging.
+	_, err = evalJavascript(`function(a){while(true){}}`, "x")
+	if err == nil {
+		t.Fatal("expected timeout error for infinite-loop n-function")
+	}
+}
+

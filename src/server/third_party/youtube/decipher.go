@@ -3,11 +3,14 @@ package youtube
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/dop251/goja"
 )
@@ -105,8 +108,9 @@ const (
 )
 
 var (
-	nFunctionNameRegexp = regexp.MustCompile("\\.get\\(\"n\"\\)\\)&&\\(b=([a-zA-Z0-9$]{0,3})\\[(\\d+)\\](.+)\\|\\|([a-zA-Z0-9]{0,3})")
-	actionsObjRegexp    = regexp.MustCompile(fmt.Sprintf(
+	nFunctionNameRegexp       = regexp.MustCompile(`\.get\("n"\)\)&&\(b=([a-zA-Z0-9_$]{1,8})\[(\d+)\](.+)\|\|([a-zA-Z0-9_$]{1,8})`)
+	nFunctionDirectNameRegexp = regexp.MustCompile(`\.get\("n"\)\)&&\(b=([a-zA-Z0-9_$]{1,8})\(b\)`)
+	actionsObjRegexp          = regexp.MustCompile(fmt.Sprintf(
 		"var (%s)=\\{((?:(?:%s%s|%s%s|%s%s),?\\n?)+)\\};", jsvarStr, jsvarStr, swapStr, jsvarStr, spliceStr, jsvarStr, reverseStr))
 
 	actionsFuncRegexp = regexp.MustCompile(fmt.Sprintf(
@@ -121,19 +125,64 @@ var (
 	swapRegexp    = regexp.MustCompile(fmt.Sprintf("(?m)(?:^|,)(%s)%s", jsvarStr, swapStr))
 )
 
+var sharedNSigCache = struct {
+	mu      sync.RWMutex
+	funcs   map[[32]byte]string
+	decoded map[string]string
+}{
+	funcs:   make(map[[32]byte]string),
+	decoded: make(map[string]string),
+}
+
+const nFunctionEvalTimeout = 2 * time.Second
+
 func (config playerConfig) decodeNsig(encoded string) (string, error) {
-	fBody, err := config.getNFunction()
+	configHash := sha256.Sum256(config)
+	sharedNSigCache.mu.RLock()
+	fBody, haveFunc := sharedNSigCache.funcs[configHash]
+	cacheKey := string(configHash[:]) + "\x00" + encoded
+	if cached, ok := sharedNSigCache.decoded[cacheKey]; ok {
+		sharedNSigCache.mu.RUnlock()
+		return cached, nil
+	}
+	sharedNSigCache.mu.RUnlock()
+
+	if !haveFunc {
+		var err error
+		fBody, err = config.getNFunction()
+		if err != nil {
+			return "", err
+		}
+		sharedNSigCache.mu.Lock()
+		if len(sharedNSigCache.funcs) >= 16 {
+			sharedNSigCache.funcs = make(map[[32]byte]string)
+		}
+		sharedNSigCache.funcs[configHash] = fBody
+		sharedNSigCache.mu.Unlock()
+	}
+
+	result, err := evalJavascript(fBody, encoded)
 	if err != nil {
 		return "", err
 	}
-
-	return evalJavascript(fBody, encoded)
+	sharedNSigCache.mu.Lock()
+	if len(sharedNSigCache.decoded) >= 512 {
+		sharedNSigCache.decoded = make(map[string]string)
+	}
+	sharedNSigCache.decoded[cacheKey] = result
+	sharedNSigCache.mu.Unlock()
+	return result, nil
 }
 
 func evalJavascript(jsFunction, arg string) (string, error) {
 	const myName = "myFunction"
 
 	vm := goja.New()
+	timer := time.AfterFunc(nFunctionEvalTimeout, func() {
+		vm.Interrupt("n-function execution timed out")
+	})
+	defer timer.Stop()
+
 	_, err := vm.RunString(myName + "=" + jsFunction)
 	if err != nil {
 		return "", err
@@ -155,28 +204,38 @@ func evalJavascript(jsFunction, arg string) (string, error) {
 }
 
 func (config playerConfig) getNFunction() (string, error) {
-	nameResult := nFunctionNameRegexp.FindSubmatch(config)
-	if len(nameResult) == 0 {
-		return "", errors.New("unable to extract n-function name")
+	if nameResult := nFunctionNameRegexp.FindSubmatch(config); len(nameResult) > 0 {
+		var name string
+		if idx, _ := strconv.Atoi(string(nameResult[2])); idx == 0 {
+			name = string(nameResult[4])
+		} else {
+			name = string(nameResult[1])
+		}
+		if body, err := config.extraFunction(name); err == nil {
+			return body, nil
+		}
 	}
-
-	var name string
-	if idx, _ := strconv.Atoi(string(nameResult[2])); idx == 0 {
-		name = string(nameResult[4])
-	} else {
-		name = string(nameResult[1])
+	if direct := nFunctionDirectNameRegexp.FindSubmatch(config); len(direct) > 1 {
+		return config.extraFunction(string(direct[1]))
 	}
-
-	return config.extraFunction(name)
-
+	return "", errors.New("unable to extract n-function name")
 }
 
 func (config playerConfig) extraFunction(name string) (string, error) {
-	// find the beginning of the function
-	def := []byte(name + "=function(")
-	start := bytes.Index(config, def)
+	// Support assignment ("name=function("), var declaration ("var name=function("),
+	// and named function declaration ("function name(").
+	var start int = -1
+	for _, candidate := range [][]byte{
+		[]byte(name + "=function("),
+		[]byte("function " + name + "("),
+	} {
+		if idx := bytes.Index(config, candidate); idx >= 0 {
+			start = idx
+			break
+		}
+	}
 	if start < 0 {
-		return "", fmt.Errorf("unable to extract n-function body: looking for '%s'", def)
+		return "", fmt.Errorf("unable to extract n-function body: looking for '%s=function('", name)
 	}
 
 	// start after the first curly bracket

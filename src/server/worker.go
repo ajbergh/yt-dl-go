@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -180,10 +181,20 @@ func codecFamily(codecs string) string {
 		return "av1"
 	case strings.Contains(codecs, "vp09") || strings.Contains(codecs, "vp9"):
 		return "vp9"
+	case strings.Contains(codecs, "vp08") || strings.Contains(codecs, "vp8"):
+		return "vp8"
+	case strings.Contains(codecs, "hvc1") || strings.Contains(codecs, "hev1") || strings.Contains(codecs, "hevc"):
+		return "hevc"
 	case strings.Contains(codecs, "avc1") || strings.Contains(codecs, "h264"):
 		return "h264"
 	case strings.Contains(codecs, "opus"):
 		return "opus"
+	case strings.Contains(codecs, "vorbis"):
+		return "vorbis"
+	case strings.Contains(codecs, "ec-3"):
+		return "eac3"
+	case strings.Contains(codecs, "ac-3"):
+		return "ac3"
 	case strings.Contains(codecs, "mp4a"):
 		return "aac"
 	default:
@@ -390,24 +401,30 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 	var aacAudio *youtube.Format
 	var opusAudio *youtube.Format
 	var mp4OpusAudio *youtube.Format
+	var otherAudio *youtube.Format
 	for i := range video.Formats {
 		f := &video.Formats[i]
 		kind, codecs, ok := formatType(f)
 		if !ok || f.AudioChannels <= 0 || f.Height != 0 || !isAdaptiveEligible(f) {
 			continue
 		}
+		family := codecFamily(codecs)
 		switch {
-		case kind == "audio/mp4" && codecFamily(codecs) == "aac":
+		case kind == "audio/mp4" && family == "aac":
 			if betterAudioFormat(f, aacAudio) {
 				aacAudio = f
 			}
-		case kind == "audio/webm" && codecFamily(codecs) == "opus":
+		case kind == "audio/webm" && family == "opus":
 			if betterAudioFormat(f, opusAudio) {
 				opusAudio = f
 			}
-		case kind == "audio/mp4" && codecFamily(codecs) == "opus":
+		case kind == "audio/mp4" && family == "opus":
 			if betterAudioFormat(f, mp4OpusAudio) {
 				mp4OpusAudio = f
+			}
+		case (kind == "audio/mp4" && (family == "eac3" || family == "ac3")) || (kind == "audio/webm" && family == "vorbis"):
+			if betterAudioFormat(f, otherAudio) {
+				otherAudio = f
 			}
 		}
 	}
@@ -465,14 +482,18 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 	}
 
 	// Support YouTube's primary AV1-in-MP4 streams (itags 394-402, 571, 694-702),
-	// VP9-in-MP4 (HDR), Opus-in-MP4, and cross-container pairs (e.g. MP4 video +
-	// Opus audio or WebM video + AAC audio) via pure-Go Matroska (.mkv) remuxing.
+	// VP9-in-MP4 (HDR), HEVC/VP8, Opus-in-MP4, EAC3/AC3/Vorbis, and cross-container
+	// pairs (e.g. MP4 video + Opus audio or WebM video + AAC audio) via pure-Go
+	// Matroska (.mkv) remuxing.
 	bestAnyAudio := opusAudio
 	if bestAnyAudio == nil {
 		bestAnyAudio = mp4OpusAudio
 	}
 	if bestAnyAudio == nil {
 		bestAnyAudio = aacAudio
+	}
+	if bestAnyAudio == nil {
+		bestAnyAudio = otherAudio
 	}
 	var adaptiveAV1MP4 streamSelection
 	var adaptiveVP9MP4 streamSelection
@@ -486,7 +507,7 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 				continue
 			}
 			family := codecFamily(codecs)
-			if family != "h264" && family != "vp9" && family != "av1" {
+			if family != "h264" && family != "vp9" && family != "av1" && family != "hevc" && family != "vp8" {
 				continue
 			}
 			pairAudio := bestAnyAudio
@@ -522,6 +543,17 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 		}
 	}
 
+	// Prefer native MP4/WebM over MKV when height and FPS are equal, while still
+	// upgrading to higher resolution or FPS across all supported adaptive formats
+	// (including AV1/VP9-in-MP4 and cross-container MKV) before falling back to
+	// lower-resolution progressive streams.
+	betterQualityTier := func(candidate, current *youtube.Format) bool {
+		if current == nil {
+			return true
+		}
+		ch, curh := formatQualityHeight(candidate), formatQualityHeight(current)
+		return ch > curh || (ch == curh && candidate.FPS > current.FPS)
+	}
 	var bestAutomatic streamSelection
 	if adaptiveMP4.video != nil && (progressiveMP4 != nil || progressive.video == nil) {
 		bestAutomatic = adaptiveMP4
@@ -529,17 +561,20 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 	if adaptiveWebM.video != nil && (bestAutomatic.video == nil || betterVideoFormat(adaptiveWebM.video, bestAutomatic.video)) {
 		bestAutomatic = adaptiveWebM
 	}
-	if adaptiveVP9MP4.video != nil && (bestAutomatic.video == nil || formatQualityHeight(adaptiveVP9MP4.video) > formatQualityHeight(bestAutomatic.video)) {
+	if adaptiveVP9MP4.video != nil && (bestAutomatic.video == nil || betterQualityTier(adaptiveVP9MP4.video, bestAutomatic.video)) {
 		bestAutomatic = adaptiveVP9MP4
 	}
-	if adaptiveAV1MP4.video != nil && (bestAutomatic.video == nil || formatQualityHeight(adaptiveAV1MP4.video) > formatQualityHeight(bestAutomatic.video)) {
+	if adaptiveAV1MP4.video != nil && (bestAutomatic.video == nil || betterQualityTier(adaptiveAV1MP4.video, bestAutomatic.video)) {
 		bestAutomatic = adaptiveAV1MP4
+	}
+	isDistinctCrossMKV := adaptiveCrossMKV.video != nil &&
+		(adaptiveMP4.video == nil || adaptiveCrossMKV.video != adaptiveMP4.video || adaptiveCrossMKV.audio != adaptiveMP4.audio)
+	if isDistinctCrossMKV && (bestAutomatic.video == nil || betterQualityTier(adaptiveCrossMKV.video, bestAutomatic.video)) {
+		bestAutomatic = adaptiveCrossMKV
 	}
 	if progressive.video != nil && (bestAutomatic.video == nil || !betterVideoFormat(bestAutomatic.video, progressive.video)) {
 		bestAutomatic = progressive
 	}
-	// Preserve existing selections, but allow a verified adaptive MP4 or
-	// cross-container MKV pair when no previously eligible representation exists.
 	if bestAutomatic.video == nil && adaptiveMP4.video != nil {
 		bestAutomatic = adaptiveMP4
 	}
@@ -1257,6 +1292,9 @@ func (s *server) refreshProgressLocked(j *jobState) {
 func (s *server) updateProgress(j *jobState, index int, downloaded, total int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if j.itemProgress == nil {
+		j.itemProgress = make(map[int]*itemProgress)
+	}
 	item := j.itemProgress[index]
 	if item == nil {
 		item = &itemProgress{progressAt: time.Now()}
@@ -1404,6 +1442,10 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 	if len(files) == 0 {
 		return errAudioConvert
 	}
+	// Network transfer is complete for all paths (including progressive video,
+	// original audio, and single-file HLS). Free the download slot before
+	// metadata tagging, sidecar download, and output publication.
+	s.releaseDownloadSlot(j, current)
 	committed := false
 	defer func() {
 		if committed {
@@ -3259,6 +3301,7 @@ type adaptiveRangePolicy struct {
 	onNativeFailure  func(error)
 	onNativeProgress func(int64)
 	onNativeBytes    func(int64)
+	onNativeAcquired func()
 }
 
 func (s *server) downloadAdaptiveRanges(ctx context.Context, j *jobState, engine nativeClient, video *youtube.Video, format *youtube.Format, path, partKey string, itemIndex int, budget int64, progress func(int64), browserProvider browserMediaProvider, policies ...adaptiveRangePolicy) (result int64, browserUsed bool, err error) {
@@ -3416,7 +3459,7 @@ func (s *server) downloadAdaptiveRanges(ctx context.Context, j *jobState, engine
 	}
 	var observer nativeRangeObserver
 	if len(policies) > 0 {
-		observer = nativeRangeObserver{failure: policies[0].onNativeFailure, progress: policies[0].onNativeProgress, bytesProgress: policies[0].onNativeBytes}
+		observer = nativeRangeObserver{failure: policies[0].onNativeFailure, progress: policies[0].onNativeProgress, bytesProgress: policies[0].onNativeBytes, acquired: policies[0].onNativeAcquired}
 	}
 	result, err = s.downloadNativeRangeWindows(ctx, engine, video.ID, format, f, start, profileID, func(offset int64) error {
 		if checkpointErr := s.saveDownloadPart(j, video.ID, itemIndex, partKey, path, "native-range", format, offset, profileID); checkpointErr != nil {
@@ -3823,9 +3866,18 @@ func (r idleDeadlineReader) Read(buffer []byte) (int, error) {
 }
 
 func copyStream(ctx context.Context, dst io.Writer, src io.Reader, budget, expected int64, progress func(int64)) (int64, error) {
+	buffered := bufio.NewWriterSize(dst, muxIOBufferSize)
 	buffer := make([]byte, 64*1024)
 	var written int64
+	var lastReported int64
+	var lastReportAt time.Time
 	emptyReads := 0
+	flush := func() error {
+		if err := buffered.Flush(); err != nil {
+			return errStorage
+		}
+		return nil
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return written, err
@@ -3848,19 +3900,29 @@ func copyStream(ctx context.Context, dst io.Writer, src io.Reader, budget, expec
 			return written, errLength
 		}
 		if n > 0 {
-			count, writeErr := dst.Write(buffer[:n])
+			count, writeErr := buffered.Write(buffer[:n])
 			written += int64(count)
 			if writeErr != nil || count != n {
 				return written, errStorage
 			}
 			emptyReads = 0
-			progress(written)
+			if progress != nil && (lastReportAt.IsZero() || written-lastReported >= 256*1024 || time.Since(lastReportAt) >= 100*time.Millisecond) {
+				progress(written)
+				lastReported = written
+				lastReportAt = time.Now()
+			}
 		} else {
 			emptyReads++
 		}
 		if readErr == io.EOF {
+			if err := flush(); err != nil {
+				return written, err
+			}
 			if written == 0 || (expected > 0 && written != expected) {
 				return written, errLength
+			}
+			if progress != nil && written != lastReported {
+				progress(written)
 			}
 			return written, ctx.Err()
 		}

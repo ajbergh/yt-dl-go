@@ -23,11 +23,17 @@ func (s *server) conversionLimit() int {
 	return max(1, min(maxConversionSlots, runtime.NumCPU()/2))
 }
 
-// beginConversion frees the item's download slot, then waits for a conversion
-// slot. It returns false (with the slot state consistent) when ctx ends first.
-// Callers pair a true result with endConversion.
-func (s *server) beginConversion(ctx context.Context, j *jobState, index int) bool {
+// releaseDownloadSlot hands back the item's download slot (and single-video job
+// slot) once network transfer finishes so queued downloads can start while
+// metadata tagging, sidecar fetching, or publication runs. Safe to call more
+// than once for the same item.
+func (s *server) releaseDownloadSlot(j *jobState, index int) {
 	s.mu.Lock()
+	s.releaseDownloadSlotLocked(j, index)
+	s.mu.Unlock()
+}
+
+func (s *server) releaseDownloadSlotLocked(j *jobState, index int) {
 	if s.scheduleChanged == nil {
 		s.scheduleChanged = make(chan struct{})
 	}
@@ -38,7 +44,7 @@ func (s *server) beginConversion(ctx context.Context, j *jobState, index int) bo
 				s.activeItems--
 			}
 			// Release single-video job download capacity so the next queued job
-			// can start downloading immediately while this item converts/muxes.
+			// can start downloading immediately while this item converts/muxes/publishes.
 			if j.Kind == "video" && j.holdsJobSlot {
 				j.holdsJobSlot = false
 				if s.activeDownloadJobs > 0 {
@@ -47,6 +53,16 @@ func (s *server) beginConversion(ctx context.Context, j *jobState, index int) bo
 			}
 			s.notifySchedulerLocked()
 		}
+	}
+}
+
+// beginConversion frees the item's download slot, then waits for a conversion
+// slot. It returns false (with the slot state consistent) when ctx ends first.
+// Callers pair a true result with endConversion.
+func (s *server) beginConversion(ctx context.Context, j *jobState, index int) bool {
+	s.mu.Lock()
+	s.releaseDownloadSlotLocked(j, index)
+	if j != nil && j.itemProgress != nil {
 		if progress := j.itemProgress[index]; progress != nil {
 			progress.waiting, progress.speed = true, 0
 			s.refreshQueueItemLocked(j, index)

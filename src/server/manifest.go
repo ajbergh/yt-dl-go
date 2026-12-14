@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -244,6 +245,7 @@ func (s *server) fetchManifestBytes(ctx context.Context, rawURL string) ([]byte,
 	if err != nil {
 		return nil, errRead
 	}
+	req.Header.Set("User-Agent", youtube.WebClient.UserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -262,6 +264,85 @@ func (s *server) fetchManifestBytes(ctx context.Context, rawURL string) ([]byte,
 	return data, nil
 }
 
+// downloadManifestStreamFile streams a single un-ranged manifest track (such as
+// a DASH SegmentBase URL) directly to disk with bounded memory instead of
+// buffering the whole track in RAM under maxSABRPartBytes.
+func (s *server) downloadManifestStreamFile(ctx context.Context, client *http.Client, seg manifestSegment, outputPath string, budget int64, progress func(int64)) (int64, error) {
+	parsed, err := url.Parse(seg.url)
+	if err != nil {
+		return 0, errRead
+	}
+	var lastErr error
+	for attempt := 0; attempt < adaptiveRangeAttempts; attempt++ {
+		if attempt > 0 {
+			if err := waitAdaptiveRangeRetry(ctx, attempt); err != nil {
+				return 0, err
+			}
+		}
+		written, err := func() (int64, error) {
+			release, acquireErr := acquireNativeHost(ctx, parsed.Host)
+			if acquireErr != nil {
+				return 0, acquireErr
+			}
+			defer release()
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, seg.url, nil)
+			if reqErr != nil {
+				return 0, errRead
+			}
+			req.Header.Set("User-Agent", youtube.WebClient.UserAgent)
+			req.Header.Set("Accept-Encoding", "identity")
+			resp, doErr := client.Do(req)
+			if doErr != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
+				return 0, errRead
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return 0, errRead
+			}
+			file, openErr := os.OpenFile(outputPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+			if openErr != nil {
+				return 0, errStorage
+			}
+			reader := s.bandwidthReader(ctx, newIdleDeadlineReader(resp.Body, transferIdleTimeout, func() { _ = resp.Body.Close() }))
+			expected := resp.ContentLength
+			if expected < 0 {
+				expected = 0
+			}
+			n, copyErr := copyStream(ctx, file, reader, budget, expected, func(total int64) {
+				if progress != nil {
+					progress(total)
+				}
+			})
+			if copyErr != nil {
+				_ = file.Close()
+				_ = os.Remove(outputPath)
+				return n, copyErr
+			}
+			if syncErr := file.Sync(); syncErr != nil {
+				_ = file.Close()
+				_ = os.Remove(outputPath)
+				return n, errStorage
+			}
+			if closeErr := file.Close(); closeErr != nil {
+				_ = os.Remove(outputPath)
+				return n, errStorage
+			}
+			return n, nil
+		}()
+		if err == nil {
+			return written, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil || errors.Is(err, errLimit) || errors.Is(err, errStorage) {
+			return written, err
+		}
+	}
+	return 0, lastErr
+}
+
 // downloadManifestSegments fetches ordered segments in parallel using up to
 // nativeRangeConcurrency workers with a bounded lookahead window so a slow
 // segment cannot grow in-memory buffers without bound.
@@ -272,6 +353,9 @@ func (s *server) downloadManifestSegments(ctx context.Context, segments []manife
 	client := s.rangeHTTPClient
 	if client == nil {
 		client = pooledNativeHTTPClient(0)
+	}
+	if len(segments) == 1 && !segments[0].hasRange {
+		return s.downloadManifestStreamFile(ctx, client, segments[0], outputPath, budget, progress)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -432,6 +516,7 @@ func (s *server) fetchManifestSegment(ctx context.Context, client *http.Client, 
 	if err != nil {
 		return nil, errRead
 	}
+	req.Header.Set("User-Agent", youtube.WebClient.UserAgent)
 	if seg.hasRange {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", seg.rangeStart, seg.rangeEnd))
 		req.Header.Set("Accept-Encoding", "identity")
@@ -594,11 +679,96 @@ func parseISODurationSeconds(raw string) float64 {
 	return total
 }
 
-func expandDASHTemplate(template, repID string, number, timestamp int64) string {
-	out := strings.ReplaceAll(template, "$RepresentationID$", repID)
-	out = strings.ReplaceAll(out, "$Number$", strconv.FormatInt(number, 10))
-	out = strings.ReplaceAll(out, "$Time$", strconv.FormatInt(timestamp, 10))
-	return out
+func formatDASHInt(value int64, formatTag string) string {
+	if formatTag == "" {
+		return strconv.FormatInt(value, 10)
+	}
+	// ISO/IEC 23009-1 allows %0[width][d|x|X|u] (e.g. %05d).
+	if len(formatTag) < 2 || formatTag[0] != '%' {
+		return strconv.FormatInt(value, 10)
+	}
+	verb := formatTag[len(formatTag)-1]
+	widthSpec := formatTag[1 : len(formatTag)-1]
+	zeroPad := false
+	if strings.HasPrefix(widthSpec, "0") {
+		zeroPad = true
+		widthSpec = widthSpec[1:]
+	}
+	width := 0
+	if widthSpec != "" {
+		parsed, err := strconv.Atoi(widthSpec)
+		if err != nil || parsed < 0 || parsed > 32 {
+			return strconv.FormatInt(value, 10)
+		}
+		width = parsed
+	}
+	var goVerb string
+	switch verb {
+	case 'd', 'u':
+		goVerb = "d"
+	case 'x':
+		goVerb = "x"
+	case 'X':
+		goVerb = "X"
+	default:
+		return strconv.FormatInt(value, 10)
+	}
+	if width > 0 {
+		if zeroPad {
+			return fmt.Sprintf("%0*"+goVerb, width, value)
+		}
+		return fmt.Sprintf("%*"+goVerb, width, value)
+	}
+	return fmt.Sprintf("%"+goVerb, value)
+}
+
+func expandDASHTemplate(template, repID string, bandwidth, number, timestamp int64) string {
+	if !strings.Contains(template, "$") {
+		return template
+	}
+	var out strings.Builder
+	out.Grow(len(template) + 16)
+	for i := 0; i < len(template); {
+		dollar := strings.IndexByte(template[i:], '$')
+		if dollar < 0 {
+			out.WriteString(template[i:])
+			break
+		}
+		out.WriteString(template[i : i+dollar])
+		i += dollar + 1
+		end := strings.IndexByte(template[i:], '$')
+		if end < 0 {
+			out.WriteByte('$')
+			out.WriteString(template[i:])
+			break
+		}
+		token := template[i : i+end]
+		i += end + 1
+		if token == "" {
+			out.WriteByte('$')
+			continue
+		}
+		name, formatTag := token, ""
+		if pct := strings.IndexByte(token, '%'); pct > 0 {
+			name = token[:pct]
+			formatTag = token[pct:]
+		}
+		switch name {
+		case "RepresentationID":
+			out.WriteString(repID)
+		case "Number":
+			out.WriteString(formatDASHInt(number, formatTag))
+		case "Time":
+			out.WriteString(formatDASHInt(timestamp, formatTag))
+		case "Bandwidth":
+			out.WriteString(formatDASHInt(bandwidth, formatTag))
+		default:
+			out.WriteByte('$')
+			out.WriteString(token)
+			out.WriteByte('$')
+		}
+	}
+	return out.String()
 }
 
 func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRepresentation, durationSeconds float64) ([]manifestSegment, error) {
@@ -640,7 +810,7 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 	if tmpl != nil && tmpl.Media != "" && tmpl.SegmentTimeline != nil && len(tmpl.SegmentTimeline.Entries) > 0 {
 		var segs []manifestSegment
 		if tmpl.Initialization != "" {
-			initRef := expandDASHTemplate(tmpl.Initialization, rep.ID, tmpl.StartNumber, 0)
+			initRef := expandDASHTemplate(tmpl.Initialization, rep.ID, rep.Bandwidth, tmpl.StartNumber, 0)
 			initURL, err := resolveManifestRef(effectiveBase, initRef)
 			if err != nil {
 				return nil, err
@@ -664,7 +834,7 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 				if len(segs) >= maxManifestSegments {
 					return nil, errManifest
 				}
-				ref := expandDASHTemplate(tmpl.Media, rep.ID, num, curTime)
+				ref := expandDASHTemplate(tmpl.Media, rep.ID, rep.Bandwidth, num, curTime)
 				u, err := resolveManifestRef(effectiveBase, ref)
 				if err != nil {
 					return nil, err
@@ -691,7 +861,7 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 		}
 		var segs []manifestSegment
 		if tmpl.Initialization != "" {
-			initRef := expandDASHTemplate(tmpl.Initialization, rep.ID, tmpl.StartNumber, 0)
+			initRef := expandDASHTemplate(tmpl.Initialization, rep.ID, rep.Bandwidth, tmpl.StartNumber, 0)
 			initURL, err := resolveManifestRef(effectiveBase, initRef)
 			if err != nil {
 				return nil, err
@@ -703,7 +873,7 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 			num = 1
 		}
 		for i := 0; i < count; i++ {
-			ref := expandDASHTemplate(tmpl.Media, rep.ID, num+int64(i), int64(i)*tmpl.Duration)
+			ref := expandDASHTemplate(tmpl.Media, rep.ID, rep.Bandwidth, num+int64(i), int64(i)*tmpl.Duration)
 			u, err := resolveManifestRef(effectiveBase, ref)
 			if err != nil {
 				return nil, err
@@ -852,23 +1022,31 @@ func (s *server) transferDASHManifest(ctx context.Context, j *jobState, video *y
 		_ = os.Remove(outputPart)
 	}()
 
+	pairCtx, cancelPair := context.WithCancel(ctx)
+	defer cancelPair()
 	var vBytes, aBytes atomic.Int64
 	var vErr, aErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, vErr = s.downloadManifestSegments(ctx, vTrack.segments, videoPart, budget, func(n int64) {
+		_, vErr = s.downloadManifestSegments(pairCtx, vTrack.segments, videoPart, budget, func(n int64) {
 			vBytes.Store(n)
 			s.updateProgress(j, queueIndex, vBytes.Load()+aBytes.Load(), 0)
 		})
+		if vErr != nil {
+			cancelPair()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, aErr = s.downloadManifestSegments(ctx, aTrack.segments, audioPart, budget, func(n int64) {
+		_, aErr = s.downloadManifestSegments(pairCtx, aTrack.segments, audioPart, budget, func(n int64) {
 			aBytes.Store(n)
 			s.updateProgress(j, queueIndex, vBytes.Load()+aBytes.Load(), 0)
 		})
+		if aErr != nil {
+			cancelPair()
+		}
 	}()
 	wg.Wait()
 	if vErr != nil {
@@ -971,13 +1149,15 @@ func (s *server) transferHLSManifest(ctx context.Context, j *jobState, video *yo
 	}
 
 	if len(audioSegs) == 0 {
-		// Single muxed fMP4 HLS stream.
+		// Single muxed HLS stream: fMP4 when #EXT-X-MAP is present, or standard
+		// MPEG-TS (.ts) otherwise.
+		ext, outMime := "mp4", "video/mp4"
 		if videoPlaylist.init == nil {
-			return result, errManifest
+			ext, outMime = "ts", "video/mp2t"
 		}
 		result = mediaFile{
-			ID: randomID(16), Name: fmt.Sprintf("%06d-%s.mp4", outputIndex, video.ID),
-			Height: selected.height, MimeType: "video/mp4",
+			ID: randomID(16), Name: fmt.Sprintf("%06d-%s.%s", outputIndex, video.ID, ext),
+			Height: selected.height, MimeType: outMime,
 			naming: namingValues{Codec: codecFamily(selected.codecs)},
 		}
 		applyVideoMetadata(&result, video)
@@ -998,9 +1178,15 @@ func (s *server) transferHLSManifest(ctx context.Context, j *jobState, video *yo
 		result.Size = size
 		return result, nil
 	}
+	if videoPlaylist.init == nil {
+		return result, errManifest
+	}
 
+	hlsAudioIsAAC := !strings.Contains(strings.ToLower(selected.codecs), "opus") &&
+		!strings.Contains(strings.ToLower(selected.codecs), "ec-3") &&
+		!strings.Contains(strings.ToLower(selected.codecs), "ac-3")
 	ext, outMime := "mkv", "video/x-matroska"
-	if codecFamily(selected.codecs) == "h264" {
+	if codecFamily(selected.codecs) == "h264" && hlsAudioIsAAC {
 		ext, outMime = "mp4", "video/mp4"
 	}
 	result = mediaFile{
@@ -1021,23 +1207,31 @@ func (s *server) transferHLSManifest(ctx context.Context, j *jobState, video *yo
 		_ = os.Remove(outputPart)
 	}()
 
+	pairCtx, cancelPair := context.WithCancel(ctx)
+	defer cancelPair()
 	var vBytes, aBytes atomic.Int64
 	var vErr, aErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, vErr = s.downloadManifestSegments(ctx, videoSegs, videoPart, budget, func(n int64) {
+		_, vErr = s.downloadManifestSegments(pairCtx, videoSegs, videoPart, budget, func(n int64) {
 			vBytes.Store(n)
 			s.updateProgress(j, queueIndex, vBytes.Load()+aBytes.Load(), 0)
 		})
+		if vErr != nil {
+			cancelPair()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, aErr = s.downloadManifestSegments(ctx, audioSegs, audioPart, budget, func(n int64) {
+		_, aErr = s.downloadManifestSegments(pairCtx, audioSegs, audioPart, budget, func(n int64) {
 			aBytes.Store(n)
 			s.updateProgress(j, queueIndex, vBytes.Load()+aBytes.Load(), 0)
 		})
+		if aErr != nil {
+			cancelPair()
+		}
 	}()
 	wg.Wait()
 	if vErr != nil {
@@ -1056,6 +1250,16 @@ func (s *server) transferHLSManifest(ctx context.Context, j *jobState, video *yo
 		err = muxMP4(ctx, videoPart, audioPart, outputPart,
 			&youtube.Format{Width: selected.width, Height: selected.height},
 			&youtube.Format{AudioChannels: 2})
+		if err != nil && ctx.Err() == nil {
+			// If the HLS audio track turned out to be non-AAC (e.g. Opus/EC-3),
+			// fall back cleanly to Matroska (.mkv) remuxing.
+			_ = os.Remove(outputPart)
+			outMime = "video/x-matroska"
+			result.Name = fmt.Sprintf("%06d-%s.mkv", outputIndex, video.ID)
+			result.MimeType = outMime
+			path = filepath.Join(j.dir, result.Name)
+			err = muxMKVForDimensions(ctx, videoPart, audioPart, outputPart, "video/mp4", "audio/mp4", selected.width, selected.height)
+		}
 	} else {
 		err = muxMKVForDimensions(ctx, videoPart, audioPart, outputPart, "video/mp4", "audio/mp4", selected.width, selected.height)
 	}

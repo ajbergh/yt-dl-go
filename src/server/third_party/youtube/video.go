@@ -48,16 +48,58 @@ func (v *Video) isVideoFromInfoDownloadable(prData playerResponseData) error {
 	return v.isVideoDownloadable(prData, false)
 }
 
-var playerResponsePattern = regexp.MustCompile(`var ytInitialPlayerResponse\s*=\s*(\{.+?\});`)
+var playerResponseMarkerPattern = regexp.MustCompile(`(?:var\s+)?ytInitialPlayerResponse\s*=\s*\{`)
+
+// extractJSONObject extracts a balanced JSON object starting at the opening '{'
+// at index 0 of src, respecting JSON string literals and backslash escapes.
+func extractJSONObject(src []byte) ([]byte, bool) {
+	if len(src) == 0 || src[0] != '{' {
+		return nil, false
+	}
+	depth := 0
+	inString := false
+	escaped := false
+	for i, b := range src {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch b {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return src[:i+1], true
+			}
+		}
+	}
+	return nil, false
+}
 
 func (v *Video) parseVideoPage(body []byte) error {
-	initialPlayerResponse := playerResponsePattern.FindSubmatch(body)
-	if len(initialPlayerResponse) < 2 {
+	loc := playerResponseMarkerPattern.FindIndex(body)
+	if loc == nil {
+		return errors.New("no ytInitialPlayerResponse found in the server's answer")
+	}
+	initialPlayerResponse, ok := extractJSONObject(body[loc[1]-1:])
+	if !ok {
 		return errors.New("no ytInitialPlayerResponse found in the server's answer")
 	}
 
 	var prData playerResponseData
-	if err := json.Unmarshal(initialPlayerResponse[1], &prData); err != nil {
+	if err := json.Unmarshal(initialPlayerResponse, &prData); err != nil {
 		return fmt.Errorf("unable to parse player response JSON: %w", err)
 	}
 
@@ -115,10 +157,14 @@ func (v *Video) extractDataFromPlayerResponse(prData playerResponseData) error {
 		v.Duration = time.Duration(seconds) * time.Second
 	}
 
-	if str := prData.Microformat.PlayerMicroformatRenderer.PublishDate; str != "" {
-		if publishDate, err := time.Parse(time.RFC3339, str); err == nil {
+	dateStr := prData.Microformat.PlayerMicroformatRenderer.PublishDate
+	if dateStr == "" {
+		dateStr = prData.Microformat.PlayerMicroformatRenderer.UploadDate
+	}
+	if dateStr != "" {
+		if publishDate, err := time.Parse(time.RFC3339, dateStr); err == nil {
 			v.PublishDate = publishDate.UTC()
-		} else if publishDate, err := time.Parse(dateFormat, str); err == nil {
+		} else if publishDate, err := time.Parse(dateFormat, dateStr); err == nil {
 			v.PublishDate = publishDate.UTC()
 		}
 	}

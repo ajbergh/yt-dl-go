@@ -98,9 +98,13 @@ func (c *Client) videoFromID(ctx context.Context, id string) (*Video, error) {
 	// return early if all good
 	if err = v.parseVideoInfo(body); err == nil {
 		// Only fetch the HTML watch page when Innertube did not already return
-		// a publish date, and never fail an otherwise valid video over it.
+		// a publish date, bound it tightly so slow HTML fetches never stall
+		// downloads, and never fail an otherwise valid video over it.
 		if v.PublishDate.IsZero() {
-			if html, htmlErr := c.httpGetBodyBytes(ctx, "https://www.youtube.com/watch?v="+id+"&bpctr=9999999999&has_verified=1"); htmlErr == nil {
+			watchCtx, cancelWatch := context.WithTimeout(ctx, 5*time.Second)
+			html, htmlErr := c.httpGetBodyBytes(watchCtx, "https://www.youtube.com/watch?v="+id+"&bpctr=9999999999&has_verified=1")
+			cancelWatch()
+			if htmlErr == nil {
 				videoFromHtml := Video{ID: id}
 				if videoFromHtml.parseVideoPage(html) == nil && !videoFromHtml.PublishDate.IsZero() {
 					v.PublishDate = videoFromHtml.PublishDate
@@ -551,7 +555,9 @@ func (c *Client) httpDo(req *http.Request) (*http.Response, error) {
 		client = http.DefaultClient
 	}
 
-	req.Header.Set("User-Agent", c.client.UserAgent)
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", c.client.UserAgent)
+	}
 	req.Header.Set("Origin", "https://youtube.com")
 	req.Header.Set("Sec-Fetch-Mode", "navigate")
 
@@ -718,6 +724,8 @@ func (c *Client) getVisitorId(ctx context.Context) (string, error) {
 	}
 }
 
+const visitorIdFallbackCooldown = 15 * time.Minute
+
 func (c *Client) refreshVisitorId(ctx context.Context) error {
 	const sep = "\nytcfg.set("
 
@@ -737,6 +745,10 @@ func (c *Client) refreshVisitorId(ctx context.Context) error {
 	}
 	_, data1, found := strings.Cut(string(data), sep)
 	if !found {
+		// Avoid re-fetching the homepage on every Innertube call when YouTube
+		// omits ytcfg.set; fall back to synthetic visitor data for a cooldown window.
+		c.visitorId.value = randomVisitorData("US")
+		c.visitorId.updated = time.Now().Add(-VisitorIdMaxAge + visitorIdFallbackCooldown)
 		return nil
 	}
 	var value struct {
@@ -750,10 +762,16 @@ func (c *Client) refreshVisitorId(ctx context.Context) error {
 		return err
 	}
 
-	if c.visitorId.value, err = url.PathUnescape(value.InnertubeContext.Client.VisitorData); err != nil {
+	unescaped, err := url.PathUnescape(value.InnertubeContext.Client.VisitorData)
+	if err != nil {
 		return err
 	}
-
+	if unescaped == "" {
+		c.visitorId.value = randomVisitorData("US")
+		c.visitorId.updated = time.Now().Add(-VisitorIdMaxAge + visitorIdFallbackCooldown)
+		return nil
+	}
+	c.visitorId.value = unescaped
 	c.visitorId.updated = time.Now()
 	return nil
 }

@@ -70,10 +70,82 @@ func rewriteContainerMetadata(ctx context.Context, j *jobState, file mediaFile, 
 	case "video/mp4", "audio/mp4":
 		return rewriteISOContainerFile(ctx, filepath.Join(j.dir, file.Name), metadata, maxBytes)
 	case "video/webm", "audio/webm", "video/x-matroska":
-		return rewriteWebMContainerFile(ctx, filepath.Join(j.dir, file.Name), metadata, maxBytes)
+		path := filepath.Join(j.dir, file.Name)
+		if size, embedded, err := embedWebMMetadataInPlace(ctx, path, metadata, maxBytes); err != nil {
+			return 0, err
+		} else if embedded {
+			return size, nil
+		}
+		return rewriteWebMContainerFile(ctx, path, metadata, maxBytes)
 	default:
 		return file.Size, nil
 	}
+}
+
+// embedWebMMetadataInPlace writes WebM/MKV Tags, Attachments, and Chapters into
+// the pre-allocated Void gap between Cues and the first Cluster without copying
+// the media clusters or shifting any SeekHead/CueClusterPosition offsets.
+func embedWebMMetadataInPlace(ctx context.Context, path string, metadata containerTagMetadata, maxBytes int64) (int64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	metadataBytes, err := makeWebMMetadataBox(metadata)
+	if err != nil {
+		return 0, false, errMux
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0600)
+	if err != nil {
+		return 0, false, errStorage
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return 0, false, errStorage
+	}
+	fileSize := info.Size()
+	if len(metadataBytes) == 0 {
+		return fileSize, true, nil
+	}
+	if maxBytes > 0 && fileSize > maxBytes {
+		return 0, false, errLimit
+	}
+	layout, err := readWebMLayoutDetail(file, fileSize)
+	if err != nil {
+		return 0, false, nil
+	}
+	gap := layout.clusterStart - layout.cuesEnd
+	need := int64(len(metadataBytes))
+	if gap < need || (gap > need && gap-need < 2) {
+		return 0, false, nil
+	}
+	// Only overwrite [cuesEnd, clusterStart) when every byte is EBML Void padding.
+	for off := layout.cuesEnd; off < layout.clusterStart; {
+		elem, eErr := readEBMLElementHeader(file, off, fileSize)
+		if eErr != nil || elem.unknown || !bytes.Equal(elem.id, ebml.ElementVoid.Bytes()) {
+			return 0, false, nil
+		}
+		off = elem.end
+	}
+	voidPad, err := makeEBMLVoid(gap - need)
+	if err != nil {
+		return 0, false, nil
+	}
+	payload := make([]byte, 0, gap)
+	payload = append(payload, voidPad...)
+	payload = append(payload, metadataBytes...)
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	if n, writeErr := file.WriteAt(payload, layout.cuesEnd); writeErr != nil || int64(n) != gap {
+		return 0, false, errStorage
+	}
+	if err := file.Sync(); err != nil {
+		return 0, false, errStorage
+	}
+	if err := file.Close(); err != nil {
+		return 0, false, errStorage
+	}
+	return fileSize, true, nil
 }
 
 func replaceManagedFile(path string, maxBytes int64, rewrite func(*os.File, *os.File) error) (int64, error) {
@@ -724,39 +796,75 @@ func readEBMLElementHeader(source io.ReaderAt, offset, limit int64) (ebmlElement
 	return ebmlElementHeader{id: id, headerLen: idLen + sizeLen, dataStart: dataStart, end: end, unknown: unknown}, nil
 }
 
+type webMSeekEntry struct {
+	SeekID       []byte `ebml:"SeekID"`
+	SeekPosition uint64 `ebml:"SeekPosition"`
+}
+
+type webMSeekHead struct {
+	Seek []webMSeekEntry `ebml:"Seek"`
+}
+
+type webMLayout struct {
+	segmentDataStart int64
+	seekHeadStart    int64
+	seekHeadEnd      int64
+	seekHeadRegionEnd int64
+	cuesStart        int64
+	cuesEnd          int64
+	clusterStart     int64
+}
+
 func readWebMLayout(source *os.File, fileSize int64) (segmentDataStart, cuesStart, cuesEnd, clusterStart int64, err error) {
+	layout, err := readWebMLayoutDetail(source, fileSize)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return layout.segmentDataStart, layout.cuesStart, layout.cuesEnd, layout.clusterStart, nil
+}
+
+func readWebMLayoutDetail(source *os.File, fileSize int64) (webMLayout, error) {
 	offset := int64(0)
 	first, err := readEBMLElementHeader(source, offset, fileSize)
 	if err != nil || !bytes.Equal(first.id, ebml.ElementEBML.Bytes()) || first.unknown {
-		return 0, 0, 0, 0, errMux
+		return webMLayout{}, errMux
 	}
 	offset = first.end
 	segment, err := readEBMLElementHeader(source, offset, fileSize)
 	if err != nil || !bytes.Equal(segment.id, ebml.ElementSegment.Bytes()) {
-		return 0, 0, 0, 0, errMux
+		return webMLayout{}, errMux
 	}
-	segmentDataStart = segment.dataStart
+	layout := webMLayout{segmentDataStart: segment.dataStart}
 	for offset = segment.dataStart; offset < fileSize; {
 		element, elementErr := readEBMLElementHeader(source, offset, fileSize)
 		if elementErr != nil {
-			return 0, 0, 0, 0, errMux
+			return webMLayout{}, errMux
 		}
 		if bytes.Equal(element.id, ebml.ElementCluster.Bytes()) {
-			clusterStart = offset
+			layout.clusterStart = offset
 			break
 		}
+		if bytes.Equal(element.id, ebml.ElementSeekHead.Bytes()) && layout.seekHeadStart == 0 {
+			layout.seekHeadStart = offset
+			layout.seekHeadEnd = element.end
+			layout.seekHeadRegionEnd = element.end
+		} else if layout.seekHeadRegionEnd == offset && bytes.Equal(element.id, ebml.ElementVoid.Bytes()) {
+			// Absorb adjacent Void padding after SeekHead so re-encoded SeekHead
+			// stays exact-size without shifting Info, Tracks, or Cues offsets.
+			layout.seekHeadRegionEnd = element.end
+		}
 		if bytes.Equal(element.id, ebml.ElementCues.Bytes()) {
-			cuesStart, cuesEnd = offset, element.end
+			layout.cuesStart, layout.cuesEnd = offset, element.end
 		}
 		if element.unknown {
-			return 0, 0, 0, 0, errMux
+			return webMLayout{}, errMux
 		}
 		offset = element.end
 	}
-	if clusterStart == 0 || cuesStart == 0 || cuesEnd <= cuesStart || cuesEnd > clusterStart {
-		return 0, 0, 0, 0, errMux
+	if layout.clusterStart == 0 || layout.cuesStart == 0 || layout.cuesEnd <= layout.cuesStart || layout.cuesEnd > layout.clusterStart {
+		return webMLayout{}, errMux
 	}
-	return segmentDataStart, cuesStart, cuesEnd, clusterStart, nil
+	return layout, nil
 }
 
 func encodeEBMLSize(value uint64) ([]byte, error) {
@@ -831,10 +939,11 @@ func rewriteWebMContainer(ctx context.Context, source *os.File, destination *os.
 		return err
 	}
 	fileSize := info.Size()
-	segmentStart, cuesStart, cuesEnd, clusterStart, err := readWebMLayout(source, fileSize)
+	layout, err := readWebMLayoutDetail(source, fileSize)
 	if err != nil {
 		return errMux
 	}
+	segmentStart, cuesStart, cuesEnd, clusterStart := layout.segmentDataStart, layout.cuesStart, layout.cuesEnd, layout.clusterStart
 	if cuesEnd-cuesStart > 16<<20 {
 		return errMux
 	}
@@ -858,6 +967,37 @@ func rewriteWebMContainer(ctx context.Context, source *os.File, destination *os.
 					return errMux
 				}
 				position.CueClusterPosition += shift
+			}
+		}
+	}
+	var rewrittenSeekHead []byte
+	if layout.seekHeadStart > 0 && layout.seekHeadEnd > layout.seekHeadStart && layout.seekHeadRegionEnd <= cuesStart && layout.seekHeadEnd-layout.seekHeadStart <= 1<<20 {
+		rawSeekHead := make([]byte, layout.seekHeadEnd-layout.seekHeadStart)
+		if _, readErr := source.ReadAt(rawSeekHead, layout.seekHeadStart); readErr == nil {
+			var seekEnvelope struct {
+				SeekHead webMSeekHead `ebml:"SeekHead"`
+			}
+			if unmarshalErr := ebml.Unmarshal(bytes.NewReader(rawSeekHead), &seekEnvelope); unmarshalErr == nil {
+				changed := false
+				for i := range seekEnvelope.SeekHead.Seek {
+					if seekEnvelope.SeekHead.Seek[i].SeekPosition >= clusterRelative {
+						if math.MaxUint64-seekEnvelope.SeekHead.Seek[i].SeekPosition >= shift {
+							seekEnvelope.SeekHead.Seek[i].SeekPosition += shift
+							changed = true
+						}
+					}
+				}
+				if changed {
+					var encodedSH bytes.Buffer
+					if marshalErr := ebml.Marshal(&seekEnvelope, &encodedSH); marshalErr == nil {
+						shRegion := layout.seekHeadRegionEnd - layout.seekHeadStart
+						if int64(encodedSH.Len()) <= shRegion {
+							if pad, padErr := makeEBMLVoid(shRegion - int64(encodedSH.Len())); padErr == nil {
+								rewrittenSeekHead = append(encodedSH.Bytes(), pad...)
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -886,8 +1026,23 @@ func rewriteWebMContainer(ctx context.Context, source *os.File, destination *os.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := io.CopyN(destination, io.NewSectionReader(source, 0, cuesStart), cuesStart); err != nil {
-		return err
+	if len(rewrittenSeekHead) > 0 {
+		if _, err := io.CopyN(destination, io.NewSectionReader(source, 0, layout.seekHeadStart), layout.seekHeadStart); err != nil {
+			return err
+		}
+		if _, err := destination.Write(rewrittenSeekHead); err != nil {
+			return err
+		}
+		midLen := cuesStart - layout.seekHeadRegionEnd
+		if midLen > 0 {
+			if _, err := io.CopyN(destination, io.NewSectionReader(source, layout.seekHeadRegionEnd, midLen), midLen); err != nil {
+				return err
+			}
+		}
+	} else {
+		if _, err := io.CopyN(destination, io.NewSectionReader(source, 0, cuesStart), cuesStart); err != nil {
+			return err
+		}
 	}
 	if _, err := destination.Write(encodedCues); err != nil {
 		return err

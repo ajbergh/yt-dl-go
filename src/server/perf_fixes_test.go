@@ -11,10 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/at-wat/ebml-go"
 	"github.com/at-wat/ebml-go/webm"
 	"github.com/chromedp/cdproto/network"
 	"github.com/kkdai/youtube/v2"
@@ -701,3 +703,456 @@ func TestFastStartMP4RewritesEOFMoovBeforeMdat(t *testing.T) {
 		t.Fatalf("fast-start stco offset = %d, want %d", gotOffset, wantOffset)
 	}
 }
+
+func TestRound2SequentialFallbackResetsStartAndStaysSequential(t *testing.T) {
+	payload := bytes.Repeat([]byte("R2SEQ!"), 300*1024) // ~1.8 MiB (> 1 MiB chunk)
+	var rangeReqs, seqReqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			rangeReqs.Add(1)
+			// Server ignores Range and replies 200 OK with full payload.
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+		n := seqReqs.Add(1)
+		if n == 1 {
+			// Fail first sequential attempt transiently so retry loop runs.
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	s := &server{rangeHTTPClient: srv.Client()}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seq.bin")
+	// Pre-populate a resumed prefix of 1 MiB to verify start resets to 0 on fallback.
+	if err := os.WriteFile(path, payload[:1024*1024], 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	var checkpoints []int64
+	format := &youtube.Format{
+		ItagNo: 137, MimeType: `video/mp4; codecs="avc1.640028"`,
+		ContentLength: int64(len(payload)), URL: srv.URL + "/video",
+	}
+	written, err := s.downloadNativeRangeWindows(context.Background(), nil, "dQw4w9WgXcQ", format, file, 1024*1024, "android", func(off int64) error {
+		checkpoints = append(checkpoints, off)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("downloadNativeRangeWindows failed: %v", err)
+	}
+	if written != int64(len(payload)) {
+		t.Fatalf("written = %d, want %d", written, len(payload))
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("sequential fallback retry corrupted file bytes")
+	}
+	if seqReqs.Load() != 2 {
+		t.Fatalf("sequential requests = %d, want 2", seqReqs.Load())
+	}
+	sawReset := false
+	for _, cp := range checkpoints {
+		if cp == 0 {
+			sawReset = true
+			break
+		}
+	}
+	if !sawReset {
+		t.Fatalf("expected checkpoint reset to 0 on sequential fallback, got %v", checkpoints)
+	}
+}
+
+func TestRound2MKVNegativeCTOKeepsAVSyncAndOmitsFalseKeyframes(t *testing.T) {
+	// Build a 2-sample fragmented MP4 with v1 negative cto (-100ms on sample 1),
+	// omitted sample_flags, and omitted trun data_offset_present.
+	ftyp := mustISOBox(t, "ftyp", append([]byte("iso5"), 0, 0, 0, 0, 'i', 's', 'o', '5'))
+	mdhdPayload := make([]byte, 24)
+	binary.BigEndian.PutUint32(mdhdPayload[12:16], 1000) // timescale=1000
+	tkhdPayload := make([]byte, 84)
+	binary.BigEndian.PutUint32(tkhdPayload[12:16], 1) // track_ID=1
+	av1C := mustISOBox(t, "av1C", []byte{0x81, 0x04, 0x0C, 0x00})
+	av01Body := make([]byte, 78)
+	binary.BigEndian.PutUint16(av01Body[24:26], 640)
+	binary.BigEndian.PutUint16(av01Body[26:28], 360)
+	av01 := mustISOBox(t, "av01", append(av01Body, av1C...))
+	stsdPayload := make([]byte, 8)
+	binary.BigEndian.PutUint32(stsdPayload[4:8], 1)
+	stsd := mustISOBox(t, "stsd", append(stsdPayload, av01...))
+	stbl := mustISOBox(t, "stbl", stsd)
+	minf := mustISOBox(t, "minf", stbl)
+	mdia := mustISOBox(t, "mdia", append(mustISOBox(t, "mdhd", mdhdPayload), minf...))
+	trak := mustISOBox(t, "trak", append(mustISOBox(t, "tkhd", tkhdPayload), mdia...))
+	moov := mustISOBox(t, "moov", trak)
+
+	tfhdPayload := make([]byte, 8)
+	binary.BigEndian.PutUint32(tfhdPayload[4:8], 1)
+	tfdtPayload := make([]byte, 8) // baseMediaDecodeTime=0
+	// trun v1: flags = duration(0x100) | size(0x200) | cto(0x800), NO data_offset_present, NO sample_flags.
+	frame0 := []byte{0x12, 0x00, 0x0A, 0x01}
+	frame1 := []byte{0x12, 0x00, 0x0A, 0x02}
+	trunPayload := make([]byte, 8+2*12)
+	trunPayload[0] = 1 // version 1 (signed cto)
+	binary.BigEndian.PutUint32(trunPayload[0:4], (1<<24)|0x000B00)
+	binary.BigEndian.PutUint32(trunPayload[4:8], 2)
+	// Sample 0: dur=40, size=4, cto=0 -> pts=0ms
+	binary.BigEndian.PutUint32(trunPayload[8:12], 40)
+	binary.BigEndian.PutUint32(trunPayload[12:16], uint32(len(frame0)))
+	binary.BigEndian.PutUint32(trunPayload[16:20], 0)
+	// Sample 1: dur=40, size=4, cto=-100 -> pts=-60ms
+	binary.BigEndian.PutUint32(trunPayload[20:24], 40)
+	binary.BigEndian.PutUint32(trunPayload[24:28], uint32(len(frame1)))
+	negCTO := int32(-100)
+	binary.BigEndian.PutUint32(trunPayload[28:32], uint32(negCTO))
+
+	traf := mustISOBox(t, "traf", append(append(mustISOBox(t, "tfhd", tfhdPayload), mustISOBox(t, "tfdt", tfdtPayload)...), mustISOBox(t, "trun", trunPayload)...))
+	moof := mustISOBox(t, "moof", traf)
+	mdat := mustISOBox(t, "mdat", append(append([]byte(nil), frame0...), frame1...))
+	fmp4 := append(append(append(ftyp, moov...), moof...), mdat...)
+
+	dir := t.TempDir()
+	videoPath := filepath.Join(dir, "v.mp4")
+	audioPath := filepath.Join(dir, "a.webm")
+	outPath := filepath.Join(dir, "out.mkv")
+	if err := os.WriteFile(videoPath, fmp4, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Verify parser caught minPTS = -60, omitted sample_flags only marked sample 0 as keyframe,
+	// and omitted data_offset_present resolved to mdat payload.
+	src, err := openMP4MKVTrackSource(videoPath, webMVideoTrackType)
+	if err != nil {
+		t.Fatalf("openMP4MKVTrackSource failed: %v", err)
+	}
+	if src.minPTS != -60 {
+		src.close()
+		t.Fatalf("minPTS = %d, want -60", src.minPTS)
+	}
+	if len(src.samples) != 2 || !src.samples[0].keyframe || src.samples[1].keyframe {
+		src.close()
+		t.Fatalf("unexpected keyframe flags: %+v", src.samples)
+	}
+	f0, err := src.nextFrame(context.Background())
+	if err != nil || !bytes.Equal(f0.data, frame0) {
+		src.close()
+		t.Fatalf("sample 0 payload mismatch: got %x want %x err=%v", f0.data, frame0, err)
+	}
+	src.close()
+
+	audioTrack := webm.TrackEntry{
+		TrackNumber: 1, TrackUID: 1, TrackType: webMAudioTrackType, CodecID: "A_OPUS",
+		CodecPrivate: []byte("OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00"),
+		Audio:        &webm.Audio{SamplingFrequency: 48000, Channels: 2},
+	}
+	writeWebMFixture(t, audioPath, audioTrack, []webMFrame{{data: []byte{0xAA, 0xBB}, keyframe: true, timestamp: 0}})
+	if err := muxMKVForDimensions(context.Background(), videoPath, audioPath, outPath, "video/mp4", "audio/webm", 640, 360); err != nil {
+		t.Fatalf("muxMKVForDimensions failed: %v", err)
+	}
+	videoOut, err := openWebMTrackSource(outPath, webMVideoTrackType)
+	if err != nil {
+		t.Fatalf("openWebMTrackSource video failed: %v", err)
+	}
+	defer videoOut.close()
+	vf, err := nextWebMFrame(context.Background(), videoOut)
+	if err != nil {
+		t.Fatalf("nextWebMFrame video failed: %v", err)
+	}
+	audioOut, err := openWebMTrackSource(outPath, webMAudioTrackType)
+	if err != nil {
+		t.Fatalf("openWebMTrackSource audio failed: %v", err)
+	}
+	defer audioOut.close()
+	af, err := nextWebMFrame(context.Background(), audioOut)
+	if err != nil || af.timestamp != vf.timestamp {
+		t.Fatalf("audio/video desync after negative cto shift: video_ts=%d audio_ts=%d err=%v", vf.timestamp, af.timestamp, err)
+	}
+}
+
+func TestRound2FormatSelectionCrossMKVBeats360pAndAV1FPSWins(t *testing.T) {
+	// 1080p H.264 + Opus (no AAC) must beat 360p progressive MP4 via MKV.
+	crossVsProg := fixtureVideo("dQw4w9WgXcQ")
+	crossVsProg.Formats = youtube.FormatList{
+		{ItagNo: 18, MimeType: `video/mp4; codecs="avc1.42001E, mp4a.40.2"`, Width: 640, Height: 360, FPS: 30, AudioChannels: 2, Bitrate: 500_000, URL: "https://example.invalid/p360"},
+		{ItagNo: 137, MimeType: `video/mp4; codecs="avc1.640028"`, Width: 1920, Height: 1080, FPS: 30, Bitrate: 4_000_000, URL: "https://example.invalid/v1080"},
+		{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, AudioChannels: 2, Bitrate: 160_000, URL: "https://example.invalid/opus"},
+	}
+	sel, err := selectFormat(crossVsProg, "best")
+	if err != nil || sel.video == nil || sel.video.ItagNo != 137 || sel.kind != "video/x-matroska" {
+		t.Fatalf("expected 1080p MKV over 360p progressive, got sel=%+v err=%v", sel, err)
+	}
+
+	// 4K60 AV1-in-MP4 must beat 4K30 VP9 WebM on FPS.
+	av1HFR := fixtureVideo("dQw4w9WgXcQ")
+	av1HFR.Formats = youtube.FormatList{
+		{ItagNo: 313, MimeType: `video/webm; codecs="vp09.00.51.08"`, Width: 3840, Height: 2160, FPS: 30, Bitrate: 10_000_000, URL: "https://example.invalid/vp9"},
+		{ItagNo: 401, MimeType: `video/mp4; codecs="av01.0.12M.08"`, Width: 3840, Height: 2160, FPS: 60, Bitrate: 12_000_000, URL: "https://example.invalid/av1"},
+		{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, AudioChannels: 2, Bitrate: 160_000, URL: "https://example.invalid/opus"},
+	}
+	selHFR, err := selectFormat(av1HFR, "best")
+	if err != nil || selHFR.video == nil || selHFR.video.ItagNo != 401 {
+		t.Fatalf("expected 4K60 AV1-in-MP4 over 4K30 VP9, got sel=%+v err=%v", selHFR, err)
+	}
+
+	// Expanded codecFamily coverage.
+	for codec, want := range map[string]string{
+		"vp8": "vp8", "vorbis": "vorbis", "hvc1.1.6.L93.B0": "hevc", "hev1.1.6.L93.B0": "hevc", "ec-3": "eac3", "ac-3": "ac3",
+	} {
+		if got := codecFamily(codec); got != want {
+			t.Fatalf("codecFamily(%q) = %q, want %q", codec, got, want)
+		}
+	}
+}
+
+func TestRound2WebMMetadataInPlaceAndSeekHeadUpdate(t *testing.T) {
+	dir := t.TempDir()
+	videoPath := filepath.Join(dir, "v.webm")
+	audioPath := filepath.Join(dir, "a.webm")
+	outPath := filepath.Join(dir, "out.webm")
+	videoTrack := webm.TrackEntry{
+		TrackNumber: 1, TrackUID: 1, TrackType: webMVideoTrackType, CodecID: "V_VP9",
+		Video: &webm.Video{PixelWidth: 640, PixelHeight: 360},
+	}
+	audioTrack := webm.TrackEntry{
+		TrackNumber: 2, TrackUID: 2, TrackType: webMAudioTrackType, CodecID: "A_OPUS",
+		CodecPrivate: []byte("OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00"),
+		Audio:        &webm.Audio{SamplingFrequency: 48000, Channels: 2},
+	}
+	writeWebMFixture(t, videoPath, videoTrack, []webMFrame{{data: []byte{0x10, 0x11}, keyframe: true, timestamp: 0}})
+	writeWebMFixture(t, audioPath, audioTrack, []webMFrame{{data: []byte{0x20}, keyframe: true, timestamp: 0}})
+	if err := muxWebM(context.Background(), videoPath, audioPath, outPath); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fBefore, err := os.Open(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layoutBefore, err := readWebMLayoutDetail(fBefore, int64(len(before)))
+	_ = fBefore.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	meta := containerTagMetadata{Title: "InPlaceTitle", Artist: "InPlaceArtist"}
+	newSize, embedded, err := embedWebMMetadataInPlace(context.Background(), outPath, meta, 10<<20)
+	if err != nil || !embedded {
+		t.Fatalf("embedWebMMetadataInPlace embedded=%t err=%v", embedded, err)
+	}
+	if newSize != int64(len(before)) {
+		t.Fatalf("in-place size changed: got %d want %d", newSize, len(before))
+	}
+	after, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fAfter, err := os.Open(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layoutAfter, err := readWebMLayoutDetail(fAfter, int64(len(after)))
+	_ = fAfter.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if layoutAfter.clusterStart != layoutBefore.clusterStart {
+		t.Fatalf("in-place embed shifted clusterStart from %d to %d", layoutBefore.clusterStart, layoutAfter.clusterStart)
+	}
+	if !bytes.Contains(after[layoutAfter.cuesEnd:layoutAfter.clusterStart], []byte("InPlaceTitle")) {
+		t.Fatal("in-place metadata not found before Cluster")
+	}
+
+	// Verify full rewrite path also updates SeekHead cluster pointers when present.
+	outFull := filepath.Join(dir, "full.webm")
+	if err := os.WriteFile(outFull, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	encodedMeta, err := makeWebMMetadataBox(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rewriteWebMContainerFile(context.Background(), outFull, meta, 10<<20); err != nil {
+		t.Fatal(err)
+	}
+	fullBytes, err := os.ReadFile(outFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fFull, err := os.Open(outFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layoutFull, err := readWebMLayoutDetail(fFull, int64(len(fullBytes)))
+	_ = fFull.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if layoutFull.seekHeadStart > 0 && layoutFull.seekHeadEnd > layoutFull.seekHeadStart {
+		var sh struct {
+			SeekHead webMSeekHead `ebml:"SeekHead"`
+		}
+		if err := ebml.Unmarshal(bytes.NewReader(fullBytes[layoutFull.seekHeadStart:layoutFull.seekHeadEnd]), &sh); err != nil {
+			t.Fatalf("unmarshal rewritten SeekHead failed: %v", err)
+		}
+		for _, entry := range sh.SeekHead.Seek {
+			if bytes.Equal(entry.SeekID, ebml.ElementCluster.Bytes()) {
+				want := uint64(layoutBefore.clusterStart-layoutBefore.segmentDataStart) + uint64(len(encodedMeta))
+				if entry.SeekPosition != want {
+					t.Fatalf("SeekHead cluster pos = %d, want %d", entry.SeekPosition, want)
+				}
+			}
+		}
+	}
+}
+
+func TestRound2ManifestMPEGTSPrintfTemplateAndStreamBase(t *testing.T) {
+	// Verify DASH printf template formatting ($Number%05d$, $Bandwidth$, $$).
+	if got := expandDASHTemplate("seg-$RepresentationID$-$Number%05d$-$Bandwidth$-$$.m4s", "137", 4500000, 7, 1000); got != "seg-137-00007-4500000-$.m4s" {
+		t.Fatalf("expandDASHTemplate = %q", got)
+	}
+
+	// Verify MPEG-TS HLS (.ts without #EXT-X-MAP) downloads cleanly and sends User-Agent.
+	tsChunk1 := []byte("G\x40\x00\x10mpeg-ts-seg-1")
+	tsChunk2 := []byte("G\x40\x00\x10mpeg-ts-seg-2")
+	var sawUA atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("User-Agent"), "Mozilla/5.0") {
+			sawUA.Store(true)
+		}
+		switch r.URL.Path {
+		case "/live.m3u8":
+			_, _ = fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg1.ts\n#EXTINF:4.0,\nseg2.ts\n#EXT-X-ENDLIST\n")
+		case "/seg1.ts":
+			_, _ = w.Write(tsChunk1)
+		case "/seg2.ts":
+			_, _ = w.Write(tsChunk2)
+		case "/single.bin":
+			w.Header().Set("Content-Length", "1024")
+			_, _ = w.Write(bytes.Repeat([]byte("S"), 1024))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	s := &server{rangeHTTPClient: srv.Client()}
+	j := &jobState{Job: Job{ID: "job-ts", Quality: "best"}, dir: dir, itemProgress: map[int]*itemProgress{1: {title: "HLS TS"}}}
+	video := &youtube.Video{ID: "dQw4w9WgXcQ", Title: "HLS TS", HLSManifestURL: srv.URL + "/live.m3u8"}
+	file, err := s.transferManifest(context.Background(), j, video, 1, 1, 10<<20)
+	if err != nil {
+		t.Fatalf("MPEG-TS HLS transferManifest failed: %v", err)
+	}
+	if file.MimeType != "video/mp2t" || !strings.HasSuffix(file.Name, ".ts") {
+		t.Fatalf("unexpected MPEG-TS file metadata: %+v", file)
+	}
+	gotTS, err := os.ReadFile(filepath.Join(dir, file.Name))
+	if err != nil || !bytes.Equal(gotTS, append(tsChunk1, tsChunk2...)) {
+		t.Fatalf("MPEG-TS output mismatch: err=%v len=%d", err, len(gotTS))
+	}
+	if !sawUA.Load() {
+		t.Fatal("manifest requests did not send browser User-Agent")
+	}
+
+	// Verify single-URL streaming path writes directly to disk.
+	singleOut := filepath.Join(dir, "single.out")
+	n, err := s.downloadManifestSegments(context.Background(), []manifestSegment{{url: srv.URL + "/single.bin"}}, singleOut, 10<<20, nil)
+	if err != nil || n != 1024 {
+		t.Fatalf("single-URL stream failed: n=%d err=%v", n, err)
+	}
+}
+
+func TestRound2NativeStartupProbeAndPerChunkTransientRetry(t *testing.T) {
+	// Unarmed probe must not cancel; Stop before Arm prevents later firing.
+	probeCtx, probe := newNativeStartupProbe(context.Background())
+	defer probe.Close()
+	probe.Stop()
+	probe.Arm()
+	if probeCtx.Err() != nil {
+		t.Fatalf("stopped probe canceled context: %v", probeCtx.Err())
+	}
+
+	// Per-chunk transient 503 retry should recover without failing the pipeline.
+	payload := bytes.Repeat([]byte("CHUNK!"), 400*1024) // ~2.4 MiB -> multiple 1 MiB video chunks
+	var failOnce atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if start == 0 && failOnce.CompareAndSwap(false, true) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer srv.Close()
+
+	s := &server{rangeHTTPClient: srv.Client()}
+	path := filepath.Join(t.TempDir(), "retry.bin")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	format := &youtube.Format{ItagNo: 137, MimeType: `video/mp4; codecs="avc1.640028"`, ContentLength: int64(len(payload)), URL: srv.URL + "/v"}
+	profile := youtubeClientProfile{id: "android", client: youtube.AndroidClient, origin: "https://youtube.com"}
+	var acquiredCalls atomic.Int32
+	got, err := s.runNativeRangePipeline(context.Background(), srv.Client(), profile, func() *youtube.Format { return format }, nil, func() { acquiredCalls.Add(1) }, file, 0, int64(len(payload)), func(int64) error { return nil })
+	if err != nil || got != int64(len(payload)) {
+		t.Fatalf("runNativeRangePipeline failed to recover transient chunk 503: got=%d err=%v", got, err)
+	}
+	if acquiredCalls.Load() == 0 {
+		t.Fatal("onAcquired callback was not invoked after acquiring host slot")
+	}
+}
+
+func TestRound2VerticalBrowserQualityAndReleaseDownloadSlot(t *testing.T) {
+	short1440 := &youtube.Format{Width: 1440, Height: 2560, MimeType: `video/webm; codecs="vp09.00.40.08"`}
+	if got := browserPlaybackQuality(short1440); got != "hd1440" {
+		t.Fatalf("browserPlaybackQuality(1440x2560) = %q, want hd1440", got)
+	}
+	if formatQualityHeight(short1440) >= 2160 {
+		t.Fatal("1440x2560 vertical video should not trigger 2160p 1x playback cap")
+	}
+
+	s := &server{activeItems: 1, activeDownloadJobs: 1, scheduleChanged: make(chan struct{})}
+	j := &jobState{
+		Job:          Job{ID: "job-prog", Kind: "video", Status: "downloading"},
+		holdsJobSlot: true,
+		itemProgress: map[int]*itemProgress{1: {title: "Progressive"}},
+	}
+	// Release must be idempotent across repeated calls.
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.releaseDownloadSlot(j, 1)
+		}()
+	}
+	wg.Wait()
+	if s.activeItems != 0 || s.activeDownloadJobs != 0 || j.holdsJobSlot {
+		t.Fatalf("releaseDownloadSlot left items=%d jobs=%d holds=%t", s.activeItems, s.activeDownloadJobs, j.holdsJobSlot)
+	}
+}
+
