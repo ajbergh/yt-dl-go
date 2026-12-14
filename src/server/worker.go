@@ -15,6 +15,7 @@ import (
 	"math/rand/v2"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -388,6 +389,7 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 
 	var aacAudio *youtube.Format
 	var opusAudio *youtube.Format
+	var mp4OpusAudio *youtube.Format
 	for i := range video.Formats {
 		f := &video.Formats[i]
 		kind, codecs, ok := formatType(f)
@@ -402,6 +404,10 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 		case kind == "audio/webm" && codecFamily(codecs) == "opus":
 			if betterAudioFormat(f, opusAudio) {
 				opusAudio = f
+			}
+		case kind == "audio/mp4" && codecFamily(codecs) == "opus":
+			if betterAudioFormat(f, mp4OpusAudio) {
+				mp4OpusAudio = f
 			}
 		}
 	}
@@ -458,14 +464,18 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 		}
 	}
 
-	// Support YouTube's primary AV1-in-MP4 streams (itags 394-402, 571, 694-702)
-	// as well as cross-container pairs (e.g. MP4 video + Opus audio or WebM video
-	// + AAC audio) via pure-Go Matroska (.mkv) remuxing.
+	// Support YouTube's primary AV1-in-MP4 streams (itags 394-402, 571, 694-702),
+	// VP9-in-MP4 (HDR), Opus-in-MP4, and cross-container pairs (e.g. MP4 video +
+	// Opus audio or WebM video + AAC audio) via pure-Go Matroska (.mkv) remuxing.
 	bestAnyAudio := opusAudio
-	if bestAnyAudio == nil || (aacAudio != nil && betterAudioFormat(aacAudio, bestAnyAudio) && opusAudio == nil) {
+	if bestAnyAudio == nil {
+		bestAnyAudio = mp4OpusAudio
+	}
+	if bestAnyAudio == nil {
 		bestAnyAudio = aacAudio
 	}
 	var adaptiveAV1MP4 streamSelection
+	var adaptiveVP9MP4 streamSelection
 	var adaptiveCrossMKV streamSelection
 	if bestAnyAudio != nil {
 		for i := range video.Formats {
@@ -480,13 +490,20 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 				continue
 			}
 			pairAudio := bestAnyAudio
-			if kind == "video/mp4" && aacAudio != nil {
-				pairAudio = aacAudio
+			if kind == "video/mp4" {
+				if aacAudio != nil {
+					pairAudio = aacAudio
+				} else if mp4OpusAudio != nil {
+					pairAudio = mp4OpusAudio
+				}
 			} else if kind == "video/webm" && opusAudio != nil {
 				pairAudio = opusAudio
 			}
 			if kind == "video/mp4" && family == "av1" && betterVideoFormat(f, adaptiveAV1MP4.video) {
 				adaptiveAV1MP4 = streamSelection{video: f, audio: pairAudio, progressive: progressiveMP4, kind: "video/x-matroska"}
+			}
+			if kind == "video/mp4" && family == "vp9" && betterVideoFormat(f, adaptiveVP9MP4.video) {
+				adaptiveVP9MP4 = streamSelection{video: f, audio: pairAudio, progressive: progressiveMP4, kind: "video/x-matroska"}
 			}
 			if betterWebMVideoFormat(f, adaptiveCrossMKV.video) {
 				adaptiveCrossMKV = streamSelection{video: f, audio: pairAudio, progressive: progressiveMP4, kind: "video/x-matroska"}
@@ -496,18 +513,24 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 	if adaptiveAV1MP4.video != nil && (adaptiveAV1.video == nil || betterVideoFormat(adaptiveAV1MP4.video, adaptiveAV1.video)) {
 		adaptiveAV1 = adaptiveAV1MP4
 	}
-	for _, selection := range []*streamSelection{&adaptiveWebM, &adaptiveVP9, &adaptiveAV1, &adaptiveAV1MP4, &adaptiveCrossMKV} {
+	if adaptiveVP9MP4.video != nil && (adaptiveVP9.video == nil || betterVideoFormat(adaptiveVP9MP4.video, adaptiveVP9.video)) {
+		adaptiveVP9 = adaptiveVP9MP4
+	}
+	for _, selection := range []*streamSelection{&adaptiveWebM, &adaptiveVP9, &adaptiveAV1, &adaptiveAV1MP4, &adaptiveVP9MP4, &adaptiveCrossMKV} {
 		if selection.video != nil {
 			selection.progressiveFallback = progressiveFallback
 		}
 	}
 
 	var bestAutomatic streamSelection
-	if adaptiveMP4.video != nil && progressiveMP4 != nil {
+	if adaptiveMP4.video != nil && (progressiveMP4 != nil || progressive.video == nil) {
 		bestAutomatic = adaptiveMP4
 	}
 	if adaptiveWebM.video != nil && (bestAutomatic.video == nil || betterVideoFormat(adaptiveWebM.video, bestAutomatic.video)) {
 		bestAutomatic = adaptiveWebM
+	}
+	if adaptiveVP9MP4.video != nil && (bestAutomatic.video == nil || formatQualityHeight(adaptiveVP9MP4.video) > formatQualityHeight(bestAutomatic.video)) {
+		bestAutomatic = adaptiveVP9MP4
 	}
 	if adaptiveAV1MP4.video != nil && (bestAutomatic.video == nil || formatQualityHeight(adaptiveAV1MP4.video) > formatQualityHeight(bestAutomatic.video)) {
 		bestAutomatic = adaptiveAV1MP4
@@ -571,10 +594,18 @@ func selectFormatForStrategy(video *youtube.Video, quality, strategy string) (st
 }
 
 func selectAudioFormat(video *youtube.Video) (*youtube.Format, string, error) {
+	return selectAudioFormatForTarget(video, "m4a")
+}
+
+// selectAudioFormatForTarget selects a standalone audio stream compatible with
+// the requested output target. MP3 encoding decodes 1–2 channel M4A/AAC, while
+// original audio ("m4a") also supports multichannel AAC and Opus passthrough.
+func selectAudioFormatForTarget(video *youtube.Video, audioFormat string) (*youtube.Format, string, error) {
 	if video == nil {
 		return nil, "", errMetadata
 	}
-	var preferredAAC, fallbackAAC, fallbackOpus *youtube.Format
+	mp3Target := audioFormat == "mp3"
+	var preferredAAC, stereoFallbackAAC, fallbackAAC, mp4Opus, fallbackOpus *youtube.Format
 	for i := range video.Formats {
 		f := &video.Formats[i]
 		kind, codecs, ok := formatType(f)
@@ -586,8 +617,16 @@ func selectAudioFormat(video *youtube.Video) (*youtube.Format, string, error) {
 				if betterAudioFormat(f, preferredAAC) {
 					preferredAAC = f
 				}
+			} else if f.AudioChannels <= 2 {
+				if betterAudioFormat(f, stereoFallbackAAC) {
+					stereoFallbackAAC = f
+				}
 			} else if betterAudioFormat(f, fallbackAAC) {
 				fallbackAAC = f
+			}
+		} else if kind == "audio/mp4" && codecFamily(codecs) == "opus" {
+			if betterAudioFormat(f, mp4Opus) {
+				mp4Opus = f
 			}
 		} else if kind == "audio/webm" && codecFamily(codecs) == "opus" {
 			if betterAudioFormat(f, fallbackOpus) {
@@ -598,8 +637,17 @@ func selectAudioFormat(video *youtube.Video) (*youtube.Format, string, error) {
 	if preferredAAC != nil {
 		return preferredAAC, "m4a", nil
 	}
+	if stereoFallbackAAC != nil {
+		return stereoFallbackAAC, "m4a", nil
+	}
+	if mp3Target {
+		return nil, "", errNoAudio
+	}
 	if fallbackAAC != nil {
 		return fallbackAAC, "m4a", nil
+	}
+	if mp4Opus != nil {
+		return mp4Opus, "m4a", nil
 	}
 	if fallbackOpus != nil {
 		return fallbackOpus, "webm", nil
@@ -624,9 +672,12 @@ func (s *server) start() {
 			if limit < 1 {
 				limit = 1
 			}
-			if s.activeDownloads < limit {
+			maxActiveJobs := limit + 2*s.conversionLimit()
+			if s.activeDownloadJobs < limit && s.activeDownloads < maxActiveJobs {
 				if j := s.nextQueuedJobLocked(); j != nil {
 					s.activeDownloads++
+					s.activeDownloadJobs++
+					j.holdsJobSlot = true
 					requested := cloneQueueItems(j.Items)
 					ctx, cancel := newJobContext(s.ctx, s.cfg.timeout)
 					j.Status, j.cancel = "downloading", cancel
@@ -639,6 +690,12 @@ func (s *server) start() {
 						s.run(jobCtx, job, requested)
 						s.mu.Lock()
 						s.activeDownloads--
+						if job.holdsJobSlot {
+							job.holdsJobSlot = false
+							if s.activeDownloadJobs > 0 {
+								s.activeDownloadJobs--
+							}
+						}
 						s.notifySchedulerLocked()
 						s.mu.Unlock()
 					}(j, ctx, cancel, requested)
@@ -1288,7 +1345,7 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 	var extension string
 	manifestFallback := false
 	if j.MediaType == "audio" {
-		format, extension, err = selectAudioFormat(video)
+		format, extension, err = selectAudioFormatForTarget(video, j.AudioFormat)
 	} else {
 		selection, err = selectFormatForStrategy(video, j.Quality, j.VideoStrategy)
 		if err == nil && selection.preferenceFallback != "" {
@@ -1387,7 +1444,16 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 			file.SourceItemIndex = current
 		}
 		if supportsContainerMetadata(file.MimeType) {
-			if taggedSize, tagErr := rewriteContainerMetadata(transferCtx, j, *file, video.ID, budget); tagErr != nil {
+			const largeMetadataRewriteThreshold = 16 << 20
+			throttled := file.Size >= largeMetadataRewriteThreshold
+			if throttled && !s.acquireConversionSlot(transferCtx) {
+				return itemDeadlineError(ctx, transferCtx, transferCtx.Err())
+			}
+			taggedSize, tagErr := rewriteContainerMetadata(transferCtx, j, *file, video.ID, budget)
+			if throttled {
+				s.endConversion()
+			}
+			if tagErr != nil {
 				if errors.Is(tagErr, errStorage) || errors.Is(tagErr, context.Canceled) || errors.Is(tagErr, context.DeadlineExceeded) {
 					return tagErr
 				}
@@ -1814,7 +1880,7 @@ func (s *server) transferOriginalAudio(ctx context.Context, j *jobState, engine 
 			}
 		}
 	}()
-	result.Size, err = copyStream(ctx, output, s.bandwidthReader(ctx, idleDeadlineReader{reader: stream, timeout: transferIdleTimeout, onIdle: closeStream}), budget, expected, func(written int64) {
+	result.Size, err = copyStream(ctx, output, s.bandwidthReader(ctx, newIdleDeadlineReader(stream, transferIdleTimeout, closeStream)), budget, expected, func(written int64) {
 		s.updateProgress(j, queueIndex, written, expected)
 	})
 	if err != nil {
@@ -2066,7 +2132,7 @@ func (s *server) transferProgressive(ctx context.Context, j *jobState, engine na
 			}
 		}
 	}()
-	result.Size, err = copyStream(ctx, f, s.bandwidthReader(ctx, idleDeadlineReader{reader: stream, timeout: transferIdleTimeout, onIdle: closeStream}), budget, expected, func(written int64) {
+	result.Size, err = copyStream(ctx, f, s.bandwidthReader(ctx, newIdleDeadlineReader(stream, transferIdleTimeout, closeStream)), budget, expected, func(written int64) {
 		s.updateProgress(j, queueIndex, written, expected)
 	})
 	closeStream()
@@ -2263,7 +2329,7 @@ func (s *server) transferAdaptiveMKV(ctx context.Context, j *jobState, engine na
 			}
 			if !videoDone {
 				var policy []adaptiveRangePolicy
-				if nativeVideoErr != nil && rangeBrowserProvider != nil {
+				if nativeVideoErr != nil {
 					policy = []adaptiveRangePolicy{{nativeFailure: nativeVideoErr}}
 				}
 				videoSize, videoBrowserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, selection.video, videoPart, "video", queueIndex, budget, progress, rangeBrowserProvider, policy...)
@@ -2280,7 +2346,7 @@ func (s *server) transferAdaptiveMKV(ctx context.Context, j *jobState, engine na
 			}
 			if !audioDone {
 				var policy []adaptiveRangePolicy
-				if nativeAudioErr != nil && rangeBrowserProvider != nil {
+				if nativeAudioErr != nil {
 					policy = []adaptiveRangePolicy{{nativeFailure: nativeAudioErr}}
 				}
 				audioSize, audioBrowserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, selection.audio, audioPart, "audio", queueIndex, budget-videoSize, progress, rangeBrowserProvider, policy...)
@@ -2656,8 +2722,10 @@ func (s *server) transferAdaptiveMP4(ctx context.Context, j *jobState, engine na
 
 	if !videoDone || !audioDone {
 		pairSelection := selection
+		dualAttempted := false
 		if !videoDone && !audioDone {
 			provider := acquireBrowser()
+			_, dualAttempted = provider.(browserDualTrackProvider)
 			if selection.audio.AudioChannels > 2 && stereoAAC != nil && provider != nil && selection.video.ContentLength > 0 && budget-selection.video.ContentLength > 0 {
 				if nativeAudioErr != nil {
 					pairSelection.audio = stereoAAC
@@ -2705,13 +2773,17 @@ func (s *server) transferAdaptiveMP4(ctx context.Context, j *jobState, engine na
 				s.noteAdaptiveMP4AudioFallback(j)
 			}
 		} else {
+			rangeBrowserProvider := browserProvider
+			if dualAttempted && !videoDone && !audioDone {
+				rangeBrowserProvider = nil
+			}
 			if !videoDone {
-				provider := browserProvider
-				if provider == nil && nativeVideoErr != nil && retryAudioWithBrowser(nativeVideoErr) {
+				provider := rangeBrowserProvider
+				if !dualAttempted && provider == nil && nativeVideoErr != nil && retryAudioWithBrowser(nativeVideoErr) {
 					provider = acquireBrowser()
 				}
 				var policy []adaptiveRangePolicy
-				if nativeVideoErr != nil && provider != nil {
+				if nativeVideoErr != nil {
 					policy = []adaptiveRangePolicy{{nativeFailure: nativeVideoErr}}
 				}
 				videoSize, browserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, selection.video, videoPart, "video", queueIndex, budget, progress, provider, policy...)
@@ -2737,14 +2809,14 @@ func (s *server) transferAdaptiveMP4(ctx context.Context, j *jobState, engine na
 			if !audioDone {
 				var usedFallback bool
 				actualAudio, usedFallback, err = downloadAdaptiveMP4Audio(selection.audio, selection.progressive, func(format *youtube.Format) error {
-					audioProvider := browserProvider
+					audioProvider := rangeBrowserProvider
 					if format.AudioChannels > 2 {
 						audioProvider = nil
-					} else if audioProvider == nil && format.ItagNo == selection.audio.ItagNo && nativeAudioErr != nil && retryAudioWithBrowser(nativeAudioErr) {
+					} else if !dualAttempted && audioProvider == nil && format.ItagNo == selection.audio.ItagNo && nativeAudioErr != nil && retryAudioWithBrowser(nativeAudioErr) {
 						audioProvider = acquireBrowser()
 					}
 					var policy []adaptiveRangePolicy
-					if format.ItagNo == selection.audio.ItagNo && nativeAudioErr != nil && audioProvider != nil {
+					if format.ItagNo == selection.audio.ItagNo && nativeAudioErr != nil {
 						policy = []adaptiveRangePolicy{{nativeFailure: nativeAudioErr}}
 					}
 					size, usedBrowser, downloadErr := s.downloadAdaptiveRanges(ctx, j, engine, video, format, audioPart, "audio", queueIndex, budget-videoSize, progress, audioProvider, policy...)
@@ -2848,6 +2920,11 @@ func (s *server) transferAdaptiveWebM(ctx context.Context, j *jobState, engine n
 		if !s.keepPartial(j) {
 			for _, temporary := range []string{videoPart, audioPart} {
 				if removeErr := os.Remove(temporary); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && err == nil {
+					err = errStorage
+				}
+			}
+			for _, key := range []string{"video", "audio"} {
+				if deleteErr := s.deleteDownloadPart(j, queueIndex, key); deleteErr != nil && err == nil {
 					err = errStorage
 				}
 			}
@@ -2995,7 +3072,7 @@ func (s *server) transferAdaptiveWebM(ctx context.Context, j *jobState, engine n
 						}
 					}
 					var policy []adaptiveRangePolicy
-					if formatIndex == 0 && nativeVideoErr != nil && rangeBrowserProvider != nil {
+					if formatIndex == 0 && nativeVideoErr != nil {
 						policy = []adaptiveRangePolicy{{nativeFailure: nativeVideoErr}}
 					}
 					videoSize, videoBrowserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, videoFormat, videoPart, "video", queueIndex, budget, progress, rangeBrowserProvider, policy...)
@@ -3022,7 +3099,7 @@ func (s *server) transferAdaptiveWebM(ctx context.Context, j *jobState, engine n
 			if !audioDone {
 				captureStarted := time.Now()
 				var policy []adaptiveRangePolicy
-				if nativeAudioErr != nil && rangeBrowserProvider != nil {
+				if nativeAudioErr != nil {
 					policy = []adaptiveRangePolicy{{nativeFailure: nativeAudioErr}}
 				}
 				audioSize, audioBrowserUsed, err = s.downloadAdaptiveRanges(ctx, j, engine, video, selection.audio, audioPart, "audio", queueIndex, budget-videoSize, progress, rangeBrowserProvider, policy...)
@@ -3465,7 +3542,7 @@ func (s *server) downloadSource(ctx context.Context, j *jobState, engine nativeC
 	if progress == nil {
 		progress = func(int64) {}
 	}
-	result, err = copyStream(ctx, f, s.bandwidthReader(ctx, idleDeadlineReader{reader: stream, timeout: transferIdleTimeout, onIdle: closeStream}), budget, expected, progress)
+	result, err = copyStream(ctx, f, s.bandwidthReader(ctx, newIdleDeadlineReader(stream, transferIdleTimeout, closeStream)), budget, expected, progress)
 	closeStream()
 	if ctx.Err() != nil {
 		return result, ctx.Err()
@@ -3489,9 +3566,38 @@ func (s *server) downloadSource(ctx context.Context, j *jobState, engine nativeC
 	return result, nil
 }
 
+func urlHasNParam(raw string) bool {
+	if raw == "" || !strings.Contains(raw, "n=") {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return parsed.Query().Get("n") != ""
+}
+
 func (s *server) resolveRangeFormat(ctx context.Context, engine nativeClient, video *youtube.Video, format *youtube.Format) *youtube.Format {
-	if format == nil || format.URL != "" {
+	if format == nil {
 		return format
+	}
+	needsUnthrottle := format.URL != "" && urlHasNParam(format.URL)
+	if format.URL != "" && !needsUnthrottle {
+		return format
+	}
+	if needsUnthrottle {
+		s.unthrottleMu.Lock()
+		if _, alreadyDecoded := s.unthrottledResults[format.URL]; alreadyDecoded {
+			s.unthrottleMu.Unlock()
+			return format
+		}
+		if cached, ok := s.unthrottledCache[format.URL]; ok {
+			s.unthrottleMu.Unlock()
+			resolved := *format
+			resolved.URL = cached
+			return &resolved
+		}
+		s.unthrottleMu.Unlock()
 	}
 	resolver, ok := engine.(interface {
 		GetStreamURLContext(context.Context, *youtube.Video, *youtube.Format) (string, error)
@@ -3502,6 +3608,20 @@ func (s *server) resolveRangeFormat(ctx context.Context, engine nativeClient, vi
 	streamURL, err := resolver.GetStreamURLContext(ctx, video, format)
 	if err != nil || streamURL == "" {
 		return format
+	}
+	if needsUnthrottle {
+		s.unthrottleMu.Lock()
+		if s.unthrottledCache == nil {
+			s.unthrottledCache = make(map[string]string)
+			s.unthrottledResults = make(map[string]struct{})
+		}
+		if len(s.unthrottledCache) >= 256 {
+			s.unthrottledCache = make(map[string]string)
+			s.unthrottledResults = make(map[string]struct{})
+		}
+		s.unthrottledCache[format.URL] = streamURL
+		s.unthrottledResults[streamURL] = struct{}{}
+		s.unthrottleMu.Unlock()
 	}
 	resolved := *format
 	resolved.URL = streamURL
@@ -3623,32 +3743,81 @@ func muxMP4(ctx context.Context, videoPath, audioPath, outputPath string, videoF
 	return nil
 }
 
+type idleDeadlineState struct {
+	mu       sync.Mutex
+	timer    *time.Timer
+	armed    bool
+	fired    bool
+	deadline time.Time
+}
+
 type idleDeadlineReader struct {
 	reader  io.Reader
 	timeout time.Duration
 	onIdle  func()
+	state   *idleDeadlineState
+}
+
+func newIdleDeadlineReader(reader io.Reader, timeout time.Duration, onIdle func()) idleDeadlineReader {
+	return idleDeadlineReader{reader: reader, timeout: timeout, onIdle: onIdle, state: &idleDeadlineState{}}
 }
 
 func (r idleDeadlineReader) Read(buffer []byte) (int, error) {
 	if r.timeout <= 0 || r.onIdle == nil {
 		return r.reader.Read(buffer)
 	}
-	var timedOut atomic.Bool
-	timerDone := make(chan struct{})
-	timer := time.AfterFunc(r.timeout, func() {
-		timedOut.Store(true)
-		func() {
-			defer func() { _ = recover() }()
-			r.onIdle()
-		}()
-		close(timerDone)
-	})
-	n, err := r.reader.Read(buffer)
-	if !timer.Stop() {
-		<-timerDone
-		if timedOut.Load() {
-			return n, errRead
+	if r.state == nil {
+		var timedOut atomic.Bool
+		timerDone := make(chan struct{})
+		timer := time.AfterFunc(r.timeout, func() {
+			timedOut.Store(true)
+			func() {
+				defer func() { _ = recover() }()
+				r.onIdle()
+			}()
+			close(timerDone)
+		})
+		n, err := r.reader.Read(buffer)
+		if !timer.Stop() {
+			<-timerDone
+			if timedOut.Load() {
+				return n, errRead
+			}
 		}
+		return n, err
+	}
+	state := r.state
+	state.mu.Lock()
+	state.armed = true
+	state.deadline = time.Now().Add(r.timeout)
+	if state.timer == nil {
+		onIdle := r.onIdle
+		state.timer = time.AfterFunc(r.timeout, func() {
+			state.mu.Lock()
+			if !state.armed || time.Now().Before(state.deadline) {
+				state.mu.Unlock()
+				return
+			}
+			state.armed = false
+			state.fired = true
+			state.mu.Unlock()
+			func() {
+				defer func() { _ = recover() }()
+				onIdle()
+			}()
+		})
+	} else {
+		state.timer.Reset(r.timeout)
+	}
+	state.mu.Unlock()
+	n, err := r.reader.Read(buffer)
+	state.mu.Lock()
+	state.armed = false
+	state.timer.Stop()
+	timedOut := state.fired
+	state.mu.Unlock()
+	if timedOut {
+		return n, errRead
 	}
 	return n, err
 }

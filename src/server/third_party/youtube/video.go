@@ -116,8 +116,9 @@ func (v *Video) extractDataFromPlayerResponse(prData playerResponseData) error {
 	}
 
 	if str := prData.Microformat.PlayerMicroformatRenderer.PublishDate; str != "" {
-		publishDate, err := time.Parse(time.RFC3339, str)
-		if err == nil {
+		if publishDate, err := time.Parse(time.RFC3339, str); err == nil {
+			v.PublishDate = publishDate.UTC()
+		} else if publishDate, err := time.Parse(dateFormat, str); err == nil {
 			v.PublishDate = publishDate.UTC()
 		}
 	}
@@ -126,17 +127,17 @@ func (v *Video) extractDataFromPlayerResponse(prData playerResponseData) error {
 		v.ChannelHandle = profileURL.Path[1:]
 	}
 
+	v.HLSManifestURL = prData.StreamingData.HlsManifestURL
+	v.DASHManifestURL = prData.StreamingData.DashManifestURL
+
 	// Assign Streams
 	v.Formats = append(prData.StreamingData.Formats, prData.StreamingData.AdaptiveFormats...)
-	if len(v.Formats) == 0 {
+	if len(v.Formats) == 0 && v.HLSManifestURL == "" && v.DASHManifestURL == "" {
 		return errors.New("no formats found in the server's answer")
 	}
 
 	// Sort formats by bitrate
 	sort.SliceStable(v.Formats, v.SortBitrateDesc)
-
-	v.HLSManifestURL = prData.StreamingData.HlsManifestURL
-	v.DASHManifestURL = prData.StreamingData.DashManifestURL
 
 	return nil
 }

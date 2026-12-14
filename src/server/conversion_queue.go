@@ -37,6 +37,14 @@ func (s *server) beginConversion(ctx context.Context, j *jobState, index int) bo
 			if s.activeItems > 0 {
 				s.activeItems--
 			}
+			// Release single-video job download capacity so the next queued job
+			// can start downloading immediately while this item converts/muxes.
+			if j.Kind == "video" && j.holdsJobSlot {
+				j.holdsJobSlot = false
+				if s.activeDownloadJobs > 0 {
+					s.activeDownloadJobs--
+				}
+			}
 			s.notifySchedulerLocked()
 		}
 		if progress := j.itemProgress[index]; progress != nil {
@@ -61,6 +69,34 @@ func (s *server) beginConversion(ctx context.Context, j *jobState, index int) bo
 					s.publishJobEventLocked("job-status", j)
 				}
 			}
+			s.mu.Unlock()
+			return true
+		}
+		changed := s.scheduleChanged
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-changed:
+		}
+	}
+}
+
+// acquireConversionSlot waits for a conversion slot without modifying download
+// slots or emitting extra job status snapshots (used to throttle large disk-I/O
+// container metadata rewrites).
+func (s *server) acquireConversionSlot(ctx context.Context) bool {
+	for {
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			s.mu.Unlock()
+			return false
+		}
+		if s.scheduleChanged == nil {
+			s.scheduleChanged = make(chan struct{})
+		}
+		if s.activeConversions < s.conversionLimit() {
+			s.activeConversions++
 			s.mu.Unlock()
 			return true
 		}

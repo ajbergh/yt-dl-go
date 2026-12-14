@@ -84,26 +84,49 @@ type nativeHostSlot struct {
 // items and parallel video+audio tracks share a CDN host without starving each
 // other while still bounding total in-flight sockets.
 const nativeRangeConcurrency = 4
+const nativeVideoLargeRangeConcurrency = 6
+const nativeVideoLargeThreshold int64 = 64 * 1024 * 1024
 const maxNativeHostRequests = 24
 
 const audioRangeMaxChunkSize int64 = 1024 * 1024
+const videoRangeMinChunkSize int64 = 1024 * 1024
+
+func nativeRangeWorkerCount(format *youtube.Format, total int64) int {
+	if format != nil && total >= nativeVideoLargeThreshold {
+		if kind, _, ok := formatType(format); ok && strings.HasPrefix(kind, "video/") {
+			return nativeVideoLargeRangeConcurrency
+		}
+	}
+	return nativeRangeConcurrency
+}
 
 func nativeRangeChunkSize(format *youtube.Format, total int64) int64 {
 	if format == nil {
 		return adaptiveRangeChunkSize
 	}
 	kind, _, ok := formatType(format)
-	if !ok || !strings.HasPrefix(kind, "audio/") {
+	if !ok {
 		return adaptiveRangeChunkSize
 	}
-	// Avoid extra request setup for very small sources. For ordinary tracks,
-	// aim for four initial requests without producing tiny ranges on long ones.
-	if total > 0 && total <= 512*1024 {
-		return total
-	}
 	const alignment int64 = 64 * 1024
-	size := max(int64(256*1024), min(audioRangeMaxChunkSize, (total-1)/nativeRangeConcurrency+1))
-	return ((size + alignment - 1) / alignment) * alignment
+	if strings.HasPrefix(kind, "audio/") {
+		// Avoid extra request setup for very small sources. For ordinary tracks,
+		// aim for four initial requests without producing tiny ranges on long ones.
+		if total > 0 && total <= 512*1024 {
+			return total
+		}
+		size := max(int64(256*1024), min(audioRangeMaxChunkSize, (total-1)/nativeRangeConcurrency+1))
+		return ((size + alignment - 1) / alignment) * alignment
+	}
+	if strings.HasPrefix(kind, "video/") && total > 0 {
+		if total <= videoRangeMinChunkSize {
+			return total
+		}
+		workers := int64(nativeRangeWorkerCount(format, total))
+		size := max(videoRangeMinChunkSize, min(adaptiveRangeChunkSize, (total-1)/workers+1))
+		return min(adaptiveRangeChunkSize, ((size+alignment-1)/alignment)*alignment)
+	}
+	return adaptiveRangeChunkSize
 }
 
 var nativeHosts = struct {
@@ -208,7 +231,7 @@ func (s *server) readNativeRange(ctx context.Context, client *http.Client, profi
 			rangeUnsupported: response.StatusCode == http.StatusOK && (chunk.start > 0 || chunk.end+1 < format.ContentLength),
 		}
 	}
-	reader := idleDeadlineReader{reader: response.Body, timeout: transferIdleTimeout, onIdle: func() { _ = response.Body.Close() }}
+	reader := newIdleDeadlineReader(response.Body, transferIdleTimeout, func() { _ = response.Body.Close() })
 	// The range length is known and bounded. Avoid ReadAll's repeated growth
 	// and copies for each concurrent chunk; keep one extra byte to reject an
 	// oversized response rather than silently accepting a valid-looking prefix.
@@ -251,17 +274,19 @@ func (e nativeStopError) Unwrap() error { return e.err }
 func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client, profile youtubeClientProfile, format func() *youtube.Format, onSlow func(), file *os.File, start, total int64, checkpoint func(int64) error, progress ...func(int64)) (int64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	chunkSize := nativeRangeChunkSize(format(), total)
+	currentFmt := format()
+	chunkSize := nativeRangeChunkSize(currentFmt, total)
+	workerCount := nativeRangeWorkerCount(currentFmt, total)
 	type rangeResult struct {
 		start, end int64
 		elapsed    time.Duration
 		err        error
 	}
-	results := make(chan rangeResult, 4*nativeRangeConcurrency)
+	results := make(chan rangeResult, 4*workerCount)
 	var cursor atomic.Int64
 	cursor.Store(start)
 	var workers sync.WaitGroup
-	for range nativeRangeConcurrency {
+	for range workerCount {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -292,7 +317,7 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 	}
 	go func() { workers.Wait(); close(results) }()
 
-	completed := make(map[int64]int64, 2*nativeRangeConcurrency)
+	completed := make(map[int64]int64, 2*workerCount)
 	prefix, checkpointed := start, start
 	var firstErr error
 	fail := func(err error) {
@@ -352,7 +377,7 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 				}()
 			}
 		}
-		if prefix-checkpointed >= nativeRangeConcurrency*chunkSize || prefix >= total {
+		if prefix-checkpointed >= int64(workerCount)*chunkSize || prefix >= total {
 			if err := flush(); err != nil {
 				fail(err)
 			}
@@ -415,7 +440,7 @@ func (s *server) downloadNativeSequential(ctx context.Context, client *http.Clie
 		return 0, errStorage
 	}
 	reader := nativeByteReader{
-		reader:   s.bandwidthReader(ctx, idleDeadlineReader{reader: response.Body, timeout: transferIdleTimeout, onIdle: func() { _ = response.Body.Close() }}),
+		reader:   s.bandwidthReader(ctx, newIdleDeadlineReader(response.Body, transferIdleTimeout, func() { _ = response.Body.Close() })),
 		progress: observer.bytesProgress,
 	}
 	written, err := copyStream(ctx, file, reader, format.ContentLength, format.ContentLength, func(n int64) {
@@ -498,7 +523,7 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 		}
 		var failure *nativeRangeFailure
 		errors.As(err, &failure)
-		if start == 0 && failure != nil && failure.rangeUnsupported {
+		if failure != nil && failure.rangeUnsupported {
 			written, seqErr := s.downloadNativeSequential(ctx, client, profile, currentFormat(), file, checkpoint, observer)
 			if seqErr == nil {
 				return written, nil

@@ -399,7 +399,25 @@ func rewriteISOContainer(ctx context.Context, source *os.File, destination *os.F
 	if err != nil {
 		return err
 	}
-	rewrittenMoov, err := rewriteISOBox(moovBytes, uint64(moovOffset), uint64(moovOffset+moovSize))
+	// Place moov right after ftyp (fast-start layout) so players can start
+	// playback immediately without seeking to EOF.
+	insertIdx := 0
+	var insertOffset uint64
+	if len(boxes) > 0 && boxes[0].kind == "ftyp" {
+		insertIdx = 1
+		insertOffset = uint64(boxes[0].size)
+	}
+	// Computing the final moov size up front lets us rewrite stco/co64 offsets
+	// in a single pass because adding metadataBox does not change stco/co64 sizes.
+	previewPayload := make([]byte, 0, len(moovBytes)-oldHeader.headerBytes+len(metadataBox))
+	previewPayload = append(previewPayload, moovBytes[oldHeader.headerBytes:]...)
+	previewPayload = append(previewPayload, metadataBox...)
+	previewMoov, err := makeISOBox("moov", previewPayload, oldHeader.headerBytes == 16)
+	if err != nil {
+		return errMux
+	}
+	newMoovSize := uint64(len(previewMoov))
+	rewrittenMoov, err := rewriteISOBoxFastStart(moovBytes, insertOffset, uint64(moovOffset), uint64(moovOffset+moovSize), newMoovSize)
 	if err != nil {
 		return err
 	}
@@ -410,23 +428,36 @@ func rewriteISOContainer(ctx context.Context, source *os.File, destination *os.F
 	moovPayload := append([]byte(nil), rewrittenMoov[rootHeader.headerBytes:]...)
 	moovPayload = append(moovPayload, metadataBox...)
 	rewrittenMoov, err = makeISOBox("moov", moovPayload, oldHeader.headerBytes == 16)
-	if err != nil {
+	if err != nil || uint64(len(rewrittenMoov)) != newMoovSize {
 		return errMux
 	}
 	copyBuf := make([]byte, 1<<20)
-	for _, box := range boxes {
-		if box.kind == "moov" {
+	for i := 0; i < insertIdx; i++ {
+		if boxes[i].kind == "moov" {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := io.CopyBuffer(destination, io.NewSectionReader(source, box.start, box.size), copyBuf); err != nil {
+		if _, err := io.CopyBuffer(destination, io.NewSectionReader(source, boxes[i].start, boxes[i].size), copyBuf); err != nil {
 			return err
 		}
 	}
-	_, err = destination.Write(rewrittenMoov)
-	return err
+	if _, err := destination.Write(rewrittenMoov); err != nil {
+		return err
+	}
+	for i := insertIdx; i < len(boxes); i++ {
+		if boxes[i].kind == "moov" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := io.CopyBuffer(destination, io.NewSectionReader(source, boxes[i].start, boxes[i].size), copyBuf); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var isoContainerAtoms = map[string]int{
@@ -434,7 +465,7 @@ var isoContainerAtoms = map[string]int{
 	"udta": 0, "meta": 4, "ilst": 0, "ipro": 0, "sinf": 0, "schi": 0,
 }
 
-func rewriteISOBox(raw []byte, oldMoovStart, oldMoovEnd uint64) ([]byte, error) {
+func rewriteISOBoxFastStart(raw []byte, insertOffset, oldMoovStart, oldMoovEnd, newMoovSize uint64) ([]byte, error) {
 	header, err := decodeISOBoxHeader(raw)
 	if err != nil {
 		return nil, fmt.Errorf("decode ISO box: %w", err)
@@ -443,13 +474,13 @@ func rewriteISOBox(raw []byte, oldMoovStart, oldMoovEnd uint64) ([]byte, error) 
 	payload := boxBytes[header.headerBytes:]
 	switch header.kind {
 	case "stco", "co64":
-		return rewriteISOChunkOffsets(boxBytes, header, oldMoovStart, oldMoovEnd)
+		return rewriteISOChunkOffsetsFastStart(boxBytes, header, insertOffset, oldMoovStart, oldMoovEnd, newMoovSize)
 	}
 	prefixBytes, isContainer := isoContainerAtoms[header.kind]
 	if !isContainer || prefixBytes > len(payload) {
 		return append([]byte(nil), boxBytes...), nil
 	}
-	children, err := rewriteISOBoxChildren(payload[prefixBytes:], oldMoovStart, oldMoovEnd)
+	children, err := rewriteISOBoxChildrenFastStart(payload[prefixBytes:], insertOffset, oldMoovStart, oldMoovEnd, newMoovSize)
 	if err != nil {
 		return nil, fmt.Errorf("rewrite %s children: %w", header.kind, err)
 	}
@@ -459,14 +490,14 @@ func rewriteISOBox(raw []byte, oldMoovStart, oldMoovEnd uint64) ([]byte, error) 
 	return makeISOBox(header.kind, newPayload, header.headerBytes == 16)
 }
 
-func rewriteISOBoxChildren(payload []byte, oldMoovStart, oldMoovEnd uint64) ([]byte, error) {
+func rewriteISOBoxChildrenFastStart(payload []byte, insertOffset, oldMoovStart, oldMoovEnd, newMoovSize uint64) ([]byte, error) {
 	var result bytes.Buffer
 	for offset := 0; offset < len(payload); {
 		header, err := decodeISOBoxHeader(payload[offset:])
 		if err != nil {
 			return nil, fmt.Errorf("decode child at byte %d: %w", offset, err)
 		}
-		rewritten, err := rewriteISOBox(payload[offset:offset+int(header.size)], oldMoovStart, oldMoovEnd)
+		rewritten, err := rewriteISOBoxFastStart(payload[offset:offset+int(header.size)], insertOffset, oldMoovStart, oldMoovEnd, newMoovSize)
 		if err != nil {
 			return nil, fmt.Errorf("rewrite child %s at byte %d: %w", header.kind, offset, err)
 		}
@@ -478,7 +509,7 @@ func rewriteISOBoxChildren(payload []byte, oldMoovStart, oldMoovEnd uint64) ([]b
 	return result.Bytes(), nil
 }
 
-func rewriteISOChunkOffsets(raw []byte, header isoBoxHeader, oldMoovStart, oldMoovEnd uint64) ([]byte, error) {
+func rewriteISOChunkOffsetsFastStart(raw []byte, header isoBoxHeader, insertOffset, oldMoovStart, oldMoovEnd, newMoovSize uint64) ([]byte, error) {
 	payload := raw[header.headerBytes:int(header.size)]
 	if len(payload) < 8 {
 		return nil, errMux
@@ -491,6 +522,7 @@ func rewriteISOChunkOffsets(raw []byte, header isoBoxHeader, oldMoovStart, oldMo
 	if count > uint64(len(payload)-8)/entryBytes || 8+count*entryBytes != uint64(len(payload)) {
 		return nil, errMux
 	}
+	oldMoovSize := oldMoovEnd - oldMoovStart
 	updated := append([]byte(nil), payload...)
 	for index := uint64(0); index < count; index++ {
 		position := 8 + index*entryBytes
@@ -504,7 +536,13 @@ func rewriteISOChunkOffsets(raw []byte, header isoBoxHeader, oldMoovStart, oldMo
 			return nil, errMux
 		}
 		if value >= oldMoovEnd {
-			value -= oldMoovEnd - oldMoovStart
+			value -= oldMoovSize
+		}
+		if value >= insertOffset {
+			if math.MaxUint64-value < newMoovSize {
+				return nil, errMux
+			}
+			value += newMoovSize
 		}
 		if entryBytes == 4 {
 			if value > math.MaxUint32 {

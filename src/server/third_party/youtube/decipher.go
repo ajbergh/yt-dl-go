@@ -139,13 +139,19 @@ func evalJavascript(jsFunction, arg string) (string, error) {
 		return "", err
 	}
 
-	var output func(string) string
-	err = vm.ExportTo(vm.Get(myName), &output)
+	fn, ok := goja.AssertFunction(vm.Get(myName))
+	if !ok {
+		return "", errors.New("n-function did not evaluate to a callable function")
+	}
+	val, err := fn(goja.Undefined(), vm.ToValue(arg))
 	if err != nil {
 		return "", err
 	}
+	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		return "", errors.New("n-function returned empty value")
+	}
 
-	return output(arg), nil
+	return val.String(), nil
 }
 
 func (config playerConfig) getNFunction() (string, error) {

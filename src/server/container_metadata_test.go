@@ -67,7 +67,7 @@ func findISOBox(raw []byte, kind string) ([]byte, bool) {
 }
 
 func TestRewriteISOContainerEmbedsMetadataAndMovesChunkOffsets(t *testing.T) {
-	input, mdatPayload, wantChunkOffset := buildMetadataMP4Fixture(t)
+	input, mdatPayload, _ := buildMetadataMP4Fixture(t)
 	directory := t.TempDir()
 	path := filepath.Join(directory, "fixture.m4a")
 	if err := os.WriteFile(path, input, 0600); err != nil {
@@ -93,20 +93,21 @@ func TestRewriteISOContainerEmbedsMetadataAndMovesChunkOffsets(t *testing.T) {
 	if err != nil || first.kind != "ftyp" {
 		t.Fatalf("first top-level box = %s, err=%v", first.kind, err)
 	}
-	second, err := readISOBoxHeader(bytes.NewReader(data), int64(first.size), int64(len(data)))
-	if err != nil || second.kind != "mdat" {
-		t.Fatalf("second top-level box = %s, err=%v", second.kind, err)
+	moovOffset := int64(first.size)
+	moovHeader, err := readISOBoxHeader(bytes.NewReader(data), moovOffset, int64(len(data)))
+	if err != nil || moovHeader.kind != "moov" {
+		t.Fatalf("second top-level box = %s, err=%v (expected fast-start moov)", moovHeader.kind, err)
 	}
-	mdatStart := int(first.size) + second.headerBytes
-	mdatEnd := int(first.size + second.size)
+	mdatOffset := moovOffset + int64(moovHeader.size)
+	mdatHeader, err := readISOBoxHeader(bytes.NewReader(data), mdatOffset, int64(len(data)))
+	if err != nil || mdatHeader.kind != "mdat" {
+		t.Fatalf("third top-level box = %s, err=%v", mdatHeader.kind, err)
+	}
+	mdatStart := int(mdatOffset) + mdatHeader.headerBytes
+	mdatEnd := int(mdatOffset) + int(mdatHeader.size)
 	mdat := data[mdatStart:mdatEnd]
 	if !bytes.Equal(mdat, mdatPayload) {
 		t.Fatalf("media payload changed: %q", mdat)
-	}
-	moovOffset := int64(first.size + second.size)
-	moovHeader, err := readISOBoxHeader(bytes.NewReader(data), moovOffset, int64(len(data)))
-	if err != nil || moovHeader.kind != "moov" {
-		t.Fatalf("final top-level box = %s, err=%v", moovHeader.kind, err)
 	}
 	moov := data[moovOffset : moovOffset+int64(moovHeader.size)]
 	stco, ok := findISOBox(moov[moovHeader.headerBytes:], "stco")
@@ -115,6 +116,7 @@ func TestRewriteISOContainerEmbedsMetadataAndMovesChunkOffsets(t *testing.T) {
 	}
 	stcoHeader, _ := decodeISOBoxHeader(stco)
 	gotChunkOffset := binary.BigEndian.Uint32(stco[stcoHeader.headerBytes+8 : stcoHeader.headerBytes+12])
+	wantChunkOffset := int64(mdatStart)
 	if int64(gotChunkOffset) != wantChunkOffset {
 		t.Fatalf("stco chunk offset = %d, want %d", gotChunkOffset, wantChunkOffset)
 	}

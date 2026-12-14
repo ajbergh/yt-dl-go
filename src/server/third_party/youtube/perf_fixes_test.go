@@ -1,10 +1,16 @@
 package youtube
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDecryptNParamUpdatesNNotV(t *testing.T) {
@@ -68,5 +74,101 @@ func TestExtractPlaylistIDSupportsWideLengths(t *testing.T) {
 		if err != nil || got != id {
 			t.Errorf("extractPlaylistID(%q) = %q, %v", id, got, err)
 		}
+	}
+}
+
+func TestParseVideoInfoAllowsManifestOnlyAndDateOnlyPublishDate(t *testing.T) {
+	payload := []byte(`{
+		"playabilityStatus": {"status": "OK", "playableInEmbed": true},
+		"videoDetails": {"videoId": "abcdefghijk", "title": "Manifest Only", "lengthSeconds": "120"},
+		"microformat": {"playerMicroformatRenderer": {"publishDate": "2026-09-24"}},
+		"streamingData": {
+			"hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/example.m3u8",
+			"dashManifestUrl": "https://manifest.googlevideo.com/api/manifest/dash/example.mpd"
+		}
+	}`)
+	v := Video{ID: "abcdefghijk"}
+	if err := v.parseVideoInfo(payload); err != nil {
+		t.Fatalf("expected manifest-only video to parse cleanly, got %v", err)
+	}
+	if v.HLSManifestURL == "" || v.DASHManifestURL == "" {
+		t.Fatalf("manifest URLs not preserved: hls=%q dash=%q", v.HLSManifestURL, v.DASHManifestURL)
+	}
+	if v.PublishDate.Format("2006-01-02") != "2026-09-24" {
+		t.Fatalf("date-only publishDate = %v, want 2026-09-24", v.PublishDate)
+	}
+}
+
+func TestEvalJavascriptReturnsErrorOnJSThrowWithoutPanic(t *testing.T) {
+	if _, err := evalJavascript(`function(a){ throw new Error("boom"); }`, "abc"); err == nil {
+		t.Fatal("expected error from throwing JS n-function")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestGetVisitorIdDeduplicatesConcurrentColdStarts(t *testing.T) {
+	sharedVisitorID.mu.Lock()
+	sharedVisitorID.value = ""
+	sharedVisitorID.updated = time.Time{}
+	sharedVisitorID.mu.Unlock()
+	t.Cleanup(func() {
+		sharedVisitorID.mu.Lock()
+		sharedVisitorID.value = ""
+		sharedVisitorID.updated = time.Time{}
+		sharedVisitorID.mu.Unlock()
+	})
+
+	var calls atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			body := []byte("\nytcfg.set({\"INNERTUBE_CONTEXT\":{\"client\":{\"visitorData\":\"singleflight-visitor\"}}})")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(body)),
+				Header:     make(http.Header),
+				Request:    r,
+			}, nil
+		}),
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := &Client{HTTPClient: httpClient}
+			c.SetClientProfile(AndroidClient)
+			val, err := c.getVisitorId(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			if val != "singleflight-visitor" {
+				errs <- context.DeadlineExceeded
+			}
+		}()
+	}
+	<-started
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent getVisitorId failed: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("cold-start visitorId fetches = %d, want 1", got)
 	}
 }

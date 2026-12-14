@@ -9,13 +9,32 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 )
 
 type playerConfig []byte
 
 var basejsPattern = regexp.MustCompile(`(/s/player/[A-Za-z0-9_-]+/[A-Za-z0-9._/-]*/base\.js)`)
 
+var sharedPlayerPath = struct {
+	mu        sync.RWMutex
+	path      string
+	expiredAt time.Time
+}{}
+
 func (c *Client) getPlayerConfig(ctx context.Context, videoID string) (playerConfig, error) {
+	now := time.Now()
+	sharedPlayerPath.mu.RLock()
+	cachedPath := sharedPlayerPath.path
+	cachedValid := cachedPath != "" && sharedPlayerPath.expiredAt.After(now)
+	sharedPlayerPath.mu.RUnlock()
+	if cachedValid {
+		if config := c.playerCache.Get(cachedPath); config != nil {
+			return config, nil
+		}
+	}
+
 	embedURL := fmt.Sprintf("https://youtube.com/embed/%s?hl=en", videoID)
 	embedBody, err := c.httpGetBodyBytes(ctx, embedURL)
 	if err != nil {
@@ -41,6 +60,10 @@ func (c *Client) getPlayerConfig(ctx context.Context, videoID string) (playerCon
 
 	config := c.playerCache.Get(playerPath)
 	if config != nil {
+		sharedPlayerPath.mu.Lock()
+		sharedPlayerPath.path = playerPath
+		sharedPlayerPath.expiredAt = time.Now().Add(defaultCacheExpiration)
+		sharedPlayerPath.mu.Unlock()
 		return config, nil
 	}
 
@@ -55,5 +78,9 @@ func (c *Client) getPlayerConfig(ctx context.Context, videoID string) (playerCon
 	}
 
 	c.playerCache.Set(playerPath, config)
+	sharedPlayerPath.mu.Lock()
+	sharedPlayerPath.path = playerPath
+	sharedPlayerPath.expiredAt = time.Now().Add(defaultCacheExpiration)
+	sharedPlayerPath.mu.Unlock()
 	return config, nil
 }

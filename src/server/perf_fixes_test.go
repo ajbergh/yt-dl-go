@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -446,5 +447,257 @@ func TestDASHAndHLSManifestParsingAndTransfer(t *testing.T) {
 	liveVideo := &youtube.Video{ID: "abcdefghijk", HLSManifestURL: srv.URL + "/live.m3u8"}
 	if _, err := s.transferManifest(context.Background(), j, liveVideo, 1, 1, 10<<20); err != errManifest {
 		t.Fatalf("expected errManifest for live HLS without ENDLIST, got %v", err)
+	}
+}
+
+type mockURLResolverEngine struct {
+	nativeClient
+	calls atomic.Int32
+	fail  bool
+}
+
+func (m *mockURLResolverEngine) GetStreamURLContext(_ context.Context, _ *youtube.Video, format *youtube.Format) (string, error) {
+	m.calls.Add(1)
+	if m.fail {
+		return "", errors.New("base.js unavailable")
+	}
+	return strings.ReplaceAll(format.URL, "n=raw123", "n=decoded999"), nil
+}
+
+func TestResolveRangeFormatUnthrottlesNParamOnceAndFallsBack(t *testing.T) {
+	s := &server{}
+	eng := &mockURLResolverEngine{}
+	video := &youtube.Video{ID: "abcdefghijk"}
+	raw := &youtube.Format{ItagNo: 140, URL: "https://rr1.googlevideo.com/videoplayback?itag=140&n=raw123"}
+
+	first := s.resolveRangeFormat(context.Background(), eng, video, raw)
+	if !strings.Contains(first.URL, "n=decoded999") {
+		t.Fatalf("expected unthrottled n param, got %q", first.URL)
+	}
+	// Calling resolveRangeFormat again on the already-unthrottled format must not double-decode.
+	second := s.resolveRangeFormat(context.Background(), eng, video, first)
+	if second.URL != first.URL || eng.calls.Load() != 1 {
+		t.Fatalf("expected cached/single unthrottle, url=%q calls=%d", second.URL, eng.calls.Load())
+	}
+
+	// Best-effort fallback: failing GetStreamURLContext keeps the original URL.
+	failing := &mockURLResolverEngine{fail: true}
+	other := &youtube.Format{ItagNo: 140, URL: "https://rr1.googlevideo.com/videoplayback?itag=140&n=other456"}
+	fallback := s.resolveRangeFormat(context.Background(), failing, video, other)
+	if fallback.URL != other.URL {
+		t.Fatalf("expected original URL on unthrottle error, got %q", fallback.URL)
+	}
+}
+
+func TestSelectFormatNoProgressiveMP4AndScopedAudioTarget(t *testing.T) {
+	// Without any progressive format, 1080p adaptive MP4 must beat 720p WebM.
+	video := &youtube.Video{
+		ID: "abcdefghijk",
+		Formats: youtube.FormatList{
+			{ItagNo: 137, MimeType: `video/mp4; codecs="avc1.640028"`, Width: 1920, Height: 1080, FPS: 30, Bitrate: 4_000_000, URL: "https://example.invalid/v1080"},
+			{ItagNo: 247, MimeType: `video/webm; codecs="vp09.00.31.08"`, Width: 1280, Height: 720, FPS: 30, Bitrate: 2_000_000, URL: "https://example.invalid/v720"},
+			{ItagNo: 140, MimeType: `audio/mp4; codecs="mp4a.40.2"`, AudioChannels: 2, Bitrate: 128_000, URL: "https://example.invalid/a140"},
+			{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, AudioChannels: 2, Bitrate: 160_000, URL: "https://example.invalid/a251"},
+		},
+	}
+	sel, err := selectFormat(video, "best")
+	if err != nil || sel.video == nil || sel.video.ItagNo != 137 || sel.kind != "video/mp4" {
+		t.Fatalf("expected 1080p adaptive MP4 without progressive fallback, got %+v err=%v", sel, err)
+	}
+
+	// Opus-only / multichannel-only audio must be rejected for MP3 target but accepted for original audio.
+	opusAndSurround := &youtube.Video{
+		ID: "abcdefghijk",
+		Formats: youtube.FormatList{
+			{ItagNo: 258, MimeType: `audio/mp4; codecs="mp4a.40.2"`, AudioChannels: 6, Bitrate: 384_000},
+			{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, AudioChannels: 2, Bitrate: 160_000},
+		},
+	}
+	if _, _, err := selectAudioFormatForTarget(opusAndSurround, "mp3"); !errors.Is(err, errNoAudio) {
+		t.Fatalf("expected errNoAudio for MP3 with only 5.1 AAC + Opus, got %v", err)
+	}
+	if f, ext, err := selectAudioFormatForTarget(opusAndSurround, "m4a"); err != nil || f.ItagNo != 258 || ext != "m4a" {
+		t.Fatalf("expected 5.1 AAC for original audio, got format=%+v ext=%q err=%v", f, ext, err)
+	}
+}
+
+func TestMKVVP9CodecPrivateAndOversizedSTSZRejection(t *testing.T) {
+	// vpcC FullBox: version=1, flags=0, profile=2, level=51, bitDepth=10 (0xA0) | chroma=1 (0x02) | fullRange=0.
+	vpcc := []byte{1, 0, 0, 0, 2, 51, (10 << 4) | (1 << 1), 0, 0, 0, 0, 0}
+	got := buildVP9CodecPrivateFromVPCC(vpcc)
+	want := []byte{1, 1, 2, 2, 1, 51, 3, 1, 10, 4, 1, 1}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("VP9 Matroska CodecPrivate = %v, want %v", got, want)
+	}
+
+	// Crafted stsz with default sample size != 0 and count > maxMP4Samples must fail without OOM.
+	ftyp := mustISOBox(t, "ftyp", []byte("isom\x00\x00\x02\x00isom"))
+	mdhdPayload := make([]byte, 24)
+	binary.BigEndian.PutUint32(mdhdPayload[12:16], 1000)
+	mdhd := mustISOBox(t, "mdhd", mdhdPayload)
+	av1EntryBody := make([]byte, 78)
+	binary.BigEndian.PutUint16(av1EntryBody[24:26], 640)
+	binary.BigEndian.PutUint16(av1EntryBody[26:28], 360)
+	stsdPayload := make([]byte, 8)
+	binary.BigEndian.PutUint32(stsdPayload[4:8], 1)
+	stsdPayload = append(stsdPayload, mustISOBox(t, "av01", av1EntryBody)...)
+	stsd := mustISOBox(t, "stsd", stsdPayload)
+	stszPayload := make([]byte, 12)
+	binary.BigEndian.PutUint32(stszPayload[4:8], 4)           // non-zero uniform size
+	binary.BigEndian.PutUint32(stszPayload[8:12], 0xFFFFFFFF) // malicious 4B count
+	stsz := mustISOBox(t, "stsz", stszPayload)
+	stbl := mustISOBox(t, "stbl", append(stsd, stsz...))
+	minf := mustISOBox(t, "minf", stbl)
+	mdia := mustISOBox(t, "mdia", append(mdhd, minf...))
+	trak := mustISOBox(t, "trak", mdia)
+	moov := mustISOBox(t, "moov", trak)
+	badPath := filepath.Join(t.TempDir(), "bad_stsz.mp4")
+	if err := os.WriteFile(badPath, append(ftyp, moov...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openMP4MKVTrackSource(badPath, webMVideoTrackType); !errors.Is(err, errMux) {
+		t.Fatalf("expected errMux for oversized uniform stsz, got %v", err)
+	}
+}
+
+func TestManifestBoundedLookaheadByteRangeEncryptedAndFixedDASH(t *testing.T) {
+	// 1. Encrypted HLS must be marked encrypted.
+	enc := parseHLSMedia("https://cdn.example/list.m3u8", []byte("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:2,\ns1.m4s\n#EXT-X-ENDLIST\n"))
+	if !enc.encrypted {
+		t.Fatal("expected AES-128 HLS playlist to be flagged encrypted")
+	}
+
+	// 2. Byte-range HLS parsing and download.
+	br := parseHLSMedia("https://cdn.example/list.m3u8", []byte("#EXTM3U\n#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE=\"4@0\"\n#EXT-X-BYTERANGE:4@4\nmedia.mp4\n#EXT-X-BYTERANGE:4\nmedia.mp4\n#EXT-X-ENDLIST\n"))
+	if br.init == nil || !br.init.hasRange || br.init.rangeStart != 0 || br.init.rangeEnd != 3 || len(br.segments) != 2 || br.segments[0].rangeStart != 4 || br.segments[1].rangeStart != 8 || br.segments[1].rangeEnd != 11 {
+		t.Fatalf("unexpected byte-range parse: init=%+v segs=%+v", br.init, br.segments)
+	}
+
+	// 3. Fixed-duration DASH SegmentTemplate + AudioChannelConfiguration.
+	mpd := []byte(`<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT10S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="5000" startNumber="1" initialization="init-$RepresentationID$.m4s" media="seg-$RepresentationID$-$Number$.m4s"/>
+      <Representation id="v1" codecs="avc1.640028" width="1920" height="1080" bandwidth="4000000"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4">
+      <AudioChannelConfiguration value="6"/>
+      <SegmentTemplate timescale="1000" duration="5000" startNumber="1" initialization="init-$RepresentationID$.m4s" media="seg-$RepresentationID$-$Number$.m4s"/>
+      <Representation id="a1" codecs="mp4a.40.2" bandwidth="384000" audioSamplingRate="48000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`)
+	vTrack, aTrack, err := parseDASHManifest("https://cdn.example/manifest.mpd", mpd, 0)
+	if err != nil {
+		t.Fatalf("parseDASHManifest fixed-duration failed: %v", err)
+	}
+	if len(vTrack.segments) != 3 || aTrack.audioChannels != 6 || len(aTrack.segments) != 3 {
+		t.Fatalf("unexpected fixed-duration DASH parse: vSegs=%d aSegs=%d ch=%d", len(vTrack.segments), len(aTrack.segments), aTrack.audioChannels)
+	}
+
+	// 4. Bounded lookahead window: stalling segment 0 must cap how many later segments are fetched.
+	releaseSeg0 := make(chan struct{})
+	var fetched atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetched.Add(1)
+		if r.URL.Path == "/seg-0" {
+			<-releaseSeg0
+		}
+		_, _ = w.Write([]byte("0123"))
+	}))
+	defer srv.Close()
+	segs := make([]manifestSegment, 20)
+	for i := range segs {
+		segs[i] = manifestSegment{url: fmt.Sprintf("%s/seg-%d", srv.URL, i)}
+	}
+	s := &server{ctx: context.Background(), rangeHTTPClient: srv.Client()}
+	out := filepath.Join(t.TempDir(), "out.bin")
+	done := make(chan error, 1)
+	go func() {
+		_, dlErr := s.downloadManifestSegments(context.Background(), segs, out, 1<<20, nil)
+		done <- dlErr
+	}()
+	time.Sleep(150 * time.Millisecond)
+	if got := fetched.Load(); got > int32(2*nativeRangeConcurrency) {
+		close(releaseSeg0)
+		<-done
+		t.Fatalf("lookahead exceeded bounded window: fetched=%d, max=%d", got, 2*nativeRangeConcurrency)
+	}
+	close(releaseSeg0)
+	if err := <-done; err != nil {
+		t.Fatalf("downloadManifestSegments failed: %v", err)
+	}
+}
+
+func TestSingleVideoJobReleasesJobSlotDuringConversion(t *testing.T) {
+	s := &server{
+		settings:        AppSettings{MaxConcurrentDownloads: 1},
+		scheduleChanged: make(chan struct{}),
+		convertSlots:    1,
+		activeDownloads: 1,
+		activeDownloadJobs: 1,
+		activeItems:     1,
+	}
+	j := &jobState{
+		Job:          Job{ID: "vid-1", Kind: "video", Status: "downloading"},
+		holdsJobSlot: true,
+		itemProgress: map[int]*itemProgress{1: {}},
+	}
+	if !s.beginConversion(context.Background(), j, 1) {
+		t.Fatal("beginConversion returned false")
+	}
+	defer s.endConversion()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeItems != 0 || s.activeDownloadJobs != 0 || j.holdsJobSlot {
+		t.Fatalf("expected single-video job slot and item slot released during conversion: items=%d downloadJobs=%d holds=%t", s.activeItems, s.activeDownloadJobs, j.holdsJobSlot)
+	}
+}
+
+func TestFastStartMP4RewritesEOFMoovBeforeMdat(t *testing.T) {
+	ftyp := mustISOBox(t, "ftyp", []byte("isom\x00\x00\x02\x00isom"))
+	mdatPayload := []byte("faststart-media-bytes")
+	mdat := mustISOBox(t, "mdat", mdatPayload)
+	// Build a classic muxer-style layout where moov sits at EOF and stco points to ftyp+8.
+	stcoPayload := make([]byte, 12)
+	binary.BigEndian.PutUint32(stcoPayload[4:8], 1)
+	binary.BigEndian.PutUint32(stcoPayload[8:12], uint32(len(ftyp)+8))
+	moov := mustISOBox(t, "moov", mustISOBox(t, "trak", mustISOBox(t, "mdia", mustISOBox(t, "minf", mustISOBox(t, "stbl", mustISOBox(t, "stco", stcoPayload))))))
+	input := append(append(append([]byte(nil), ftyp...), mdat...), moov...)
+
+	path := filepath.Join(t.TempDir(), "eof_moov.mp4")
+	if err := os.WriteFile(path, input, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rewriteISOContainerFile(context.Background(), path, containerTagMetadata{Title: "FastStart"}, 1<<20); err != nil {
+		t.Fatalf("rewriteISOContainerFile failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := readISOBoxHeader(bytes.NewReader(data), 0, int64(len(data)))
+	if err != nil || first.kind != "ftyp" {
+		t.Fatalf("box 0 = %s err=%v", first.kind, err)
+	}
+	second, err := readISOBoxHeader(bytes.NewReader(data), int64(first.size), int64(len(data)))
+	if err != nil || second.kind != "moov" {
+		t.Fatalf("box 1 = %s err=%v (want fast-start moov)", second.kind, err)
+	}
+	thirdOffset := int64(first.size + second.size)
+	third, err := readISOBoxHeader(bytes.NewReader(data), thirdOffset, int64(len(data)))
+	if err != nil || third.kind != "mdat" {
+		t.Fatalf("box 2 = %s err=%v", third.kind, err)
+	}
+	stco, ok := findISOBox(data[int(first.size)+second.headerBytes:int(thirdOffset)], "stco")
+	if !ok {
+		t.Fatal("missing stco in rewritten moov")
+	}
+	stcoHeader, _ := decodeISOBoxHeader(stco)
+	gotOffset := int64(binary.BigEndian.Uint32(stco[stcoHeader.headerBytes+8 : stcoHeader.headerBytes+12]))
+	wantOffset := thirdOffset + int64(third.headerBytes)
+	if gotOffset != wantOffset {
+		t.Fatalf("fast-start stco offset = %d, want %d", gotOffset, wantOffset)
 	}
 }

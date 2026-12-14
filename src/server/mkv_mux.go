@@ -7,12 +7,15 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 
 	"github.com/at-wat/ebml-go"
 	"github.com/at-wat/ebml-go/mkvcore"
 	"github.com/at-wat/ebml-go/webm"
 )
+
+const maxMP4Samples = 2_000_000
 
 type mkvTrackReader interface {
 	trackEntry() webm.TrackEntry
@@ -42,6 +45,7 @@ type mp4SampleMeta struct {
 
 type mp4TrackSampleSource struct {
 	file    *os.File
+	rs      *bufferedReadSeeker
 	entry   webm.TrackEntry
 	samples []mp4SampleMeta
 	index   int
@@ -68,7 +72,16 @@ func (s *mp4TrackSampleSource) nextFrame(ctx context.Context) (webMFrame, error)
 		return webMFrame{}, errMux
 	}
 	data := make([]byte, sample.size)
-	if _, err := s.file.ReadAt(data, sample.offset); err != nil {
+	if s.rs != nil {
+		if s.rs.pos != sample.offset {
+			if _, err := s.rs.Seek(sample.offset, io.SeekStart); err != nil {
+				return webMFrame{}, err
+			}
+		}
+		if _, err := io.ReadFull(s.rs, data); err != nil {
+			return webMFrame{}, err
+		}
+	} else if _, err := s.file.ReadAt(data, sample.offset); err != nil {
 		return webMFrame{}, err
 	}
 	ts := sample.ptsMs
@@ -91,7 +104,7 @@ type mp4STTS struct {
 
 type mp4CTTS struct {
 	count  uint32
-	offset int32
+	offset int64
 }
 
 type mp4STSC struct {
@@ -197,6 +210,24 @@ func buildOpusHeadFromDOps(dOps []byte) []byte {
 	return head
 }
 
+// buildVP9CodecPrivateFromVPCC converts an ISO BMFF vpcC FullBox into the
+// Matroska V_VP9 CodecPrivate TLV format (feature IDs 1..4).
+func buildVP9CodecPrivateFromVPCC(vpcC []byte) []byte {
+	if len(vpcC) < 7 {
+		return nil
+	}
+	profile := vpcC[4]
+	level := vpcC[5]
+	bitDepth := vpcC[6] >> 4
+	chroma := (vpcC[6] >> 1) & 0x07
+	return []byte{
+		1, 1, profile,
+		2, 1, level,
+		3, 1, bitDepth,
+		4, 1, chroma,
+	}
+}
+
 func parseMP4SampleEntry(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry, error) {
 	if len(stsdBody) < 8 {
 		return webm.TrackEntry{}, errMux
@@ -243,8 +274,8 @@ func parseMP4SampleEntry(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry
 		case "vp09":
 			codecID = "V_VP9"
 			_ = iterISOChildBoxes(entryBody[78:], func(kind string, body []byte) error {
-				if kind == "vpcC" && len(body) > 4 {
-					codecPrivate = append([]byte(nil), body[4:]...)
+				if kind == "vpcC" {
+					codecPrivate = buildVP9CodecPrivateFromVPCC(body)
 				}
 				return nil
 			})
@@ -318,7 +349,9 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 	var timescale uint32
 	var entry webm.TrackEntry
 	var foundTrack bool
-	var trex mp4TrexDefaults
+	var selectedTrackID uint32
+	var defaultTrex mp4TrexDefaults
+	trexByTrack := make(map[uint32]mp4TrexDefaults)
 	var stts []mp4STTS
 	var ctts []mp4CTTS
 	var stsc []mp4STSC
@@ -345,6 +378,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 		offset += int64(h.size)
 	}
 
+	var parseErr error
 	for _, b := range boxes {
 		if b.kind != "moov" {
 			continue
@@ -358,14 +392,19 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 			_ = file.Close()
 			return nil, err
 		}
-		_ = iterISOChildBoxes(moovPayload, func(kind string, body []byte) error {
+		parseErr = iterISOChildBoxes(moovPayload, func(kind string, body []byte) error {
 			switch kind {
 			case "mvex":
 				_ = iterISOChildBoxes(body, func(k string, tb []byte) error {
 					if k == "trex" && len(tb) >= 24 {
-						trex.duration = binary.BigEndian.Uint32(tb[12:16])
-						trex.size = binary.BigEndian.Uint32(tb[16:20])
-						trex.flags = binary.BigEndian.Uint32(tb[20:24])
+						trackID := binary.BigEndian.Uint32(tb[4:8])
+						d := mp4TrexDefaults{
+							duration: binary.BigEndian.Uint32(tb[12:16]),
+							size:     binary.BigEndian.Uint32(tb[16:20]),
+							flags:    binary.BigEndian.Uint32(tb[20:24]),
+						}
+						trexByTrack[trackID] = d
+						defaultTrex = d
 					}
 					return nil
 				})
@@ -373,6 +412,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 				if foundTrack {
 					return nil
 				}
+				var candidateTrackID uint32
 				var candidateScale uint32
 				var candidateEntry webm.TrackEntry
 				var candidateValid bool
@@ -383,7 +423,15 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 				var cStsz []uint32
 				var cOffsets []int64
 				var cSync map[uint32]bool
-				_ = iterISOChildBoxes(body, func(k string, mb []byte) error {
+				if err := iterISOChildBoxes(body, func(k string, mb []byte) error {
+					if k == "tkhd" {
+						if len(mb) >= 16 && mb[0] == 0 {
+							candidateTrackID = binary.BigEndian.Uint32(mb[12:16])
+						} else if len(mb) >= 24 && mb[0] == 1 {
+							candidateTrackID = binary.BigEndian.Uint32(mb[20:24])
+						}
+						return nil
+					}
 					if k != "mdia" {
 						return nil
 					}
@@ -419,11 +467,18 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 										}
 									case "ctts":
 										if len(sbody) >= 8 {
+											version := sbody[0]
 											cnt := binary.BigEndian.Uint32(sbody[4:8])
 											for i := uint32(0); i < cnt && int(8+(i+1)*8) <= len(sbody); i++ {
+												var off int64
+												if version == 0 {
+													off = int64(binary.BigEndian.Uint32(sbody[12+i*8 : 16+i*8]))
+												} else {
+													off = int64(int32(binary.BigEndian.Uint32(sbody[12+i*8 : 16+i*8])))
+												}
 												cCtts = append(cCtts, mp4CTTS{
 													count:  binary.BigEndian.Uint32(sbody[8+i*8 : 12+i*8]),
-													offset: int32(binary.BigEndian.Uint32(sbody[12+i*8 : 16+i*8])),
+													offset: off,
 												})
 											}
 										}
@@ -441,8 +496,11 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 										if len(sbody) >= 12 {
 											cStszDef = binary.BigEndian.Uint32(sbody[4:8])
 											cnt := binary.BigEndian.Uint32(sbody[8:12])
+											if cnt > maxMP4Samples {
+												return errMux
+											}
 											if cStszDef == 0 {
-												cStsz = make([]uint32, 0, min(cnt, 2_000_000))
+												cStsz = make([]uint32, 0, cnt)
 												for i := uint32(0); i < cnt && int(12+(i+1)*4) <= len(sbody); i++ {
 													cStsz = append(cStsz, binary.BigEndian.Uint32(sbody[12+i*4:16+i*4]))
 												}
@@ -482,8 +540,11 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 						}
 						return nil
 					})
-				})
+				}); err != nil {
+					return err
+				}
 				if candidateValid && candidateScale > 0 {
+					selectedTrackID = candidateTrackID
 					timescale = candidateScale
 					entry = candidateEntry
 					stts, ctts, stsc, stszDefault, stsz, chunkOffsets, syncSamples = cStts, cCtts, cStsc, cStszDef, cStsz, cOffsets, cSync
@@ -492,10 +553,21 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 			}
 			return nil
 		})
+		if parseErr != nil {
+			_ = file.Close()
+			return nil, parseErr
+		}
 	}
 	if !foundTrack || timescale == 0 {
 		_ = file.Close()
 		return nil, errMux
+	}
+
+	trex := defaultTrex
+	if selectedTrackID != 0 {
+		if matched, ok := trexByTrack[selectedTrackID]; ok {
+			trex = matched
+		}
 	}
 
 	// Build sample list from classic stbl tables if present.
@@ -513,20 +585,17 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 		cto := make([]int64, 0, len(stsz))
 		for _, item := range ctts {
 			for i := uint32(0); i < item.count && len(cto) < len(stsz); i++ {
-				cto = append(cto, int64(item.offset))
+				cto = append(cto, item.offset)
 			}
 		}
 		sampleIdx := 0
+		stscIdx := 0
 		for chunkIdx := 0; chunkIdx < len(chunkOffsets) && sampleIdx < len(stsz); chunkIdx++ {
 			chunkNum := uint32(chunkIdx + 1)
-			spc := stsc[0].samplesPerChunk
-			for _, run := range stsc {
-				if run.firstChunk <= chunkNum {
-					spc = run.samplesPerChunk
-				} else {
-					break
-				}
+			for stscIdx+1 < len(stsc) && stsc[stscIdx+1].firstChunk <= chunkNum {
+				stscIdx++
 			}
+			spc := stsc[stscIdx].samplesPerChunk
 			pos := chunkOffsets[chunkIdx]
 			for s := uint32(0); s < spc && sampleIdx < len(stsz); s++ {
 				sz := int64(stsz[sampleIdx])
@@ -565,10 +634,11 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 			_ = file.Close()
 			return nil, err
 		}
-		_ = iterISOChildBoxes(moofPayload, func(kind string, body []byte) error {
+		if err := iterISOChildBoxes(moofPayload, func(kind string, body []byte) error {
 			if kind != "traf" {
 				return nil
 			}
+			var trafTrackID uint32
 			baseOffset := b.offset
 			defDuration := trex.duration
 			defSize := trex.size
@@ -585,6 +655,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 					if len(tbody) < 8 {
 						return nil
 					}
+					trafTrackID = binary.BigEndian.Uint32(tbody[4:8])
 					flags := binary.BigEndian.Uint32(tbody[0:4]) & 0x00ffffff
 					pos := 8
 					if flags&0x000001 != 0 && pos+8 <= len(tbody) {
@@ -618,6 +689,9 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 				}
 				return nil
 			})
+			if selectedTrackID != 0 && trafTrackID != 0 && trafTrackID != selectedTrackID {
+				return nil
+			}
 			if tfdtSet {
 				runningDTS = baseTime
 			}
@@ -630,6 +704,9 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 				version := tb[0]
 				flags := binary.BigEndian.Uint32(tb[0:4]) & 0x00ffffff
 				count := binary.BigEndian.Uint32(tb[4:8])
+				if int64(len(samples))+int64(count) > maxMP4Samples {
+					return errMux
+				}
 				pos := 8
 				if flags&0x000001 != 0 && pos+4 <= len(tb) {
 					dataOffset := int32(binary.BigEndian.Uint32(tb[pos : pos+4]))
@@ -699,13 +776,30 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 				}
 			}
 			return nil
-		})
+		}); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
 	}
 	if len(samples) == 0 {
 		_ = file.Close()
 		return nil, errMux
 	}
-	return &mp4TrackSampleSource{file: file, entry: entry, samples: samples}, nil
+	// Normalize negative composition offsets so track timestamps start at >= 0
+	// without collapsing leading B-frames onto timestamp 0.
+	var minPTS int64
+	for _, s := range samples {
+		if s.ptsMs < minPTS {
+			minPTS = s.ptsMs
+		}
+	}
+	if minPTS < 0 {
+		shift := -minPTS
+		for i := range samples {
+			samples[i].ptsMs += shift
+		}
+	}
+	return &mp4TrackSampleSource{file: file, rs: newBufferedReadSeeker(file, muxIOBufferSize), entry: entry, samples: samples}, nil
 }
 
 func openMKVTrack(path, kind string, trackType uint64) (mkvTrackReader, error) {

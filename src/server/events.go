@@ -76,8 +76,18 @@ func (b *eventBroker) publish(event serviceEvent) {
 	b.mu.Unlock()
 }
 
+func (b *eventBroker) hasClients() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	has := len(b.clients) > 0
+	b.mu.Unlock()
+	return has
+}
+
 func (s *server) publishJobEventLocked(eventType string, j *jobState) {
-	if s == nil || s.events == nil || j == nil {
+	if s == nil || s.events == nil || j == nil || !s.events.hasClients() {
 		return
 	}
 	job := snapshot(j)

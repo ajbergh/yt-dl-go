@@ -151,6 +151,7 @@ type jobState struct {
 	activeRequests      int
 	deleting            bool
 	libraryOnly         bool
+	holdsJobSlot        bool
 }
 
 type ticket struct {
@@ -176,9 +177,13 @@ type server struct {
 	slots               chan struct{}
 	scheduleChanged     chan struct{}
 	activeDownloads     int
+	activeDownloadJobs  int
 	activeItems         int
 	activeConversions   int
 	convertSlots        int
+	unthrottleMu        sync.Mutex
+	unthrottledCache    map[string]string
+	unthrottledResults  map[string]struct{}
 	engineMu            sync.Mutex
 	ctx                 context.Context
 	stop                context.CancelFunc

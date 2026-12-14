@@ -387,7 +387,7 @@ func (c *Client) GetStream(video *Video, format *Format) (io.ReadCloser, int64, 
 
 // GetStreamContext returns the stream and the total size for a specific format with a context.
 func (c *Client) GetStreamContext(ctx context.Context, video *Video, format *Format) (io.ReadCloser, int64, error) {
-	url, err := c.GetStreamURL(video, format)
+	url, err := c.GetStreamURLContext(ctx, video, format)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -672,32 +672,50 @@ func (c *Client) httpPost(ctx context.Context, url string, body interface{}) (*h
 var VisitorIdMaxAge = 10 * time.Hour
 
 var sharedVisitorID struct {
-	mu      sync.Mutex
-	value   string
-	updated time.Time
+	mu         sync.Mutex
+	value      string
+	updated    time.Time
+	refreshing chan struct{}
 }
 
 func (c *Client) getVisitorId(ctx context.Context) (string, error) {
 	if c.visitorId.value != "" && time.Since(c.visitorId.updated) <= VisitorIdMaxAge {
 		return c.visitorId.value, nil
 	}
-	sharedVisitorID.mu.Lock()
-	if sharedVisitorID.value != "" && time.Since(sharedVisitorID.updated) <= VisitorIdMaxAge {
-		c.visitorId.value = sharedVisitorID.value
-		c.visitorId.updated = sharedVisitorID.updated
-		sharedVisitorID.mu.Unlock()
-		return c.visitorId.value, nil
-	}
-	sharedVisitorID.mu.Unlock()
-
-	err := c.refreshVisitorId(ctx)
-	if err == nil && c.visitorId.value != "" {
+	for {
 		sharedVisitorID.mu.Lock()
-		sharedVisitorID.value = c.visitorId.value
-		sharedVisitorID.updated = c.visitorId.updated
+		if sharedVisitorID.value != "" && time.Since(sharedVisitorID.updated) <= VisitorIdMaxAge {
+			c.visitorId.value = sharedVisitorID.value
+			c.visitorId.updated = sharedVisitorID.updated
+			sharedVisitorID.mu.Unlock()
+			return c.visitorId.value, nil
+		}
+		if sharedVisitorID.refreshing != nil {
+			wait := sharedVisitorID.refreshing
+			sharedVisitorID.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		refreshing := make(chan struct{})
+		sharedVisitorID.refreshing = refreshing
 		sharedVisitorID.mu.Unlock()
+
+		err := c.refreshVisitorId(ctx)
+
+		sharedVisitorID.mu.Lock()
+		if err == nil && c.visitorId.value != "" {
+			sharedVisitorID.value = c.visitorId.value
+			sharedVisitorID.updated = c.visitorId.updated
+		}
+		sharedVisitorID.refreshing = nil
+		close(refreshing)
+		sharedVisitorID.mu.Unlock()
+		return c.visitorId.value, err
 	}
-	return c.visitorId.value, err
 }
 
 func (c *Client) refreshVisitorId(ctx context.Context) error {

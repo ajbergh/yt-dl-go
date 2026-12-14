@@ -24,7 +24,8 @@ func TestAudioRangeProfileKeepsVideoDefaultsAndSmallBuffers(t *testing.T) {
 		{"audio/mp4", 200 * 1024, 200 * 1024},
 		{"audio/mp4", 1024 * 1024, 256 * 1024},
 		{"audio/webm", 7 * 1024 * 1024, audioRangeMaxChunkSize},
-		{"video/mp4", 7 * 1024 * 1024, adaptiveRangeChunkSize},
+		{"video/mp4", 7 * 1024 * 1024, 28 * 64 * 1024},
+		{"video/mp4", 64 * 1024 * 1024, adaptiveRangeChunkSize},
 		{"", 1024 * 1024, adaptiveRangeChunkSize},
 	} {
 		if got := nativeRangeChunkSize(&youtube.Format{MimeType: tc.mime}, tc.total); got != tc.want {
