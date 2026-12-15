@@ -19,6 +19,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -109,6 +110,107 @@ func resolvePublicAddresses(ctx context.Context, host string, lookup func(contex
 	return addresses, nil
 }
 
+const (
+	happyEyeballsDelay = 250 * time.Millisecond
+	publicDNSCacheTTL  = 30 * time.Second
+	publicDNSCacheMax  = 256
+)
+
+type cachedDNSEntry struct {
+	addrs   []netip.Addr
+	expires time.Time
+}
+
+var sharedPublicDNSCache = struct {
+	mu      sync.RWMutex
+	entries map[string]cachedDNSEntry
+}{entries: make(map[string]cachedDNSEntry)}
+
+func cachedLookupPublicIP(ctx context.Context, host string) ([]netip.Addr, error) {
+	now := time.Now()
+	sharedPublicDNSCache.mu.RLock()
+	entry, ok := sharedPublicDNSCache.entries[host]
+	sharedPublicDNSCache.mu.RUnlock()
+	if ok && now.Before(entry.expires) && len(entry.addrs) > 0 {
+		return append([]netip.Addr(nil), entry.addrs...), nil
+	}
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	// Cache only when every resolved address is public so mixed private/public
+	// results are always rejected by resolvePublicAddresses.
+	valid := len(addrs) > 0
+	cleaned := make([]netip.Addr, len(addrs))
+	for i, ip := range addrs {
+		if !publicAddress(ip) {
+			valid = false
+			break
+		}
+		cleaned[i] = ip.Unmap()
+	}
+	if valid {
+		sharedPublicDNSCache.mu.Lock()
+		if len(sharedPublicDNSCache.entries) >= publicDNSCacheMax {
+			for k, v := range sharedPublicDNSCache.entries {
+				if !now.Before(v.expires) || len(sharedPublicDNSCache.entries) >= publicDNSCacheMax {
+					delete(sharedPublicDNSCache.entries, k)
+					if len(sharedPublicDNSCache.entries) < publicDNSCacheMax {
+						break
+					}
+				}
+			}
+		}
+		sharedPublicDNSCache.entries[host] = cachedDNSEntry{addrs: cleaned, expires: now.Add(publicDNSCacheTTL)}
+		sharedPublicDNSCache.mu.Unlock()
+	}
+	return addrs, nil
+}
+
+// interleaveIPAddresses interleaves IPv6 and IPv4 addresses (RFC 8305) so a
+// stalled IPv6 route never delays falling back to IPv4.
+func interleaveIPAddresses(addresses []netip.Addr) []netip.Addr {
+	if len(addresses) <= 1 {
+		return addresses
+	}
+	var v6, v4 []netip.Addr
+	for _, ip := range addresses {
+		if ip.Is6() {
+			v6 = append(v6, ip)
+		} else {
+			v4 = append(v4, ip)
+		}
+	}
+	if len(v6) == 0 || len(v4) == 0 {
+		return addresses
+	}
+	ordered := make([]netip.Addr, 0, len(addresses))
+	i, j := 0, 0
+	preferV4 := addresses[0].Is4()
+	for i < len(v6) || j < len(v4) {
+		if preferV4 {
+			if j < len(v4) {
+				ordered = append(ordered, v4[j])
+				j++
+			}
+			if i < len(v6) {
+				ordered = append(ordered, v6[i])
+				i++
+			}
+		} else {
+			if i < len(v6) {
+				ordered = append(ordered, v6[i])
+				i++
+			}
+			if j < len(v4) {
+				ordered = append(ordered, v4[j])
+				j++
+			}
+		}
+	}
+	return ordered
+}
+
 func (d guardedDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -120,21 +222,117 @@ func (d guardedDialer) DialContext(ctx context.Context, network, address string)
 	if err != nil {
 		return nil, err
 	}
-	// Dial the checked IP, not the hostname: no second DNS lookup/rebinding window.
-	for _, ip := range addresses {
-		conn, err := d.dial(ctx, network, net.JoinHostPort(ip.String(), port))
-		if err == nil {
+	ordered := interleaveIPAddresses(addresses)
+	if len(ordered) == 1 {
+		conn, dialErr := d.dial(ctx, network, net.JoinHostPort(ordered[0].String(), port))
+		if dialErr == nil {
 			return conn, nil
 		}
+		return nil, errors.New("public HTTPS connection could not be established")
+	}
+	// Dial checked IPs with RFC 8305 Happy Eyeballs staggered parallelism so a
+	// blackholed IPv6 path falls back to IPv4 within 250ms instead of stalling.
+	dialCtx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+	type dialOutcome struct {
+		conn net.Conn
+		err  error
+	}
+	outcomes := make(chan dialOutcome, len(ordered))
+	var wg sync.WaitGroup
+	started := 0
+	launch := func(ip netip.Addr) {
+		started++
+		wg.Add(1)
+		go func(target netip.Addr) {
+			defer wg.Done()
+			conn, dialErr := d.dial(dialCtx, network, net.JoinHostPort(target.String(), port))
+			if dialErr != nil {
+				outcomes <- dialOutcome{err: dialErr}
+				return
+			}
+			select {
+			case outcomes <- dialOutcome{conn: conn}:
+			case <-dialCtx.Done():
+				_ = conn.Close()
+			}
+		}(ip)
+	}
+	failed := 0
+	var winner net.Conn
+	launch(ordered[0])
+	nextIdx := 1
+	timer := time.NewTimer(happyEyeballsDelay)
+	defer timer.Stop()
+	for winner == nil && failed < len(ordered) {
+		var tick <-chan time.Time
+		if nextIdx < len(ordered) {
+			tick = timer.C
+		}
+		select {
+		case res := <-outcomes:
+			if res.err == nil && res.conn != nil {
+				winner = res.conn
+				cancelAll()
+			} else {
+				failed++
+				if nextIdx < len(ordered) && failed == started {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					launch(ordered[nextIdx])
+					nextIdx++
+					if nextIdx < len(ordered) {
+						timer.Reset(happyEyeballsDelay)
+					}
+				}
+			}
+		case <-tick:
+			if nextIdx < len(ordered) {
+				launch(ordered[nextIdx])
+				nextIdx++
+				if nextIdx < len(ordered) {
+					timer.Reset(happyEyeballsDelay)
+				}
+			}
+		case <-ctx.Done():
+			cancelAll()
+			go func() {
+				wg.Wait()
+				close(outcomes)
+				for res := range outcomes {
+					if res.conn != nil {
+						_ = res.conn.Close()
+					}
+				}
+			}()
+			return nil, errors.New("public HTTPS connection could not be established")
+		}
+	}
+	go func() {
+		wg.Wait()
+		close(outcomes)
+		for res := range outcomes {
+			if res.conn != nil {
+				_ = res.conn.Close()
+			}
+		}
+	}()
+	if winner != nil {
+		return winner, nil
 	}
 	return nil, errors.New("public HTTPS connection could not be established")
 }
 
 type proxyTunnelDialer struct {
-	proxyURL *url.URL
-	lookup   func(context.Context, string) ([]netip.Addr, error)
-	dial     func(context.Context, string, string) (net.Conn, error)
-	tls      *tls.Config
+	proxyURL     *url.URL
+	lookup       func(context.Context, string) ([]netip.Addr, error)
+	dial         func(context.Context, string, string) (net.Conn, error)
+	tls          *tls.Config
+	disableHTTP2 bool
 }
 
 func parseHTTPSProxy(raw string) (*url.URL, error) {
@@ -233,14 +431,18 @@ func (d proxyTunnelDialer) DialTLSContext(ctx context.Context, network, address 
 	if err != nil {
 		return nil, err
 	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: targetHost, NextProtos: []string{"h2", "http/1.1"}}
+	nextProtos := []string{"h2", "http/1.1"}
+	if d.disableHTTP2 {
+		nextProtos = []string{"http/1.1"}
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: targetHost, NextProtos: nextProtos}
 	if d.tls != nil {
 		tlsConfig = d.tls.Clone()
 		tlsConfig.ServerName = targetHost
 	}
-	tlsConfig.NextProtos = []string{"h2", "http/1.1"}
+	tlsConfig.NextProtos = nextProtos
 	var lastErr error
-	for _, ip := range addresses {
+	for _, ip := range interleaveIPAddresses(addresses) {
 		tunnel, connectErr := d.connectTarget(ctx, network, ip)
 		if connectErr != nil {
 			lastErr = connectErr
@@ -291,10 +493,19 @@ func (t *guardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // nativeHTTPClient builds a bounded client whose dialer, redirects, and
 // transport all enforce the outbound URL and address checks above.
 func nativeHTTPClient(timeout time.Duration) *http.Client {
+	return buildNativeHTTPClient(timeout, true, maxNativeTransportConnsPerHost, 128)
+}
+
+// nativeRangeHTTPClient builds a multi-TCP HTTP/1.1 media range client so
+// parallel range workers open independent TCP sockets/congestion windows per
+// CDN edge host instead of sharing a single HTTP/2 connection.
+func nativeRangeHTTPClient(timeout time.Duration) *http.Client {
+	return buildNativeHTTPClient(timeout, false, maxNativeHostRequests, 256)
+}
+
+func buildNativeHTTPClient(timeout time.Duration, enableHTTP2 bool, connsPerHost, maxIdle int) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	lookup := func(ctx context.Context, host string) ([]netip.Addr, error) {
-		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	}
+	lookup := cachedLookupPublicIP
 	guard := guardedDialer{
 		lookup: lookup,
 		dial:   dialer.DialContext,
@@ -304,22 +515,38 @@ func nativeHTTPClient(timeout time.Duration) *http.Client {
 	if proxyErr != nil {
 		transport = failedRoundTripper{err: proxyErr}
 	} else if proxyURL != nil {
-		proxyDialer := proxyTunnelDialer{proxyURL: proxyURL, lookup: lookup, dial: dialer.DialContext, tls: &tls.Config{MinVersion: tls.VersionTLS12}}
-		transport = &http.Transport{
-			Proxy: nil, DialTLSContext: proxyDialer.DialTLSContext, ForceAttemptHTTP2: true,
+		proxyDialer := proxyTunnelDialer{
+			proxyURL:     proxyURL,
+			lookup:       lookup,
+			dial:         dialer.DialContext,
+			tls:          &tls.Config{MinVersion: tls.VersionTLS12},
+			disableHTTP2: !enableHTTP2,
+		}
+		httpTransport := &http.Transport{
+			Proxy: nil, DialTLSContext: proxyDialer.DialTLSContext, ForceAttemptHTTP2: enableHTTP2,
 			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 			TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 20 * time.Second,
 			ExpectContinueTimeout: time.Second, IdleConnTimeout: 90 * time.Second,
-			MaxIdleConns: 128, MaxIdleConnsPerHost: maxNativeTransportConnsPerHost, MaxConnsPerHost: maxNativeTransportConnsPerHost,
+			MaxIdleConns: maxIdle, MaxIdleConnsPerHost: connsPerHost, MaxConnsPerHost: connsPerHost,
+			ReadBufferSize: 256 * 1024, WriteBufferSize: 64 * 1024,
 		}
+		if !enableHTTP2 {
+			httpTransport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+		}
+		transport = httpTransport
 	} else {
-		transport = &http.Transport{
-			Proxy: nil, DialContext: guard.DialContext, ForceAttemptHTTP2: true,
+		httpTransport := &http.Transport{
+			Proxy: nil, DialContext: guard.DialContext, ForceAttemptHTTP2: enableHTTP2,
 			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 			TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 20 * time.Second,
 			ExpectContinueTimeout: time.Second, IdleConnTimeout: 90 * time.Second,
-			MaxIdleConns: 128, MaxIdleConnsPerHost: maxNativeTransportConnsPerHost, MaxConnsPerHost: maxNativeTransportConnsPerHost,
+			MaxIdleConns: maxIdle, MaxIdleConnsPerHost: connsPerHost, MaxConnsPerHost: connsPerHost,
+			ReadBufferSize: 256 * 1024, WriteBufferSize: 64 * 1024,
 		}
+		if !enableHTTP2 {
+			httpTransport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+		}
+		transport = httpTransport
 	}
 	return &http.Client{
 		Transport: &guardedTransport{base: transport}, Timeout: timeout,

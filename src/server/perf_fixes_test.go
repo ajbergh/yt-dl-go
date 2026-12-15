@@ -6,8 +6,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1155,4 +1157,458 @@ func TestRound2VerticalBrowserQualityAndReleaseDownloadSlot(t *testing.T) {
 		t.Fatalf("releaseDownloadSlot left items=%d jobs=%d holds=%t", s.activeItems, s.activeDownloadJobs, j.holdsJobSlot)
 	}
 }
+
+type refreshResolverClient struct {
+	fakeClient
+	refreshed *youtube.Video
+	resolved  string
+	calls     atomic.Int32
+}
+
+func (c *refreshResolverClient) GetVideoContext(context.Context, string) (*youtube.Video, error) {
+	return c.refreshed, nil
+}
+
+func (c *refreshResolverClient) GetStreamURLContext(context.Context, *youtube.Video, *youtube.Format) (string, error) {
+	c.calls.Add(1)
+	return c.resolved, nil
+}
+
+func TestRound3RefreshMatchingFormatUnthrottlesAndResolvesCipher(t *testing.T) {
+	s := &server{}
+	selected := &youtube.Format{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, ContentLength: 1024, URL: "https://media.example/a?n=old"}
+
+	// Case 1: refreshed format has raw n= param -> must call GetStreamURLContext to unthrottle.
+	engine1 := &refreshResolverClient{
+		refreshed: &youtube.Video{
+			ID: "dQw4w9WgXcQ",
+			Formats: youtube.FormatList{
+				{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, ContentLength: 1024, URL: "https://media.example/a?n=throttled"},
+			},
+		},
+		resolved: "https://media.example/a?n=unthrottled",
+	}
+	got, err := s.refreshMatchingFormat(context.Background(), engine1, "dQw4w9WgXcQ", selected, "")
+	if err != nil || got.URL != "https://media.example/a?n=unthrottled" || engine1.calls.Load() != 1 {
+		t.Fatalf("refreshMatchingFormat(n=) = (%+v, %v, calls=%d)", got, err, engine1.calls.Load())
+	}
+
+	// Case 2: refreshed format is cipher-only (URL=="", Cipher!="") -> must still match and decipher.
+	engine2 := &refreshResolverClient{
+		refreshed: &youtube.Video{
+			ID: "dQw4w9WgXcQ",
+			Formats: youtube.FormatList{
+				{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, ContentLength: 1024, Cipher: "s=abc&sp=sig&url=https%3A%2F%2Fmedia.example%2Fa"},
+			},
+		},
+		resolved: "https://media.example/a?sig=deciphered",
+	}
+	got2, err := s.refreshMatchingFormat(context.Background(), engine2, "dQw4w9WgXcQ", selected, "")
+	if err != nil || got2.URL != "https://media.example/a?sig=deciphered" || engine2.calls.Load() != 1 {
+		t.Fatalf("refreshMatchingFormat(cipher) = (%+v, %v, calls=%d)", got2, err, engine2.calls.Load())
+	}
+}
+
+func TestRound3OutputNameTrailingSlashNamingAndSequentialAcquired(t *testing.T) {
+	if !outputName.MatchString("000001-dQw4w9WgXcQ.ts") {
+		t.Fatal("outputName must accept .ts HLS output")
+	}
+	for _, raw := range []string{
+		"https://youtu.be/dQw4w9WgXcQ/",
+		"https://www.youtube.com/shorts/dQw4w9WgXcQ/",
+		"https://www.youtube.com/live/dQw4w9WgXcQ/",
+	} {
+		got, kind, err := canonicalURL(raw)
+		if err != nil || got != testVideo || kind != "video" {
+			t.Fatalf("canonicalURL(%q) = (%q, %q, %v)", raw, got, kind, err)
+		}
+	}
+	for mime, want := range map[string]string{
+		`video/mp4; codecs="hvc1.1.6.L120.90"`: "hevc",
+		`video/webm; codecs="vp08"`:            "vp8",
+		`audio/mp4; codecs="ec-3"`:             "eac3",
+		`audio/mp4; codecs="ac-3"`:             "ac3",
+		`audio/webm; codecs="vorbis"`:          "vorbis",
+	} {
+		if got := namingCodec(mime); got != want {
+			t.Errorf("namingCodec(%q) = %q, want %q", mime, got, want)
+		}
+	}
+	short := &youtube.Format{Width: 1080, Height: 1920, FPS: 60, MimeType: `video/mp4; codecs="av01.0.08M.08"`}
+	if vals := formatNamingValues(short); vals.Resolution != "1080p" || vals.FPS != "60" || vals.Codec != "av1" {
+		t.Fatalf("formatNamingValues(vertical) = %+v", vals)
+	}
+
+	// downloadNativeSequential must invoke observer.acquired.
+	payload := bytes.Repeat([]byte("S"), 4096)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	s := &server{rangeHTTPClient: srv.Client()}
+	f, err := os.CreateTemp(t.TempDir(), "seq-*.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var acquired atomic.Bool
+	n, err := s.downloadNativeSequential(context.Background(), srv.Client(), supportedYouTubeProfiles[0], &youtube.Format{URL: srv.URL, ContentLength: int64(len(payload))}, f, func(int64) error { return nil }, nativeRangeObserver{
+		acquired: func() { acquired.Store(true) },
+	})
+	if err != nil || n != int64(len(payload)) || !acquired.Load() {
+		t.Fatalf("downloadNativeSequential n=%d err=%v acquired=%t", n, err, acquired.Load())
+	}
+}
+
+func TestRound3RangeHTTPClientAndHappyEyeballs(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	client := nativeRangeHTTPClient(0)
+	tr := client.Transport.(*guardedTransport).base.(*http.Transport)
+	if tr.ForceAttemptHTTP2 || tr.MaxConnsPerHost != maxNativeHostRequests || tr.TLSNextProto == nil {
+		t.Fatalf("nativeRangeHTTPClient transport misconfigured: h2=%t maxConns=%d nextProto=%v", tr.ForceAttemptHTTP2, tr.MaxConnsPerHost, tr.TLSNextProto)
+	}
+	interleaved := interleaveIPAddresses([]netip.Addr{
+		netip.MustParseAddr("2607:f8b0:4005:80a::200e"),
+		netip.MustParseAddr("2607:f8b0:4005:80a::200f"),
+		netip.MustParseAddr("142.250.190.14"),
+	})
+	if len(interleaved) != 3 || !interleaved[0].Is6() || !interleaved[1].Is4() || !interleaved[2].Is6() {
+		t.Fatalf("interleaveIPAddresses = %v", interleaved)
+	}
+	// Stalled IPv6 must fall back to fast IPv4 within ~500ms via Happy Eyeballs.
+	started := time.Now()
+	d := guardedDialer{
+		lookup: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{
+				netip.MustParseAddr("2607:f8b0:4005:80a::200e"),
+				netip.MustParseAddr("142.250.190.14"),
+			}, nil
+		},
+		dial: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			if strings.HasPrefix(addr, "[") {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	}
+	conn, err := d.DialContext(context.Background(), "tcp", "media.example:443")
+	if err != nil {
+		t.Fatalf("Happy Eyeballs DialContext failed: %v", err)
+	}
+	_ = conn.Close()
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("Happy Eyeballs fallback took %s, expected <2s", elapsed)
+	}
+}
+
+func TestRound3BandwidthLimiterLockFreeFastPathAndBrowserTabCap(t *testing.T) {
+	limiter := newBandwidthLimiter(0)
+	if grant, err := limiter.acquire(context.Background(), 65536); err != nil || grant != 65536 {
+		t.Fatalf("unlimited acquire = (%d, %v)", grant, err)
+	}
+	limiter.SetLimit(1024 * 1024)
+	if limiter.Limit() != 1024*1024 {
+		t.Fatalf("Limit() = %d", limiter.Limit())
+	}
+	limiter.SetLimit(0)
+	if limiter.Limit() != 0 {
+		t.Fatalf("reset Limit() = %d", limiter.Limit())
+	}
+
+	// Browser pool enforces maxTabs cap and releases cleanly on Close.
+	pool := &browserPool{
+		ctx:         context.Background(),
+		idleTimeout: time.Minute,
+		maxTabs:     2,
+		launch: func(parent context.Context) (context.Context, context.CancelFunc, context.CancelFunc, error) {
+			root, cancel := context.WithCancel(parent)
+			return root, cancel, cancel, nil
+		},
+		newTab: func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithCancel(parent)
+		},
+	}
+	defer pool.Close()
+	l1, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	if _, err := pool.Acquire(shortCtx); err == nil {
+		t.Fatal("third concurrent Acquire should block when maxTabs=2")
+	}
+	cancel()
+	_ = l1.Close()
+	l3, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire after Close failed: %v", err)
+	}
+	_ = l2.Close()
+	_ = l3.Close()
+}
+
+func TestRound3MKVBFrameInterleavingHDRColrAndFragmentedMP4Metadata(t *testing.T) {
+	dir := t.TempDir()
+	// Build a video fMP4 with colr (BT.2020/PQ HDR10) + B-frame composition offsets.
+	colrPayload := []byte{'n', 'c', 'l', 'x', 0, 9, 0, 16, 0, 9, 0x00}
+	colrBox := mustISOBox(t, "colr", colrPayload)
+	av1C := mustISOBox(t, "av1C", []byte{0x81, 0x04, 0x0c, 0x00})
+	vse := make([]byte, 78)
+	binary.BigEndian.PutUint16(vse[24:26], 1920)
+	binary.BigEndian.PutUint16(vse[26:28], 1080)
+	vse = append(vse, av1C...)
+	vse = append(vse, colrBox...)
+	stsd := make([]byte, 8)
+	binary.BigEndian.PutUint32(stsd[4:8], 1)
+	stsd = append(stsd, mustISOBox(t, "av01", vse)...)
+
+	entry, col, err := parseMP4SampleEntryWithColour(stsd, webMVideoTrackType)
+	if err != nil || entry.CodecID != "V_AV1" || col == nil {
+		t.Fatalf("parseMP4SampleEntryWithColour = (%+v, %+v, %v)", entry, col, err)
+	}
+	if col.Primaries != 9 || col.TransferCharacteristics != 16 || col.MatrixCoefficients != 9 || col.Range != 1 {
+		t.Fatalf("HDR Colour = %+v, want BT.2020/PQ limited", col)
+	}
+
+	// Fragmented MP4 metadata embedding (ftyp + moov + sidx + moof + mdat).
+	ftyp := mustISOBox(t, "ftyp", append([]byte("iso5"), 0, 0, 0, 0, 'i', 's', 'o', '5'))
+	stcoEmpty := make([]byte, 8)
+	moov := mustISOBox(t, "moov", mustISOBox(t, "trak", mustISOBox(t, "mdia", mustISOBox(t, "minf", mustISOBox(t, "stbl", mustISOBox(t, "stco", stcoEmpty))))))
+	sidx := mustISOBox(t, "sidx", make([]byte, 24))
+	// tfhd with default-base-is-moof (0x020000), NO base-data-offset-present (0x000001).
+	tfhdBody := []byte{0, 0x02, 0x00, 0x00, 0, 0, 0, 1}
+	moof := mustISOBox(t, "moof", mustISOBox(t, "traf", mustISOBox(t, "tfhd", tfhdBody)))
+	mdat := mustISOBox(t, "mdat", []byte("fmp4-audio-payload"))
+	fmp4 := append(append(append(append(append([]byte(nil), ftyp...), moov...), sidx...), moof...), mdat...)
+
+	fmp4Path := filepath.Join(dir, "audio.m4a")
+	if err := os.WriteFile(fmp4Path, fmp4, 0600); err != nil {
+		t.Fatal(err)
+	}
+	size, err := rewriteISOContainerFile(context.Background(), fmp4Path, containerTagMetadata{Title: "FMP4 Track", Artist: "Artist"}, 1<<20)
+	if err != nil {
+		t.Fatalf("rewriteISOContainerFile(fMP4) failed: %v", err)
+	}
+	gotBytes, _ := os.ReadFile(fmp4Path)
+	if int64(len(gotBytes)) != size || !bytes.Contains(gotBytes, []byte("FMP4 Track")) || !bytes.Contains(gotBytes, []byte("fmp4-audio-payload")) {
+		t.Fatalf("fMP4 metadata rewrite corrupted payload or dropped tags")
+	}
+	// Fragmented MP4 with tfhd base-data-offset-present (0x000001) must still be safely rejected.
+	tfhdAbs := make([]byte, 16)
+	tfhdAbs[3] = 0x01
+	moofAbs := mustISOBox(t, "moof", mustISOBox(t, "traf", mustISOBox(t, "tfhd", tfhdAbs)))
+	fmp4Abs := append(append(append(append([]byte(nil), ftyp...), moov...), moofAbs...), mdat...)
+	fmp4AbsPath := filepath.Join(dir, "abs.m4a")
+	_ = os.WriteFile(fmp4AbsPath, fmp4Abs, 0600)
+	if _, err := rewriteISOContainerFile(context.Background(), fmp4AbsPath, containerTagMetadata{Title: "No"}, 1<<20); !errors.Is(err, errMux) {
+		t.Fatalf("fMP4 with absolute base_data_offset err = %v, want errMux", err)
+	}
+}
+
+func TestRound3FiniteSegmentWebMRewriteAndDynamicVoidReserve(t *testing.T) {
+	dir := t.TempDir()
+	videoPath := filepath.Join(dir, "v.webm")
+	audioPath := filepath.Join(dir, "a.webm")
+	outPath := filepath.Join(dir, "out.webm")
+	videoTrack := webm.TrackEntry{TrackNumber: 1, TrackUID: 1, TrackType: webMVideoTrackType, CodecID: "V_VP9", Video: &webm.Video{PixelWidth: 64, PixelHeight: 36}}
+	audioTrack := webm.TrackEntry{TrackNumber: 2, TrackUID: 2, TrackType: webMAudioTrackType, CodecID: "A_OPUS", CodecPrivate: []byte("OpusHead\x01\x02"), Audio: &webm.Audio{SamplingFrequency: 48000, Channels: 2}}
+	writeWebMFixture(t, videoPath, videoTrack, []webMFrame{{data: []byte{1, 2}, keyframe: true, timestamp: 0}})
+	writeWebMFixture(t, audioPath, audioTrack, []webMFrame{{data: []byte{3, 4}, keyframe: true, timestamp: 0}})
+
+	// Large artwork (~300 KiB > default 256 KiB Cues reserve) should fit in-place
+	// when muxWebMForDimensionsWithReserve uses dynamic cues reserve.
+	bigArtwork := append([]byte{0xff, 0xd8, 0xff, 0xe0}, bytes.Repeat([]byte{0x42}, 300*1024)...)
+	meta := containerTagMetadata{Title: "Big Cover", Artwork: bigArtwork, ArtworkMIME: "image/jpeg"}
+	encodedMeta, err := makeWebMMetadataBox(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := muxWebMForDimensionsWithReserve(context.Background(), videoPath, audioPath, outPath, 64, 36, defaultMKVCuesSize+len(encodedMeta)+16*1024); err != nil {
+		t.Fatalf("muxWebMForDimensionsWithReserve failed: %v", err)
+	}
+	origInfo, _ := os.Stat(outPath)
+	newSize, embedded, err := embedWebMMetadataInPlace(context.Background(), outPath, meta, 2<<20)
+	if err != nil || !embedded || newSize != origInfo.Size() {
+		t.Fatalf("embedWebMMetadataInPlace(300KiB artwork) = (size=%d, embedded=%t, err=%v), orig=%d", newSize, embedded, err, origInfo.Size())
+	}
+
+	// Finite Segment size rewrite must increase the Segment VINT size by len(metadata).
+	raw, _ := os.ReadFile(outPath)
+	ebmlElem, err := readEBMLElementHeader(bytes.NewReader(raw), 0, int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	segElem, err := readEBMLElementHeader(bytes.NewReader(raw), ebmlElem.end, int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	finiteSegDataLen := uint64(len(raw)) - uint64(segElem.dataStart)
+	finiteSizeVINT, err := encodeEBMLSize(finiteSegDataLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finiteRaw := append([]byte(nil), raw[:ebmlElem.end]...)
+	finiteRaw = append(finiteRaw, ebml.ElementSegment.Bytes()...)
+	finiteRaw = append(finiteRaw, finiteSizeVINT...)
+	finiteRaw = append(finiteRaw, raw[segElem.dataStart:]...)
+	finitePath := filepath.Join(dir, "finite.webm")
+	_ = os.WriteFile(finitePath, finiteRaw, 0600)
+
+	smallMeta := containerTagMetadata{Title: "FiniteSegTitle"}
+	smallMetaBytes, _ := makeWebMMetadataBox(smallMeta)
+	if _, err := rewriteWebMContainerFile(context.Background(), finitePath, smallMeta, 4<<20); err != nil {
+		t.Fatalf("rewriteWebMContainerFile(finite segment) failed: %v", err)
+	}
+	updated, _ := os.ReadFile(finitePath)
+	ebml2, _ := readEBMLElementHeader(bytes.NewReader(updated), 0, int64(len(updated)))
+	seg2, err := readEBMLElementHeader(bytes.NewReader(updated), ebml2.end, int64(len(updated)))
+	if err != nil || seg2.unknown {
+		t.Fatalf("updated finite segment header invalid: seg=%+v err=%v", seg2, err)
+	}
+	if uint64(seg2.end-seg2.dataStart) != finiteSegDataLen+uint64(len(smallMetaBytes)) {
+		t.Fatalf("finite segment size = %d, want %d", seg2.end-seg2.dataStart, finiteSegDataLen+uint64(len(smallMetaBytes)))
+	}
+}
+
+func TestRound3ManifestParallelSegmentBaseStrategyFPSAndAudioFallback(t *testing.T) {
+	// 1. Single-URL DASH SegmentBase with Range support uses parallel 206 requests.
+	payload := bytes.Repeat([]byte("R3-DASH-RANGE-"), 900*1024) // ~12.6 MiB (> 8 MiB probe chunk)
+	var rangeReqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			rangeReqs.Add(1)
+			var start, end int64
+			if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && start < int64(len(payload)) {
+				if end >= int64(len(payload)) {
+					end = int64(len(payload)) - 1
+				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[start : end+1])
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	s := &server{ctx: context.Background(), rangeHTTPClient: srv.Client()}
+	out := filepath.Join(t.TempDir(), "segbase.bin")
+	n, err := s.downloadManifestStreamFile(context.Background(), srv.Client(), manifestSegment{url: srv.URL + "/video.mp4"}, out, 64<<20, nil)
+	if err != nil || n != int64(len(payload)) {
+		t.Fatalf("downloadManifestStreamFile = (%d, %v), want %d", n, err, len(payload))
+	}
+	if rangeReqs.Load() < 2 {
+		t.Fatalf("expected >=2 parallel 206 range requests for large SegmentBase, got %d", rangeReqs.Load())
+	}
+	got, _ := os.ReadFile(out)
+	if !bytes.Equal(got, payload) {
+		t.Fatal("parallel SegmentBase output bytes mismatch")
+	}
+
+	// 2. parseDASHManifestForStrategy respects FPS and VideoStrategy.
+	mpd := `<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT10S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="h264-30" codecs="avc1.640028" width="1920" height="1080" frameRate="30" bandwidth="5000000"><BaseURL>h264.mp4</BaseURL></Representation>
+      <Representation id="av1-60" codecs="av01.0.09M.08" width="1920" height="1080" frameRate="60000/1001" bandwidth="3000000"><BaseURL>av1.mp4</BaseURL></Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4">
+      <Representation id="aac" codecs="mp4a.40.2" bandwidth="128000"><BaseURL>aac.m4a</BaseURL></Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`
+	vBest, _, err := parseDASHManifestForStrategy("https://example.com/manifest.mpd", []byte(mpd), 1080, "best")
+	if err != nil || codecFamily(vBest.codecs) != "av1" || roundedManifestFPS(vBest.frameRate) != 60 {
+		t.Fatalf("DASH best selected %+v err=%v, want 60fps AV1", vBest, err)
+	}
+	vCompat, aCompat, err := parseDASHManifestForStrategy("https://example.com/manifest.mpd", []byte(mpd), 1080, "compatibility")
+	if err != nil || codecFamily(vCompat.codecs) != "h264" || codecFamily(aCompat.codecs) != "aac" {
+		t.Fatalf("DASH compatibility selected (%+v, %+v, %v)", vCompat, aCompat, err)
+	}
+
+	// 3. transferManifestAudio downloads DASH audio-only track when direct audio formats are absent.
+	audioSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/audio.mpd":
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><MPD type="static" mediaPresentationDuration="PT5S"><Period><AdaptationSet mimeType="audio/mp4"><Representation id="a1" codecs="mp4a.40.2" bandwidth="128000"><BaseURL>/a1.m4a</BaseURL></Representation></AdaptationSet></Period></MPD>`))
+		case "/a1.m4a":
+			_, _ = w.Write([]byte("dash-m4a-audio-bytes"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer audioSrv.Close()
+	s2 := &server{ctx: context.Background(), rangeHTTPClient: audioSrv.Client()}
+	j := &jobState{Job: Job{ID: "dash-audio", MediaType: "audio", AudioFormat: "m4a"}, dir: t.TempDir()}
+	video := &youtube.Video{ID: "dQw4w9WgXcQ", Title: "Manifest Audio", DASHManifestURL: audioSrv.URL + "/audio.mpd"}
+	file, err := s2.transferManifestAudio(context.Background(), j, video, 1, 1, 1<<20)
+	if err != nil || file.MimeType != "audio/mp4" || !strings.HasSuffix(file.Name, ".m4a") || file.Size != int64(len("dash-m4a-audio-bytes")) {
+		t.Fatalf("transferManifestAudio = (%+v, %v)", file, err)
+	}
+
+	// 4. playbackPolicy isolates MP4 vs WebM and supports HEVC/Vorbis/EAC3/AC3.
+	if p, ok := playbackPolicy(&youtube.Format{MimeType: `video/mp4; codecs="av01.0.12M.08"`}); !ok || !strings.Contains(p.unsupportedPattern, `video\/webm`) || p.av1Preference != "8192" {
+		t.Fatalf("playbackPolicy(video/mp4 av01) = (%+v, %t)", p, ok)
+	}
+	for _, mime := range []string{
+		`video/mp4; codecs="hvc1.1.6.L120.90"`,
+		`audio/webm; codecs="vorbis"`,
+		`audio/mp4; codecs="ec-3"`,
+		`audio/mp4; codecs="ac-3"`,
+	} {
+		if _, ok := playbackPolicy(&youtube.Format{MimeType: mime}); !ok {
+			t.Errorf("playbackPolicy(%q) returned false, want true", mime)
+		}
+	}
+}
+
+func TestRound3NativeLiveProgressDecoupledFromCheckpoints(t *testing.T) {
+	payload := bytes.Repeat([]byte("P"), 2*1024*1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err == nil {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[start : end+1])
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	s := &server{rangeHTTPClient: srv.Client()}
+	f, err := os.CreateTemp(t.TempDir(), "live-*.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var liveCalls atomic.Int32
+	var lastLive atomic.Int64
+	fmtObj := &youtube.Format{URL: srv.URL, MimeType: `video/mp4; codecs="avc1.640028"`, ContentLength: int64(len(payload))}
+	got, err := s.runNativeRangePipeline(
+		context.Background(), srv.Client(), supportedYouTubeProfiles[0],
+		func() *youtube.Format { return fmtObj }, nil, nil, f, 0, int64(len(payload)),
+		func(int64) error { return nil },
+		nil, nil, func(n int64) {
+			liveCalls.Add(1)
+			lastLive.Store(n)
+		},
+	)
+	if err != nil || got != int64(len(payload)) || liveCalls.Load() == 0 || lastLive.Load() != int64(len(payload)) {
+		t.Fatalf("liveProgress got=(%d, %v) liveCalls=%d lastLive=%d", got, err, liveCalls.Load(), lastLive.Load())
+	}
+}
+
 

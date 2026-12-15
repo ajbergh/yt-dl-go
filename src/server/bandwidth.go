@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,17 +17,20 @@ type bandwidthWaiter struct {
 }
 
 type bandwidthLimiter struct {
-	mu     sync.Mutex
-	limit  int64
-	tokens float64
-	last   time.Time
-	queue  []*bandwidthWaiter
-	wake   chan struct{}
+	atomicLimit atomic.Int64
+	mu          sync.Mutex
+	limit       int64
+	tokens      float64
+	last        time.Time
+	queue       []*bandwidthWaiter
+	wake        chan struct{}
 }
 
 func newBandwidthLimiter(limit int64) *bandwidthLimiter {
 	now := time.Now()
-	limiter := &bandwidthLimiter{limit: max(int64(0), limit), last: now, wake: make(chan struct{})}
+	clamped := max(int64(0), limit)
+	limiter := &bandwidthLimiter{limit: clamped, last: now, wake: make(chan struct{})}
+	limiter.atomicLimit.Store(clamped)
 	limiter.tokens = float64(limiter.burstCapacityLocked())
 	return limiter
 }
@@ -80,6 +84,7 @@ func (l *bandwidthLimiter) SetLimit(limit int64) {
 	}
 	l.mu.Lock()
 	l.limit = limit
+	l.atomicLimit.Store(limit)
 	l.last = time.Now()
 	l.tokens = float64(l.burstCapacityLocked())
 	l.wakeWaitersLocked()
@@ -97,9 +102,7 @@ func (l *bandwidthLimiter) Limit() int64 {
 	if l == nil {
 		return 0
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.limit
+	return l.atomicLimit.Load()
 }
 
 func (l *bandwidthLimiter) removeWaiterLocked(waiter *bandwidthWaiter) {
@@ -173,7 +176,7 @@ func (l *bandwidthLimiter) acquire(ctx context.Context, requested int) (int, err
 	if requested <= 0 {
 		return 0, nil
 	}
-	if l == nil {
+	if l == nil || l.atomicLimit.Load() <= 0 {
 		return requested, nil
 	}
 	waiter := &bandwidthWaiter{}
@@ -230,7 +233,7 @@ func (l *bandwidthLimiter) acquire(ctx context.Context, requested int) (int, err
 }
 
 func (l *bandwidthLimiter) refund(bytes int) {
-	if l == nil || bytes <= 0 {
+	if l == nil || bytes <= 0 || l.atomicLimit.Load() <= 0 {
 		return
 	}
 	l.mu.Lock()

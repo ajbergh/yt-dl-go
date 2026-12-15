@@ -884,13 +884,18 @@ func (s *server) run(ctx context.Context, j *jobState, requested []queueItem) {
 	s.mu.Lock()
 	configuredConcurrency := max(6, s.settings.MaxConcurrentDownloads)
 	s.mu.Unlock()
-	workerCount := min(configuredConcurrency+2*s.conversionLimit(), len(work))
+	initialWorkers := min(configuredConcurrency+2*s.conversionLimit(), len(work))
+	spawned := 0
 	var workers sync.WaitGroup
-	for range workerCount {
+	var spawnWorker func()
+	spawnWorker = func() {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for {
+				s.mu.Lock()
+				target := min(max(6, s.settings.MaxConcurrentDownloads)+2*s.conversionLimit(), len(work))
+				s.mu.Unlock()
 				nextMu.Lock()
 				if nextIndex >= len(work) {
 					nextMu.Unlock()
@@ -898,6 +903,12 @@ func (s *server) run(ctx context.Context, j *jobState, requested []queueItem) {
 				}
 				index := nextIndex
 				nextIndex++
+				// Dynamically add workers while this worker is active (WaitGroup >= 1)
+				// if the user increased MaxConcurrentDownloads mid-playlist.
+				for spawned < target && nextIndex < len(work) {
+					spawned++
+					spawnWorker()
+				}
 				nextMu.Unlock()
 				if workCtx.Err() != nil {
 					return
@@ -942,6 +953,12 @@ func (s *server) run(ctx context.Context, j *jobState, requested []queueItem) {
 			}
 		}()
 	}
+	nextMu.Lock()
+	for range initialWorkers {
+		spawned++
+		spawnWorker()
+	}
+	nextMu.Unlock()
 	workers.Wait()
 }
 
@@ -1384,6 +1401,10 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 	manifestFallback := false
 	if j.MediaType == "audio" {
 		format, extension, err = selectAudioFormatForTarget(video, j.AudioFormat)
+		if errors.Is(err, errNoAudio) && (video.DASHManifestURL != "" || video.HLSManifestURL != "") {
+			manifestFallback = true
+			err = nil
+		}
 	} else {
 		selection, err = selectFormatForStrategy(video, j.Quality, j.VideoStrategy)
 		if err == nil && selection.preferenceFallback != "" {
@@ -1397,7 +1418,7 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 	if err != nil {
 		return err
 	}
-	splitChapters := j.MediaType == "audio" && j.SplitByChapter && j.AudioFormat == "mp3" && len(parseDescriptionChapters(video.Description, video.Duration)) > 1
+	splitChapters := j.MediaType == "audio" && !manifestFallback && j.SplitByChapter && j.AudioFormat == "mp3" && len(parseDescriptionChapters(video.Description, video.Duration)) > 1
 	if j.MediaType == "audio" && j.SubtitleLanguage == "" && !splitChapters {
 		if existing, ok := s.store.findPublishedAudio(j, video.ID); ok {
 			if s.reuseLibraryAudio(ctx, j, existing, current) {
@@ -1416,7 +1437,11 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 	defer cancelTransfer()
 	var files []mediaFile
 	if j.MediaType == "audio" {
-		if splitChapters {
+		if manifestFallback {
+			var file mediaFile
+			file, err = s.transferManifestAudio(transferCtx, j, video, current, outputIndex, budget)
+			files = []mediaFile{file}
+		} else if splitChapters {
 			files, err = s.transferChapterMP3(transferCtx, j, engine, video, format, extension, current, outputIndex, budget)
 		} else if j.AudioFormat == "m4a" {
 			var file mediaFile
@@ -1486,14 +1511,17 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 			file.SourceItemIndex = current
 		}
 		if supportsContainerMetadata(file.MimeType) {
-			const largeMetadataRewriteThreshold = 16 << 20
-			throttled := file.Size >= largeMetadataRewriteThreshold
-			if throttled && !s.acquireConversionSlot(transferCtx) {
-				return itemDeadlineError(ctx, transferCtx, transferCtx.Err())
-			}
-			taggedSize, tagErr := rewriteContainerMetadata(transferCtx, j, *file, video.ID, budget)
-			if throttled {
-				s.endConversion()
+			taggedSize, embeddedInPlace, tagErr := tryEmbedContainerMetadataInPlace(transferCtx, j, *file, video.ID, budget)
+			if tagErr == nil && !embeddedInPlace {
+				const largeMetadataRewriteThreshold = 16 << 20
+				throttled := file.Size >= largeMetadataRewriteThreshold
+				if throttled && !s.acquireConversionSlot(transferCtx) {
+					return itemDeadlineError(ctx, transferCtx, transferCtx.Err())
+				}
+				taggedSize, tagErr = rewriteContainerMetadata(transferCtx, j, *file, video.ID, budget)
+				if throttled {
+					s.endConversion()
+				}
 			}
 			if tagErr != nil {
 				if errors.Is(tagErr, errStorage) || errors.Is(tagErr, context.Canceled) || errors.Is(tagErr, context.DeadlineExceeded) {
@@ -2054,6 +2082,9 @@ func formatNamingValues(format *youtube.Format) namingValues {
 	if format.FPS > 0 {
 		values.FPS = strconv.Itoa(format.FPS)
 	}
+	if qHeight := formatQualityHeight(format); qHeight > 0 {
+		values.Resolution = fmt.Sprintf("%dp", qHeight)
+	}
 	return values
 }
 
@@ -2411,7 +2442,9 @@ func (s *server) transferAdaptiveMKV(ctx context.Context, j *jobState, engine na
 		return result, ctx.Err()
 	}
 	defer s.endConversion()
-	if err := muxMKVForDimensions(ctx, videoPart, audioPart, outputPart, videoKind, audioKind, selection.video.Width, selection.video.Height); err != nil {
+	finishThumbnail(nil)
+	cuesReserve := webMMetadataCuesReserve(j, result, video.ID)
+	if err := muxMKVForDimensionsWithReserve(ctx, videoPart, audioPart, outputPart, videoKind, audioKind, selection.video.Width, selection.video.Height, cuesReserve); err != nil {
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
@@ -3165,8 +3198,10 @@ func (s *server) transferAdaptiveWebM(ctx context.Context, j *jobState, engine n
 		return result, ctx.Err()
 	}
 	defer s.endConversion()
+	finishThumbnail(nil)
+	cuesReserve := webMMetadataCuesReserve(j, result, video.ID)
 	muxStarted := time.Now()
-	if err := muxWebMForDimensions(ctx, videoPart, audioPart, outputPart, selection.video.Width, selection.video.Height); err != nil {
+	if err := muxWebMForDimensionsWithReserve(ctx, videoPart, audioPart, outputPart, selection.video.Width, selection.video.Height, cuesReserve); err != nil {
 		muxPhase += time.Since(muxStarted)
 		if ctx.Err() != nil {
 			return result, ctx.Err()
@@ -3461,6 +3496,7 @@ func (s *server) downloadAdaptiveRanges(ctx context.Context, j *jobState, engine
 	if len(policies) > 0 {
 		observer = nativeRangeObserver{failure: policies[0].onNativeFailure, progress: policies[0].onNativeProgress, bytesProgress: policies[0].onNativeBytes, acquired: policies[0].onNativeAcquired}
 	}
+	observer.liveProgress = progress
 	result, err = s.downloadNativeRangeWindows(ctx, engine, video.ID, format, f, start, profileID, func(offset int64) error {
 		if checkpointErr := s.saveDownloadPart(j, video.ID, itemIndex, partKey, path, "native-range", format, offset, profileID); checkpointErr != nil {
 			return errStorage
@@ -3502,8 +3538,12 @@ func (s *server) refreshMatchingFormat(ctx context.Context, engine nativeClient,
 		return nil, errMetadata
 	}
 	for i := range video.Formats {
-		if video.Formats[i].ItagNo == selected.ItagNo && video.Formats[i].URL != "" && downloadSourceFingerprint(videoID, &video.Formats[i], profileID) == downloadSourceFingerprint(videoID, selected, profileID) {
-			return &video.Formats[i], nil
+		candidate := &video.Formats[i]
+		if candidate.ItagNo == selected.ItagNo && (candidate.URL != "" || candidate.Cipher != "") && downloadSourceFingerprint(videoID, candidate, profileID) == downloadSourceFingerprint(videoID, selected, profileID) {
+			resolved := s.resolveRangeFormat(ctx, engine, video, candidate)
+			if resolved != nil && resolved.URL != "" {
+				return resolved, nil
+			}
 		}
 	}
 	return nil, errMetadata

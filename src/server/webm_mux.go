@@ -148,6 +148,7 @@ type webMFrame struct {
 	data      []byte
 	keyframe  bool
 	timestamp int64
+	dts       int64
 	eof       bool
 }
 
@@ -225,7 +226,7 @@ func nextWebMFrame(ctx context.Context, source *webMTrackSource) (webMFrame, err
 	if len(data) == 0 || timestamp < 0 {
 		return webMFrame{}, errMux
 	}
-	return webMFrame{data: data, keyframe: keyframe, timestamp: timestamp}, nil
+	return webMFrame{data: data, keyframe: keyframe, timestamp: timestamp, dts: timestamp}, nil
 }
 
 func normalizeWebMTrack(track webm.TrackEntry, number, trackType uint64) webm.TrackEntry {
@@ -276,6 +277,13 @@ func muxWebM(ctx context.Context, videoPath, audioPath, outputPath string) (err 
 }
 
 func muxWebMForDimensions(ctx context.Context, videoPath, audioPath, outputPath string, expectedWidth, expectedHeight int) (err error) {
+	return muxWebMForDimensionsWithReserve(ctx, videoPath, audioPath, outputPath, expectedWidth, expectedHeight, defaultMKVCuesSize)
+}
+
+func muxWebMForDimensionsWithReserve(ctx context.Context, videoPath, audioPath, outputPath string, expectedWidth, expectedHeight, cuesReserve int) (err error) {
+	if cuesReserve < defaultMKVCuesSize {
+		cuesReserve = defaultMKVCuesSize
+	}
 	videoTrack, err := readWebMTrackEntry(videoPath, webMVideoTrackType)
 	if err != nil {
 		return err
@@ -323,7 +331,7 @@ func muxWebMForDimensions(ctx context.Context, videoPath, audioPath, outputPath 
 		bufferedOut,
 		[]webm.TrackEntry{videoTrack, audioTrack},
 		mkvcore.WithSeekHead(true),
-		mkvcore.WithCues(256*1024),
+		mkvcore.WithCues(cuesReserve),
 		mkvcore.WithMinMaxClusterDuration(1, 1000, 5000),
 		mkvcore.WithOnFatalHandler(writerFatal.set),
 	)

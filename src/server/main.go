@@ -296,7 +296,7 @@ func newServer(c config) (*server, error) {
 		bandwidth:       newBandwidthLimiter(settings.BandwidthLimitBytesPerSec),
 		events:          newEventBroker(),
 		engine:          newNativeClient(0),
-		rangeHTTPClient: nativeHTTPClient(0),
+		rangeHTTPClient: nativeRangeHTTPClient(0),
 		browserFactory:  browserPool.Acquire,
 	}
 	// Browser E2E fixtures are compiled only with the e2e build tag. The normal

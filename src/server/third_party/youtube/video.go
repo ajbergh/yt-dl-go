@@ -23,10 +23,11 @@ type Video struct {
 	Duration        time.Duration
 	PublishDate     time.Time
 	Formats         FormatList
-	Thumbnails      Thumbnails
-	DASHManifestURL string // URI of the DASH manifest file
-	HLSManifestURL  string // URI of the HLS manifest file
-	CaptionTracks   []CaptionTrack
+	Thumbnails          Thumbnails
+	DASHManifestURL     string // URI of the DASH manifest file
+	HLSManifestURL      string // URI of the HLS manifest file
+	CaptionTracks       []CaptionTrack
+	EffectiveClientName string
 }
 
 const dateFormat = "2006-01-02"

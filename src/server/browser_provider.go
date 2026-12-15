@@ -1047,15 +1047,23 @@ func playbackPolicy(format *youtube.Format) (playbackCodecPolicy, bool) {
 	case kind == "video/webm" && family == "av1":
 		return playbackCodecPolicy{unsupportedPattern: "(?:vp09|vp9|vp8)"}, true
 	case kind == "video/mp4" && family == "av1":
-		return playbackCodecPolicy{unsupportedPattern: "(?:vp09|vp9|vp8|avc1)"}, true
+		return playbackCodecPolicy{unsupportedPattern: "(?:vp09|vp9|vp8|avc1|video\\/webm)", av1Preference: "8192"}, true
 	case kind == "video/mp4" && family == "vp9":
-		return playbackCodecPolicy{unsupportedPattern: "(?:av01|av1|avc1|vp8)", av1Preference: "480"}, true
+		return playbackCodecPolicy{unsupportedPattern: "(?:av01|av1|avc1|vp8|video\\/webm)", av1Preference: "480"}, true
+	case kind == "video/mp4" && family == "hevc":
+		return playbackCodecPolicy{unsupportedPattern: "(?:av01|av1|vp09|vp9|vp8|avc1|video\\/webm)", av1Preference: "480"}, true
 	case kind == "audio/webm" && family == "opus":
 		return playbackCodecPolicy{unsupportedPattern: "(?:mp4a|audio\\/mp4)"}, true
+	case kind == "audio/webm" && family == "vorbis":
+		return playbackCodecPolicy{unsupportedPattern: "(?:mp4a|opus|audio\\/mp4)"}, true
 	case kind == "audio/mp4" && family == "opus":
 		return playbackCodecPolicy{unsupportedPattern: "(?:mp4a|audio\\/webm)"}, true
 	case kind == "audio/mp4" && family == "aac":
 		return playbackCodecPolicy{unsupportedPattern: "(?:opus|audio\\/webm)"}, true
+	case kind == "audio/mp4" && family == "eac3":
+		return playbackCodecPolicy{unsupportedPattern: "(?:opus|mp4a|ac-3|audio\\/webm)"}, true
+	case kind == "audio/mp4" && family == "ac3":
+		return playbackCodecPolicy{unsupportedPattern: "(?:opus|mp4a|ec-3|audio\\/webm)"}, true
 	default:
 		return playbackCodecPolicy{}, false
 	}

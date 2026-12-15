@@ -15,10 +15,42 @@ import (
 	"github.com/at-wat/ebml-go/webm"
 )
 
-const maxMP4Samples = 2_000_000
+const (
+	maxMP4Samples      = 2_000_000
+	mp4FrameSlabBytes  = 4 << 20
+	defaultMKVCuesSize = 256 * 1024
+)
+
+type mkvColour struct {
+	MatrixCoefficients      uint64 `ebml:"MatrixCoefficients,omitempty"`
+	Range                   uint64 `ebml:"Range,omitempty"`
+	TransferCharacteristics uint64 `ebml:"TransferCharacteristics,omitempty"`
+	Primaries               uint64 `ebml:"Primaries,omitempty"`
+}
+
+type mkvVideoElement struct {
+	PixelWidth  uint64     `ebml:"PixelWidth"`
+	PixelHeight uint64     `ebml:"PixelHeight"`
+	Colour      *mkvColour `ebml:"Colour,omitempty"`
+}
+
+type mkvTrackEntry struct {
+	Name            string           `ebml:"Name,omitempty"`
+	TrackNumber     uint64           `ebml:"TrackNumber"`
+	TrackUID        uint64           `ebml:"TrackUID"`
+	CodecID         string           `ebml:"CodecID"`
+	CodecPrivate    []byte           `ebml:"CodecPrivate,omitempty"`
+	CodecDelay      uint64           `ebml:"CodecDelay,omitempty"`
+	SeekPreRoll     uint64           `ebml:"SeekPreRoll,omitempty"`
+	TrackType       uint64           `ebml:"TrackType"`
+	DefaultDuration uint64           `ebml:"DefaultDuration,omitempty"`
+	Audio           *webm.Audio      `ebml:"Audio,omitempty"`
+	Video           *mkvVideoElement `ebml:"Video,omitempty"`
+}
 
 type mkvTrackReader interface {
 	trackEntry() webm.TrackEntry
+	colour() *mkvColour
 	nextFrame(context.Context) (webMFrame, error)
 	minPTSMs() int64
 	shiftTimestamps(int64)
@@ -33,12 +65,14 @@ type webMMKVTrackAdapter struct {
 }
 
 func (a *webMMKVTrackAdapter) trackEntry() webm.TrackEntry { return a.entry }
+func (a *webMMKVTrackAdapter) colour() *mkvColour          { return nil }
 func (a *webMMKVTrackAdapter) minPTSMs() int64             { return 0 }
 func (a *webMMKVTrackAdapter) shiftTimestamps(delta int64) { a.shiftMs += delta }
 func (a *webMMKVTrackAdapter) nextFrame(ctx context.Context) (webMFrame, error) {
 	frame, err := nextWebMFrame(ctx, a.source)
 	if err == nil && !frame.eof && a.shiftMs != 0 {
 		frame.timestamp += a.shiftMs
+		frame.dts += a.shiftMs
 	}
 	return frame, err
 }
@@ -48,6 +82,7 @@ func (a *webMMKVTrackAdapter) fatalErr() error { return a.source.fatal.get() }
 type mp4SampleMeta struct {
 	offset   int64
 	size     int64
+	dtsMs    int64
 	ptsMs    int64
 	keyframe bool
 }
@@ -56,13 +91,17 @@ type mp4TrackSampleSource struct {
 	file    *os.File
 	rs      *bufferedReadSeeker
 	entry   webm.TrackEntry
+	col     *mkvColour
 	samples []mp4SampleMeta
 	minPTS  int64
 	shiftMs int64
 	index   int
+	slab    []byte
+	slabOff int
 }
 
 func (s *mp4TrackSampleSource) trackEntry() webm.TrackEntry { return s.entry }
+func (s *mp4TrackSampleSource) colour() *mkvColour          { return s.col }
 func (s *mp4TrackSampleSource) minPTSMs() int64             { return s.minPTS }
 func (s *mp4TrackSampleSource) shiftTimestamps(delta int64) { s.shiftMs += delta }
 func (s *mp4TrackSampleSource) fatalErr() error             { return nil }
@@ -70,6 +109,19 @@ func (s *mp4TrackSampleSource) close() {
 	if s != nil && s.file != nil {
 		_ = s.file.Close()
 	}
+}
+
+func (s *mp4TrackSampleSource) allocFrame(size int) []byte {
+	if size >= mp4FrameSlabBytes/2 {
+		return make([]byte, size)
+	}
+	if len(s.slab)-s.slabOff < size {
+		s.slab = make([]byte, mp4FrameSlabBytes)
+		s.slabOff = 0
+	}
+	buf := s.slab[s.slabOff : s.slabOff+size : s.slabOff+size]
+	s.slabOff += size
+	return buf
 }
 
 func (s *mp4TrackSampleSource) nextFrame(ctx context.Context) (webMFrame, error) {
@@ -84,7 +136,7 @@ func (s *mp4TrackSampleSource) nextFrame(ctx context.Context) (webMFrame, error)
 	if sample.size <= 0 || sample.size > 64<<20 {
 		return webMFrame{}, errMux
 	}
-	data := make([]byte, sample.size)
+	data := s.allocFrame(int(sample.size))
 	if s.rs != nil {
 		if s.rs.pos != sample.offset {
 			if _, err := s.rs.Seek(sample.offset, io.SeekStart); err != nil {
@@ -101,7 +153,11 @@ func (s *mp4TrackSampleSource) nextFrame(ctx context.Context) (webMFrame, error)
 	if ts < 0 {
 		ts = 0
 	}
-	return webMFrame{data: data, keyframe: sample.keyframe, timestamp: ts}, nil
+	dts := sample.dtsMs + s.shiftMs
+	if dts < 0 {
+		dts = 0
+	}
+	return webMFrame{data: data, keyframe: sample.keyframe, timestamp: ts, dts: dts}, nil
 }
 
 type mp4TrexDefaults struct {
@@ -241,32 +297,68 @@ func buildVP9CodecPrivateFromVPCC(vpcC []byte) []byte {
 	}
 }
 
+func parseMP4ColrBox(body []byte) *mkvColour {
+	// ISO/IEC 14496-12 colr box: colour_type ('nclx' = 4 bytes) + primaries(2) + transfer(2) + matrix(2) + full_range(1 bit).
+	if len(body) < 11 || string(body[:4]) != "nclx" {
+		return nil
+	}
+	primaries := uint64(binary.BigEndian.Uint16(body[4:6]))
+	transfer := uint64(binary.BigEndian.Uint16(body[6:8]))
+	matrix := uint64(binary.BigEndian.Uint16(body[8:10]))
+	// Matroska Range: 1 = broadcast/limited, 2 = full.
+	colourRange := uint64(1)
+	if body[10]&0x80 != 0 {
+		colourRange = 2
+	}
+	if primaries == 0 && transfer == 0 && matrix == 0 {
+		return nil
+	}
+	return &mkvColour{
+		Primaries:               primaries,
+		TransferCharacteristics: transfer,
+		MatrixCoefficients:      matrix,
+		Range:                   colourRange,
+	}
+}
+
 func parseMP4SampleEntry(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry, error) {
+	entry, _, err := parseMP4SampleEntryWithColour(stsdBody, wantTrackType)
+	return entry, err
+}
+
+func parseMP4SampleEntryWithColour(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry, *mkvColour, error) {
 	if len(stsdBody) < 8 {
-		return webm.TrackEntry{}, errMux
+		return webm.TrackEntry{}, nil, errMux
 	}
 	count := binary.BigEndian.Uint32(stsdBody[4:8])
 	if count == 0 {
-		return webm.TrackEntry{}, errMux
+		return webm.TrackEntry{}, nil, errMux
 	}
 	entryHeader, err := decodeISOBoxHeader(stsdBody[8:])
 	if err != nil {
-		return webm.TrackEntry{}, errMux
+		return webm.TrackEntry{}, nil, errMux
 	}
 	entryBody := stsdBody[8+entryHeader.headerBytes : 8+int(entryHeader.size)]
 	switch wantTrackType {
 	case webMVideoTrackType:
 		// VisualSampleEntry fixed fields: 6 reserved + 2 data_ref_idx + 16 + 2 width + 2 height + 4 + 4 + 4 + 2 + 32 + 2 + 2 = 78 bytes.
 		if len(entryBody) < 78 {
-			return webm.TrackEntry{}, errMux
+			return webm.TrackEntry{}, nil, errMux
 		}
 		width := uint64(binary.BigEndian.Uint16(entryBody[24:26]))
 		height := uint64(binary.BigEndian.Uint16(entryBody[26:28]))
 		if width == 0 || height == 0 {
-			return webm.TrackEntry{}, errMux
+			return webm.TrackEntry{}, nil, errMux
 		}
 		var codecID string
 		var codecPrivate []byte
+		var col *mkvColour
+		_ = iterISOChildBoxes(entryBody[78:], func(kind string, body []byte) error {
+			if kind == "colr" && col == nil {
+				col = parseMP4ColrBox(body)
+			}
+			return nil
+		})
 		switch entryHeader.kind {
 		case "av01":
 			codecID = "V_AV1"
@@ -303,18 +395,18 @@ func parseMP4SampleEntry(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry
 		case "vp08":
 			codecID = "V_VP8"
 		default:
-			return webm.TrackEntry{}, errMux
+			return webm.TrackEntry{}, nil, errMux
 		}
 		return webm.TrackEntry{
 			TrackType:    webMVideoTrackType,
 			CodecID:      codecID,
 			CodecPrivate: codecPrivate,
 			Video:        &webm.Video{PixelWidth: width, PixelHeight: height},
-		}, nil
+		}, col, nil
 	case webMAudioTrackType:
 		// AudioSampleEntry fixed fields: 6 reserved + 2 data_ref_idx + 8 + 2 channelCount + 2 sampleSize + 4 + 4 sampleRate(16.16) = 28 bytes.
 		if len(entryBody) < 28 {
-			return webm.TrackEntry{}, errMux
+			return webm.TrackEntry{}, nil, errMux
 		}
 		channels := uint64(binary.BigEndian.Uint16(entryBody[16:18]))
 		sampleRate := float64(binary.BigEndian.Uint32(entryBody[24:28]) >> 16)
@@ -348,16 +440,16 @@ func parseMP4SampleEntry(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry
 		case "ac-3":
 			codecID = "A_AC3"
 		default:
-			return webm.TrackEntry{}, errMux
+			return webm.TrackEntry{}, nil, errMux
 		}
 		return webm.TrackEntry{
 			TrackType:    webMAudioTrackType,
 			CodecID:      codecID,
 			CodecPrivate: codecPrivate,
 			Audio:        &webm.Audio{Channels: channels, SamplingFrequency: sampleRate},
-		}, nil
+		}, nil, nil
 	default:
-		return webm.TrackEntry{}, errMux
+		return webm.TrackEntry{}, nil, errMux
 	}
 }
 
@@ -375,6 +467,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 
 	var timescale uint32
 	var entry webm.TrackEntry
+	var entryColour *mkvColour
 	var foundTrack bool
 	var selectedTrackID uint32
 	var defaultTrex mp4TrexDefaults
@@ -442,6 +535,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 				var candidateTrackID uint32
 				var candidateScale uint32
 				var candidateEntry webm.TrackEntry
+				var candidateColour *mkvColour
 				var candidateValid bool
 				var cStts []mp4STTS
 				var cCtts []mp4CTTS
@@ -478,8 +572,9 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 								return iterISOChildBoxes(nbody, func(sk string, sbody []byte) error {
 									switch sk {
 									case "stsd":
-										if parsed, pErr := parseMP4SampleEntry(sbody, trackType); pErr == nil {
+										if parsed, col, pErr := parseMP4SampleEntryWithColour(sbody, trackType); pErr == nil {
 											candidateEntry = parsed
+											candidateColour = col
 											candidateValid = true
 										}
 									case "stts":
@@ -574,6 +669,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 					selectedTrackID = candidateTrackID
 					timescale = candidateScale
 					entry = candidateEntry
+					entryColour = candidateColour
 					stts, ctts, stsc, stszDefault, stsz, chunkOffsets, syncSamples = cStts, cCtts, cStsc, cStszDef, cStsz, cOffsets, cSync
 					foundTrack = true
 				}
@@ -630,18 +726,20 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 					_ = file.Close()
 					return nil, errMux
 				}
-				var t int64
+				var sampleDTS int64
 				if sampleIdx < len(dts) {
-					t = dts[sampleIdx]
+					sampleDTS = dts[sampleIdx]
 				}
+				samplePTS := sampleDTS
 				if sampleIdx < len(cto) {
-					t += cto[sampleIdx]
+					samplePTS += cto[sampleIdx]
 				}
 				keyframe := trackType == webMAudioTrackType || len(syncSamples) == 0 || syncSamples[uint32(sampleIdx+1)]
 				samples = append(samples, mp4SampleMeta{
 					offset:   pos,
 					size:     sz,
-					ptsMs:    t * 1000 / int64(timescale),
+					dtsMs:    sampleDTS * 1000 / int64(timescale),
+					ptsMs:    samplePTS * 1000 / int64(timescale),
 					keyframe: keyframe,
 				})
 				pos += sz
@@ -829,6 +927,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 					samples = append(samples, mp4SampleMeta{
 						offset:   dataPos,
 						size:     int64(sz),
+						dtsMs:    runningDTS * 1000 / int64(timescale),
 						ptsMs:    (runningDTS + cto) * 1000 / int64(timescale),
 						keyframe: keyframe,
 					})
@@ -853,8 +952,11 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 		if s.ptsMs < minPTS {
 			minPTS = s.ptsMs
 		}
+		if s.dtsMs < minPTS {
+			minPTS = s.dtsMs
+		}
 	}
-	return &mp4TrackSampleSource{file: file, rs: newBufferedReadSeeker(file, muxIOBufferSize), entry: entry, samples: samples, minPTS: minPTS}, nil
+	return &mp4TrackSampleSource{file: file, rs: newBufferedReadSeeker(file, muxIOBufferSize), entry: entry, col: entryColour, samples: samples, minPTS: minPTS}, nil
 }
 
 func openMKVTrack(path, kind string, trackType uint64) (mkvTrackReader, error) {
@@ -872,9 +974,38 @@ func openMKVTrack(path, kind string, trackType uint64) (mkvTrackReader, error) {
 	return openMP4MKVTrackSource(path, trackType)
 }
 
+func buildMKVTrackDescriptionEntry(track webm.TrackEntry, col *mkvColour) interface{} {
+	if col == nil || track.Video == nil {
+		return track
+	}
+	return mkvTrackEntry{
+		Name:            track.Name,
+		TrackNumber:     track.TrackNumber,
+		TrackUID:        track.TrackUID,
+		CodecID:         track.CodecID,
+		CodecPrivate:    track.CodecPrivate,
+		CodecDelay:      track.CodecDelay,
+		SeekPreRoll:     track.SeekPreRoll,
+		TrackType:       track.TrackType,
+		DefaultDuration: track.DefaultDuration,
+		Video: &mkvVideoElement{
+			PixelWidth:  track.Video.PixelWidth,
+			PixelHeight: track.Video.PixelHeight,
+			Colour:      col,
+		},
+	}
+}
+
 // muxMKVForDimensions remuxes any supported MP4/fMP4 or WebM video and audio
 // tracks into a standard Matroska (.mkv) container with SeekHead and Cues.
 func muxMKVForDimensions(ctx context.Context, videoPath, audioPath, outputPath, videoKind, audioKind string, expectedWidth, expectedHeight int) (err error) {
+	return muxMKVForDimensionsWithReserve(ctx, videoPath, audioPath, outputPath, videoKind, audioKind, expectedWidth, expectedHeight, defaultMKVCuesSize)
+}
+
+func muxMKVForDimensionsWithReserve(ctx context.Context, videoPath, audioPath, outputPath, videoKind, audioKind string, expectedWidth, expectedHeight, cuesReserve int) (err error) {
+	if cuesReserve < defaultMKVCuesSize {
+		cuesReserve = defaultMKVCuesSize
+	}
 	videoReader, err := openMKVTrack(videoPath, videoKind, webMVideoTrackType)
 	if err != nil {
 		return err
@@ -921,7 +1052,7 @@ func muxMKVForDimensions(ctx context.Context, videoPath, audioPath, outputPath, 
 	writerFatal := &muxAsyncError{}
 	bufferedOut := newBufferedWriteSeeker(output, muxIOBufferSize)
 	descriptions := []mkvcore.TrackDescription{
-		{TrackNumber: 1, TrackEntry: videoTrack},
+		{TrackNumber: 1, TrackEntry: buildMKVTrackDescriptionEntry(videoTrack, videoReader.colour())},
 		{TrackNumber: 2, TrackEntry: audioTrack},
 	}
 	writers, err := mkvcore.NewSimpleBlockWriter(
@@ -932,7 +1063,7 @@ func muxMKVForDimensions(ctx context.Context, videoPath, audioPath, outputPath, 
 			DocType: "matroska", DocTypeVersion: 4, DocTypeReadVersion: 2,
 		}),
 		mkvcore.WithSeekHead(true),
-		mkvcore.WithCues(256*1024),
+		mkvcore.WithCues(cuesReserve),
 		mkvcore.WithMinMaxClusterDuration(1, 1000, 5000),
 		mkvcore.WithOnFatalHandler(writerFatal.set),
 	)
@@ -974,7 +1105,11 @@ func muxMKVForDimensions(ctx context.Context, videoPath, audioPath, outputPath, 
 		if fatal := writerFatal.get(); fatal != nil {
 			return fatal
 		}
-		writeVideo := audioFrame.eof || (!videoFrame.eof && videoFrame.timestamp <= audioFrame.timestamp)
+		// Interleave by monotonic decode timestamp (tie-breaking on PTS) so
+		// MP4 tracks with B-frame composition offsets stay synchronized with
+		// audio across cluster boundaries and keep initial tc0 anchored at the
+		// earliest presentation time.
+		writeVideo := audioFrame.eof || (!videoFrame.eof && (videoFrame.dts < audioFrame.dts || (videoFrame.dts == audioFrame.dts && videoFrame.timestamp <= audioFrame.timestamp)))
 		if writeVideo {
 			if _, err := writers[0].Write(videoFrame.keyframe, videoFrame.timestamp, videoFrame.data); err != nil {
 				return err

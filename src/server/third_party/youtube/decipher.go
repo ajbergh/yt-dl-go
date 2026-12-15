@@ -3,7 +3,6 @@ package youtube
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
@@ -126,19 +125,22 @@ var (
 )
 
 var sharedNSigCache = struct {
-	mu      sync.RWMutex
-	funcs   map[[32]byte]string
-	decoded map[string]string
+	mu       sync.RWMutex
+	funcs    map[[32]byte]string
+	programs map[[32]byte]*goja.Program
+	decoded  map[string]string
 }{
-	funcs:   make(map[[32]byte]string),
-	decoded: make(map[string]string),
+	funcs:    make(map[[32]byte]string),
+	programs: make(map[[32]byte]*goja.Program),
+	decoded:  make(map[string]string),
 }
 
 const nFunctionEvalTimeout = 2 * time.Second
 
 func (config playerConfig) decodeNsig(encoded string) (string, error) {
-	configHash := sha256.Sum256(config)
+	configHash := cachedPlayerConfigHash(config)
 	sharedNSigCache.mu.RLock()
+	prog := sharedNSigCache.programs[configHash]
 	fBody, haveFunc := sharedNSigCache.funcs[configHash]
 	cacheKey := string(configHash[:]) + "\x00" + encoded
 	if cached, ok := sharedNSigCache.decoded[cacheKey]; ok {
@@ -153,15 +155,27 @@ func (config playerConfig) decodeNsig(encoded string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		compiled, compileErr := goja.Compile("nfunc.js", "myFunction="+fBody, false)
 		sharedNSigCache.mu.Lock()
 		if len(sharedNSigCache.funcs) >= 16 {
 			sharedNSigCache.funcs = make(map[[32]byte]string)
+			sharedNSigCache.programs = make(map[[32]byte]*goja.Program)
 		}
 		sharedNSigCache.funcs[configHash] = fBody
+		if compileErr == nil {
+			sharedNSigCache.programs[configHash] = compiled
+			prog = compiled
+		}
 		sharedNSigCache.mu.Unlock()
 	}
 
-	result, err := evalJavascript(fBody, encoded)
+	var result string
+	var err error
+	if prog != nil {
+		result, err = evalCompiledJavascript(prog, encoded)
+	} else {
+		result, err = evalJavascript(fBody, encoded)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -172,6 +186,35 @@ func (config playerConfig) decodeNsig(encoded string) (string, error) {
 	sharedNSigCache.decoded[cacheKey] = result
 	sharedNSigCache.mu.Unlock()
 	return result, nil
+}
+
+func evalCompiledJavascript(prog *goja.Program, arg string) (string, error) {
+	const myName = "myFunction"
+
+	vm := goja.New()
+	timer := time.AfterFunc(nFunctionEvalTimeout, func() {
+		vm.Interrupt("n-function execution timed out")
+	})
+	defer timer.Stop()
+
+	_, err := vm.RunProgram(prog)
+	if err != nil {
+		return "", err
+	}
+
+	fn, ok := goja.AssertFunction(vm.Get(myName))
+	if !ok {
+		return "", errors.New("n-function did not evaluate to a callable function")
+	}
+	val, err := fn(goja.Undefined(), vm.ToValue(arg))
+	if err != nil {
+		return "", err
+	}
+	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		return "", errors.New("n-function returned empty value")
+	}
+
+	return val.String(), nil
 }
 
 func evalJavascript(jsFunction, arg string) (string, error) {

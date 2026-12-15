@@ -142,7 +142,12 @@ func (p *Playlist) parsePlaylistInfo(ctx context.Context, client *Client, body [
 
 	p.Videos = entries
 
+	seenContinuations := make(map[string]struct{})
 	for continuation != "" {
+		if _, seen := seenContinuations[continuation]; seen {
+			break
+		}
+		seenContinuations[continuation] = struct{}{}
 		data := prepareInnertubePlaylistData(continuation, true, *client.client)
 
 		body, err := client.httpPostBodyBytes(ctx, "https://www.youtube.com/youtubei/v1/browse?key="+client.client.Key, data)
@@ -229,9 +234,9 @@ type videosJSONExtractor struct {
 }
 
 func (vje videosJSONExtractor) PlaylistEntry() *PlaylistEntry {
-	ds, err := strconv.Atoi(vje.Renderer.Duration)
-	if err != nil {
-		panic("invalid video duration: " + vje.Renderer.Duration)
+	ds, _ := strconv.Atoi(vje.Renderer.Duration)
+	if ds < 0 {
+		ds = 0
 	}
 	return &PlaylistEntry{
 		ID:         vje.Renderer.ID,

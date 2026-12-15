@@ -242,3 +242,101 @@ func TestRound2DecipherDirectNamedNFuncAndTimeout(t *testing.T) {
 	}
 }
 
+func TestRound3PlaylistMissingDurationAndRepeatedContinuation(t *testing.T) {
+	// Missing/non-numeric lengthSeconds (e.g. premiere or live entry) must not panic.
+	body := []byte(`{
+		"header": {"playlistHeaderRenderer": {"title": {"runs": [{"text": "Mixed Playlist"}]}}},
+		"contents": {"singleColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"playlistVideoListRenderer": {"contents": [
+			{"playlistVideoRenderer": {"videoId": "dQw4w9WgXcQ", "title": {"runs": [{"text": "Premiere"}]}, "shortBylineText": {"runs": [{"text": "Chan"}]}, "lengthSeconds": ""}},
+			{"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "tok-loop"}}}}
+		]}}]}}}}]}}
+	}`)
+	var calls atomic.Int32
+	client := &Client{
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`<html>ytcfg.set({"INNERTUBE_CONTEXT":{"client":{"visitorData":"vis123"}}})</html>`)),
+						Header:     make(http.Header),
+					}, nil
+				}
+				calls.Add(1)
+				// Repeat the exact same continuation token to verify cycle breaking.
+				contBody := `{"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[
+					{"playlistVideoRenderer": {"videoId": "9bZkp7q19f0", "title": {"runs": [{"text": "Second"}]}, "shortBylineText": {"runs": [{"text": "Chan"}]}, "lengthSeconds": "120"}},
+					{"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "tok-loop"}}}}
+				]}}]}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(contBody)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		},
+	}
+	client.SetClientProfile(AndroidClient)
+	p := &Playlist{ID: "PLtest"}
+	if err := p.parsePlaylistInfo(context.Background(), client, body); err != nil {
+		t.Fatalf("parsePlaylistInfo failed: %v", err)
+	}
+	if len(p.Videos) != 2 || p.Videos[0].Duration != 0 || p.Videos[1].Duration != 120*time.Second {
+		t.Fatalf("unexpected playlist entries: %+v", p.Videos)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("continuation fetched %d times, want 1 (cycle guard)", got)
+	}
+}
+
+func TestRound3CompiledGojaProgramAndEffectiveClientName(t *testing.T) {
+	cfg := playerConfig(`function decodeR3(a){return "ok:"+a} var x=c.get("n"))&&(b=decodeR3(b));`)
+	var cache playerCache
+	cache.Set("/s/player/r3/base.js", cfg)
+	// First call compiles & caches goja.Program; second call with a new token reuses it.
+	if got, err := cfg.decodeNsig("alpha"); err != nil || got != "ok:alpha" {
+		t.Fatalf("first decodeNsig = %q err=%v", got, err)
+	}
+	if got, err := cfg.decodeNsig("beta"); err != nil || got != "ok:beta" {
+		t.Fatalf("second decodeNsig = %q err=%v", got, err)
+	}
+
+	// Verify ErrLoginRequired fallback sets EffectiveClientName to EmbeddedClient.Name.
+	var postCount atomic.Int32
+	client := &Client{
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`<html>ytcfg.set({"INNERTUBE_CONTEXT":{"client":{"visitorData":"vis-r3"}}})</html>`)),
+						Header:     make(http.Header),
+					}, nil
+				}
+				if postCount.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm your age"}}`)),
+						Header:     make(http.Header),
+					}, nil
+				}
+				okResp := `{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Age Restricted","lengthSeconds":"10"},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-01-01"}},"streamingData":{"formats":[{"itag":18,"url":"https://example.com/v.mp4","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640,"height":360,"audioChannels":2}]}}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(okResp)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		},
+	}
+	client.SetClientProfile(AndroidClient)
+	video, err := client.GetVideoContext(context.Background(), "dQw4w9WgXcQ")
+	if err != nil {
+		t.Fatalf("GetVideoContext failed: %v", err)
+	}
+	if video.EffectiveClientName != EmbeddedClient.Name {
+		t.Fatalf("EffectiveClientName = %q, want %q", video.EffectiveClientName, EmbeddedClient.Name)
+	}
+}
+
+

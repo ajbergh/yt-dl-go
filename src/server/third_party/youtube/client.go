@@ -97,6 +97,7 @@ func (c *Client) videoFromID(ctx context.Context, id string) (*Video, error) {
 
 	// return early if all good
 	if err = v.parseVideoInfo(body); err == nil {
+		v.EffectiveClientName = c.client.Name
 		// Only fetch the HTML watch page when Innertube did not already return
 		// a publish date, bound it tightly so slow HTML fetches never stall
 		// downloads, and never fail an otherwise valid video over it.
@@ -123,7 +124,11 @@ func (c *Client) videoFromID(ctx context.Context, id string) (*Video, error) {
 			return nil, err
 		}
 
-		return &v, v.parseVideoPage(html)
+		if err := v.parseVideoPage(html); err != nil {
+			return &v, err
+		}
+		v.EffectiveClientName = WebClient.Name
+		return &v, nil
 	}
 
 	// If the uploader marked the video as inappropriate for some ages, use embed player
@@ -136,6 +141,7 @@ func (c *Client) videoFromID(ctx context.Context, id string) (*Video, error) {
 		}
 
 		if errEmbed == nil {
+			v.EffectiveClientName = EmbeddedClient.Name
 			return &v, nil
 		}
 
@@ -727,8 +733,6 @@ func (c *Client) getVisitorId(ctx context.Context) (string, error) {
 const visitorIdFallbackCooldown = 15 * time.Minute
 
 func (c *Client) refreshVisitorId(ctx context.Context) error {
-	const sep = "\nytcfg.set("
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.youtube.com", nil)
 	if err != nil {
 		return err
@@ -743,7 +747,11 @@ func (c *Client) refreshVisitorId(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, data1, found := strings.Cut(string(data), sep)
+	body := string(data)
+	_, data1, found := strings.Cut(body, "\nytcfg.set(")
+	if !found {
+		_, data1, found = strings.Cut(body, "ytcfg.set(")
+	}
 	if !found {
 		// Avoid re-fetching the homepage on every Innertube call when YouTube
 		// omits ytcfg.set; fall back to synthetic visitor data for a cooldown window.

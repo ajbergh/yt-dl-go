@@ -307,6 +307,39 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 	currentFmt := format()
 	chunkSize := nativeRangeChunkSize(currentFmt, total)
 	workerCount := nativeRangeWorkerCount(currentFmt, total)
+	var bytesProgressCb func(int64)
+	if len(progress) > 1 {
+		bytesProgressCb = progress[1]
+	}
+	var liveProgressCb func(int64)
+	if len(progress) > 2 {
+		liveProgressCb = progress[2]
+	}
+	var liveBytes atomic.Int64
+	liveBytes.Store(start)
+	var lastLiveNs atomic.Int64
+	emitLive := func(force bool) {
+		if liveProgressCb == nil {
+			return
+		}
+		now := time.Now().UnixNano()
+		if !force {
+			prev := lastLiveNs.Load()
+			if now-prev < int64(200*time.Millisecond) || !lastLiveNs.CompareAndSwap(prev, now) {
+				return
+			}
+		} else {
+			lastLiveNs.Store(now)
+		}
+		current := liveBytes.Load()
+		if current > total {
+			current = total
+		}
+		if current < start {
+			current = start
+		}
+		liveProgressCb(current)
+	}
 	type rangeResult struct {
 		start, end int64
 		elapsed    time.Duration
@@ -326,10 +359,6 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 					return
 				}
 				chunk := nativeRangeChunk{start: first, end: min(first+chunkSize, total) - 1}
-				var bytesProgress func(int64)
-				if len(progress) > 1 {
-					bytesProgress = progress[1]
-				}
 				var err error
 				for chunkAttempt := 0; chunkAttempt <= nativeChunkTransientRetries; chunkAttempt++ {
 					if chunkAttempt > 0 {
@@ -346,7 +375,19 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 							break
 						}
 					}
-					err = s.readNativeRangeWithAcquired(ctx, client, profile, format(), &chunk, onAcquired, bytesProgress)
+					var attemptRead int64
+					chunkBytesCb := func(n int64) {
+						attemptRead += n
+						liveBytes.Add(n)
+						emitLive(false)
+						if bytesProgressCb != nil {
+							bytesProgressCb(n)
+						}
+					}
+					err = s.readNativeRangeWithAcquired(ctx, client, profile, format(), &chunk, onAcquired, chunkBytesCb)
+					if err != nil && attemptRead > 0 {
+						liveBytes.Add(-attemptRead)
+					}
 					if err == nil || ctx.Err() != nil || !isTransientChunkFailure(err) {
 						break
 					}
@@ -415,6 +456,9 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 		if prefix > previousPrefix && len(progress) > 0 && progress[0] != nil {
 			progress[0](prefix)
 		}
+		if prefix > previousPrefix {
+			emitLive(prefix >= total)
+		}
 		if !slowChecked && onSlow != nil {
 			limit := int64(0)
 			if s.bandwidth != nil {
@@ -450,6 +494,7 @@ type nativeRangeObserver struct {
 	failure       func(error)
 	progress      func(int64)
 	bytesProgress func(int64)
+	liveProgress  func(int64)
 	acquired      func()
 }
 
@@ -466,6 +511,9 @@ func (s *server) downloadNativeSequential(ctx context.Context, client *http.Clie
 		return 0, err
 	}
 	defer release()
+	if observer.acquired != nil {
+		observer.acquired()
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return 0, errRead
@@ -526,7 +574,7 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 	}
 	client := s.rangeHTTPClient
 	if client == nil {
-		client = pooledNativeHTTPClient(0)
+		client = pooledNativeRangeHTTPClient(0)
 	}
 	var formatLock sync.RWMutex
 	current := selected
@@ -575,7 +623,7 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 					}
 				}
 			}
-			next, err = s.runNativeRangePipeline(ctx, client, profile, currentFormat, onSlow, observer.acquired, file, start, selected.ContentLength, checkpoint, observer.progress, observer.bytesProgress)
+			next, err = s.runNativeRangePipeline(ctx, client, profile, currentFormat, onSlow, observer.acquired, file, start, selected.ContentLength, checkpoint, observer.progress, observer.bytesProgress, observer.liveProgress)
 			if next > start {
 				// Progress was made and checkpointed; retry budget starts over.
 				attempt = 0

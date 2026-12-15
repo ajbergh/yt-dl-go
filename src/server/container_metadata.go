@@ -58,6 +58,41 @@ func supportsContainerMetadata(mimeType string) bool {
 	}
 }
 
+// webMMetadataCuesReserve sizes the pre-allocated Cues/Void gap during
+// WebM/MKV muxing so subsequent metadata, chapter, and artwork embedding fits
+// in-place without copying the entire media file.
+func webMMetadataCuesReserve(j *jobState, file mediaFile, videoID string) int {
+	const maxReserve = 2 << 20
+	metadata := containerMetadataFor(j, file, videoID)
+	if !hasContainerTags(metadata) {
+		return defaultMKVCuesSize
+	}
+	encoded, err := makeWebMMetadataBox(metadata)
+	if err != nil || len(encoded) == 0 {
+		return defaultMKVCuesSize
+	}
+	reserve := defaultMKVCuesSize + len(encoded) + 16*1024
+	if reserve > maxReserve {
+		reserve = maxReserve
+	}
+	return reserve
+}
+
+// tryEmbedContainerMetadataInPlace attempts an O(1) in-place metadata write
+// (WebM/MKV Void gap) without acquiring a heavy rewrite conversion slot.
+func tryEmbedContainerMetadataInPlace(ctx context.Context, j *jobState, file mediaFile, videoID string, maxBytes int64) (int64, bool, error) {
+	switch file.MimeType {
+	case "video/webm", "audio/webm", "video/x-matroska":
+		metadata := containerMetadataFor(j, file, videoID)
+		if !hasContainerTags(metadata) {
+			return file.Size, true, nil
+		}
+		return embedWebMMetadataInPlace(ctx, filepath.Join(j.dir, file.Name), metadata, maxBytes)
+	default:
+		return 0, false, nil
+	}
+}
+
 func rewriteContainerMetadata(ctx context.Context, j *jobState, file mediaFile, videoID string, maxBytes int64) (int64, error) {
 	if !supportsContainerMetadata(file.MimeType) {
 		return file.Size, nil
@@ -423,18 +458,52 @@ func rewriteISOContainerFile(ctx context.Context, path string, metadata containe
 	})
 }
 
+func moofHasAbsoluteBaseOffset(source *os.File, offset, size int64) (bool, error) {
+	if size <= 8 || size > 16<<20 {
+		return true, nil
+	}
+	header, err := readISOBoxHeader(source, offset, offset+size)
+	if err != nil {
+		return true, err
+	}
+	payload := make([]byte, int(header.size)-header.headerBytes)
+	if _, err := source.ReadAt(payload, offset+int64(header.headerBytes)); err != nil {
+		return true, err
+	}
+	hasAbs := false
+	_ = iterISOChildBoxes(payload, func(kind string, body []byte) error {
+		if kind != "traf" {
+			return nil
+		}
+		return iterISOChildBoxes(body, func(tk string, tbody []byte) error {
+			if tk == "tfhd" && len(tbody) >= 4 {
+				flags := binary.BigEndian.Uint32(tbody[0:4]) & 0x00ffffff
+				if flags&0x000001 != 0 {
+					hasAbs = true
+				}
+			}
+			return nil
+		})
+	})
+	return hasAbs, nil
+}
+
 func rewriteISOContainer(ctx context.Context, source *os.File, destination *os.File, metadataBox []byte) error {
 	info, err := source.Stat()
 	if err != nil {
 		return err
 	}
 	fileSize := info.Size()
-	var boxes []struct {
+	type isoTopBox struct {
 		start int64
 		size  int64
 		kind  string
 	}
+	var boxes []isoTopBox
 	var moovOffset, moovSize int64 = -1, 0
+	moovIndex := -1
+	fragmented := false
+	firstFragIndex := -1
 	for offset := int64(0); offset < fileSize; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -444,24 +513,49 @@ func rewriteISOContainer(ctx context.Context, source *os.File, destination *os.F
 			return errMux
 		}
 		boxSize := int64(header.size)
-		if header.kind == "sidx" || header.kind == "moof" || header.kind == "mfra" {
+		if header.kind == "mfra" {
+			// mfra/tfra stores absolute moof file offsets; bail out cleanly.
 			return errMux
 		}
-		boxes = append(boxes, struct {
-			start int64
-			size  int64
-			kind  string
-		}{start: offset, size: boxSize, kind: header.kind})
+		if header.kind == "sidx" || header.kind == "moof" {
+			fragmented = true
+			if firstFragIndex < 0 {
+				firstFragIndex = len(boxes)
+			}
+		}
 		if header.kind == "moov" {
 			if moovOffset >= 0 || boxSize > 64<<20 {
 				return errMux
 			}
 			moovOffset, moovSize = offset, boxSize
+			moovIndex = len(boxes)
 		}
+		boxes = append(boxes, isoTopBox{start: offset, size: boxSize, kind: header.kind})
 		offset += boxSize
 	}
 	if moovOffset < 0 {
 		return errMux
+	}
+	if fragmented {
+		// In fragmented MP4s (e.g. YouTube DASH .m4a and fMP4 HLS), moov must
+		// precede sidx/moof and every moof must use moof-relative offsets
+		// (no tfhd base-data-offset-present) so growing moov preserves all
+		// fragment offsets without shifting moof/mdat internals.
+		if firstFragIndex >= 0 && moovIndex > firstFragIndex {
+			return errMux
+		}
+		for _, b := range boxes {
+			if b.kind != "moof" {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			hasAbs, checkErr := moofHasAbsoluteBaseOffset(source, b.start, b.size)
+			if checkErr != nil || hasAbs {
+				return errMux
+			}
+		}
 	}
 	moovBytes := make([]byte, moovSize)
 	if _, err := source.ReadAt(moovBytes, moovOffset); err != nil {
@@ -478,6 +572,12 @@ func rewriteISOContainer(ctx context.Context, source *os.File, destination *os.F
 	if len(boxes) > 0 && boxes[0].kind == "ftyp" {
 		insertIdx = 1
 		insertOffset = uint64(boxes[0].size)
+	}
+	if fragmented {
+		// Keep moov in its original slot for fMP4 so top-level box ordering
+		// before sidx/moof remains untouched.
+		insertIdx = moovIndex
+		insertOffset = uint64(moovOffset)
 	}
 	// Computing the final moov size up front lets us rewrite stco/co64 offsets
 	// in a single pass because adding metadataBox does not change stco/co64 sizes.
@@ -806,13 +906,16 @@ type webMSeekHead struct {
 }
 
 type webMLayout struct {
-	segmentDataStart int64
-	seekHeadStart    int64
-	seekHeadEnd      int64
+	segmentStart      int64
+	segmentDataStart  int64
+	segmentSize       uint64
+	segmentUnknown    bool
+	seekHeadStart     int64
+	seekHeadEnd       int64
 	seekHeadRegionEnd int64
-	cuesStart        int64
-	cuesEnd          int64
-	clusterStart     int64
+	cuesStart         int64
+	cuesEnd           int64
+	clusterStart      int64
 }
 
 func readWebMLayout(source *os.File, fileSize int64) (segmentDataStart, cuesStart, cuesEnd, clusterStart int64, err error) {
@@ -834,7 +937,14 @@ func readWebMLayoutDetail(source *os.File, fileSize int64) (webMLayout, error) {
 	if err != nil || !bytes.Equal(segment.id, ebml.ElementSegment.Bytes()) {
 		return webMLayout{}, errMux
 	}
-	layout := webMLayout{segmentDataStart: segment.dataStart}
+	layout := webMLayout{
+		segmentStart:     offset,
+		segmentDataStart: segment.dataStart,
+		segmentUnknown:   segment.unknown,
+	}
+	if !segment.unknown && segment.end >= segment.dataStart {
+		layout.segmentSize = uint64(segment.end - segment.dataStart)
+	}
 	for offset = segment.dataStart; offset < fileSize; {
 		element, elementErr := readEBMLElementHeader(source, offset, fileSize)
 		if elementErr != nil {
@@ -1026,21 +1136,45 @@ func rewriteWebMContainer(ctx context.Context, source *os.File, destination *os.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	writePrefix := func(from, to int64) error {
+		if to <= from {
+			return nil
+		}
+		_, copyErr := io.CopyN(destination, io.NewSectionReader(source, from, to-from), to-from)
+		return copyErr
+	}
+	prefixStart := int64(0)
+	if !layout.segmentUnknown {
+		if math.MaxUint64-layout.segmentSize < shift {
+			return errMux
+		}
+		updatedSegSize, encErr := encodeEBMLSize(layout.segmentSize + shift)
+		if encErr != nil {
+			return errMux
+		}
+		if err := writePrefix(0, layout.segmentStart); err != nil {
+			return err
+		}
+		if _, err := destination.Write(ebml.ElementSegment.Bytes()); err != nil {
+			return err
+		}
+		if _, err := destination.Write(updatedSegSize); err != nil {
+			return err
+		}
+		prefixStart = layout.segmentDataStart
+	}
 	if len(rewrittenSeekHead) > 0 {
-		if _, err := io.CopyN(destination, io.NewSectionReader(source, 0, layout.seekHeadStart), layout.seekHeadStart); err != nil {
+		if err := writePrefix(prefixStart, layout.seekHeadStart); err != nil {
 			return err
 		}
 		if _, err := destination.Write(rewrittenSeekHead); err != nil {
 			return err
 		}
-		midLen := cuesStart - layout.seekHeadRegionEnd
-		if midLen > 0 {
-			if _, err := io.CopyN(destination, io.NewSectionReader(source, layout.seekHeadRegionEnd, midLen), midLen); err != nil {
-				return err
-			}
+		if err := writePrefix(layout.seekHeadRegionEnd, cuesStart); err != nil {
+			return err
 		}
 	} else {
-		if _, err := io.CopyN(destination, io.NewSectionReader(source, 0, cuesStart), cuesStart); err != nil {
+		if err := writePrefix(prefixStart, cuesStart); err != nil {
 			return err
 		}
 	}

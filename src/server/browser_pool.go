@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"log"
+	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 const (
 	browserPoolIdleTimeout  = 2 * time.Minute
 	browserPoolStartTimeout = 60 * time.Second
+	defaultMaxBrowserTabs   = 6
 )
 
 type browserPoolLauncher func(context.Context) (context.Context, context.CancelFunc, context.CancelFunc, error)
@@ -24,6 +27,8 @@ type browserPool struct {
 	mu          sync.Mutex
 	closed      bool
 	active      int
+	maxTabs     int
+	tabSlots    chan struct{}
 	root        context.Context
 	rootClose   context.CancelFunc
 	allocClose  context.CancelFunc
@@ -32,6 +37,23 @@ type browserPool struct {
 	idleTimeout time.Duration
 	launch      browserPoolLauncher
 	newTab      browserPoolTabFactory
+}
+
+func configuredMaxBrowserTabs(explicit int) int {
+	if explicit > 0 {
+		return explicit
+	}
+	if value, err := strconv.Atoi(os.Getenv("BROWSER_TABS")); err == nil && value >= 1 && value <= 16 {
+		return value
+	}
+	return defaultMaxBrowserTabs
+}
+
+func (p *browserPool) tabSlotChannelLocked() chan struct{} {
+	if p.tabSlots == nil {
+		p.tabSlots = make(chan struct{}, configuredMaxBrowserTabs(p.maxTabs))
+	}
+	return p.tabSlots
 }
 
 func newChromeBrowserPool(ctx context.Context, executable string) *browserPool {
@@ -50,10 +72,32 @@ func (p *browserPool) Acquire(ctx context.Context) (browserMediaProvider, error)
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	p.mu.Lock()
+	if p.closed || p.ctx.Err() != nil || ctx.Err() != nil {
+		p.mu.Unlock()
+		return nil, errBrowserUnavailable
+	}
+	slots := p.tabSlotChannelLocked()
+	p.mu.Unlock()
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, errBrowserUnavailable
+	case <-p.ctx.Done():
+		return nil, errBrowserUnavailable
+	}
+	slotReleased := false
+	releaseSlot := func() {
+		if !slotReleased {
+			slotReleased = true
+			<-slots
+		}
+	}
 	for {
 		p.mu.Lock()
 		if p.closed || p.ctx.Err() != nil || ctx.Err() != nil {
 			p.mu.Unlock()
+			releaseSlot()
 			return nil, errBrowserUnavailable
 		}
 		if p.idleTimer != nil {
@@ -80,8 +124,10 @@ func (p *browserPool) Acquire(ctx context.Context) (browserMediaProvider, error)
 					stopCaller()
 					leaseCancel()
 					p.release(leasedRoot)
+					<-slots
 				})
 			}
+			slotReleased = true
 			return &chromeBrowserProvider{ctx: leaseCtx, cancel: leaseCancel, release: release, reopen: p.Acquire}, nil
 		}
 		if p.launching != nil {
@@ -91,8 +137,10 @@ func (p *browserPool) Acquire(ctx context.Context) (browserMediaProvider, error)
 			case <-wait:
 				continue
 			case <-ctx.Done():
+				releaseSlot()
 				return nil, errBrowserUnavailable
 			case <-p.ctx.Done():
+				releaseSlot()
 				return nil, errBrowserUnavailable
 			}
 		}
@@ -116,11 +164,13 @@ func (p *browserPool) Acquire(ctx context.Context) (browserMediaProvider, error)
 			if allocClose != nil {
 				allocClose()
 			}
+			releaseSlot()
 			return nil, errBrowserUnavailable
 		}
 		if p.closed || p.ctx.Err() != nil {
 			p.mu.Unlock()
 			closeBrowserRoot(root, rootClose, allocClose, 10*time.Second)
+			releaseSlot()
 			return nil, errBrowserUnavailable
 		}
 		p.root, p.rootClose, p.allocClose = root, rootClose, allocClose

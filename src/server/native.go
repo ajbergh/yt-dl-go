@@ -88,6 +88,7 @@ var sharedProfileTransports = struct {
 	mu       sync.Mutex
 	proxyKey string
 	base     *http.Client
+	rangeCLI *http.Client
 }{}
 
 func pooledNativeHTTPClient(timeout time.Duration) *http.Client {
@@ -100,10 +101,40 @@ func pooledNativeHTTPClient(timeout time.Duration) *http.Client {
 		if sharedProfileTransports.base != nil {
 			sharedProfileTransports.base.CloseIdleConnections()
 		}
+		if sharedProfileTransports.rangeCLI != nil {
+			sharedProfileTransports.rangeCLI.CloseIdleConnections()
+			sharedProfileTransports.rangeCLI = nil
+		}
 		sharedProfileTransports.base = nativeHTTPClient(0)
 		sharedProfileTransports.proxyKey = proxyKey
 	}
 	base := sharedProfileTransports.base
+	sharedProfileTransports.mu.Unlock()
+	return &http.Client{
+		Transport:     base.Transport,
+		CheckRedirect: base.CheckRedirect,
+		Timeout:       timeout,
+	}
+}
+
+func pooledNativeRangeHTTPClient(timeout time.Duration) *http.Client {
+	proxyKey := strings.TrimSpace(os.Getenv("HTTPS_PROXY"))
+	if proxyKey == "" {
+		proxyKey = strings.TrimSpace(os.Getenv("https_proxy"))
+	}
+	sharedProfileTransports.mu.Lock()
+	if sharedProfileTransports.rangeCLI == nil || sharedProfileTransports.proxyKey != proxyKey {
+		if sharedProfileTransports.rangeCLI != nil {
+			sharedProfileTransports.rangeCLI.CloseIdleConnections()
+		}
+		if sharedProfileTransports.base != nil && sharedProfileTransports.proxyKey != proxyKey {
+			sharedProfileTransports.base.CloseIdleConnections()
+			sharedProfileTransports.base = nil
+		}
+		sharedProfileTransports.rangeCLI = nativeRangeHTTPClient(0)
+		sharedProfileTransports.proxyKey = proxyKey
+	}
+	base := sharedProfileTransports.rangeCLI
 	sharedProfileTransports.mu.Unlock()
 	return &http.Client{
 		Transport:     base.Transport,
@@ -234,6 +265,18 @@ func (e *youtubeExtractor) currentProfile() youtubeClientProfile {
 	return supportedYouTubeProfiles[index]
 }
 
+func profileIndexByClientName(name string, fallback int) int {
+	if name == "" {
+		return fallback
+	}
+	for i, profile := range supportedYouTubeProfiles {
+		if profile.client.Name == name {
+			return i
+		}
+	}
+	return fallback
+}
+
 func (e *youtubeExtractor) getVideoUncached(ctx context.Context, raw string) (*youtube.Video, error) {
 	start := e.startingProfile()
 	expectedID, idErr := youtube.ExtractVideoID(raw)
@@ -248,6 +291,7 @@ func (e *youtubeExtractor) getVideoUncached(ctx context.Context, raw string) (*y
 	if err != nil {
 		return nil, err
 	}
+	selected = profileIndexByClientName(video.EffectiveClientName, selected)
 	e.recordProfile(selected, start)
 	return video, nil
 }
@@ -279,6 +323,7 @@ func (e *youtubeExtractor) VideoFromPlaylistEntryContext(ctx context.Context, en
 	if err != nil {
 		return nil, err
 	}
+	selected = profileIndexByClientName(video.EffectiveClientName, selected)
 	e.recordProfile(selected, start)
 	return video, nil
 }

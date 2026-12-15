@@ -254,14 +254,24 @@ func namingCodec(mimeType string) string {
 	switch {
 	case strings.HasPrefix(codec, "avc1"):
 		return "h264"
+	case strings.HasPrefix(codec, "hvc1"), strings.HasPrefix(codec, "hev1"), strings.HasPrefix(codec, "hevc"):
+		return "hevc"
 	case strings.HasPrefix(codec, "vp09"), strings.HasPrefix(codec, "vp9"):
 		return "vp9"
+	case strings.HasPrefix(codec, "vp08"), strings.HasPrefix(codec, "vp8"):
+		return "vp8"
 	case strings.HasPrefix(codec, "av01"):
 		return "av1"
 	case strings.HasPrefix(codec, "mp4a"):
 		return "aac"
+	case strings.HasPrefix(codec, "ec-3"):
+		return "eac3"
+	case strings.HasPrefix(codec, "ac-3"):
+		return "ac3"
 	case strings.HasPrefix(codec, "opus"):
 		return "opus"
+	case strings.HasPrefix(codec, "vorbis"):
+		return "vorbis"
 	case strings.HasPrefix(codec, "mp3"):
 		return "mp3"
 	default:
@@ -297,9 +307,12 @@ func (s *server) finalizeLibraryOutput(j *jobState, file *mediaFile, moveSource 
 		category = "General"
 	}
 	file.Category = category
-	resolution := "audio"
-	if file.Height > 0 {
-		resolution = fmt.Sprintf("%dp", file.Height)
+	resolution := file.naming.Resolution
+	if resolution == "" {
+		resolution = "audio"
+		if file.Height > 0 {
+			resolution = fmt.Sprintf("%dp", file.Height)
+		}
 	}
 	values := file.naming
 	values.Channel, values.Title, values.Resolution, values.Category = channel, title, resolution, category

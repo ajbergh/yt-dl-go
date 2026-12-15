@@ -559,12 +559,16 @@ func canonicalURL(raw string) (string, string, error) {
 		return "", "", bad
 	}
 	list, id := q.Get("list"), ""
-	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	trimmedPath := strings.TrimRight(u.Path, "/")
+	if trimmedPath == "" {
+		trimmedPath = "/"
+	}
+	parts := strings.Split(strings.TrimPrefix(trimmedPath, "/"), "/")
 	show := host != "youtu.be" && len(parts) == 2 && parts[0] == "show"
 	switch {
-	case host == "youtu.be" && len(parts) == 1:
+	case host == "youtu.be" && len(parts) == 1 && parts[0] != "":
 		id = parts[0]
-	case host != "youtu.be" && u.Path == "/watch":
+	case host != "youtu.be" && trimmedPath == "/watch":
 		id = q.Get("v")
 	case host != "youtu.be" && len(parts) == 2 && (parts[0] == "shorts" || parts[0] == "live" || parts[0] == "embed" || parts[0] == "v"):
 		id = parts[1]
@@ -576,11 +580,11 @@ func canonicalURL(raw string) (string, string, error) {
 			return "", "", bad
 		}
 		list = strings.TrimPrefix(parts[1], "VL")
-	case host != "youtu.be" && u.Path == "/playlist" && list != "":
+	case host != "youtu.be" && trimmedPath == "/playlist" && list != "":
 	default:
 		return "", "", bad
 	}
-	if (id == "" && u.Path != "/playlist" && !show) || (show && !playlistID.MatchString(list)) || (id != "" && !videoID.MatchString(id)) || (len(q["list"]) > 0 && !playlistID.MatchString(list)) {
+	if (id == "" && trimmedPath != "/playlist" && !show) || (show && !playlistID.MatchString(list)) || (id != "" && !videoID.MatchString(id)) || (len(q["list"]) > 0 && !playlistID.MatchString(list)) {
 		return "", "", bad
 	}
 	if list != "" {
