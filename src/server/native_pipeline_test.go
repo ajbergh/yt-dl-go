@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -13,10 +14,76 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kkdai/youtube/v2"
 )
+
+func TestNativeVideoRangeSizing(t *testing.T) {
+	const mib = 1 << 20
+	video := &youtube.Format{MimeType: "video/mp4"}
+	for _, tc := range []struct {
+		total, remaining int64
+		limited          bool
+		want             int64
+	}{
+		{40 * mib, 40 * mib, false, 5 * mib},
+		{72 * mib, 72 * mib, false, 6 * mib},
+		{72 * mib, 16 * mib, false, 43 * 64 * 1024},
+		{72 * mib, 16 * mib, true, 8 * mib},
+		{72 * mib, 123, false, 123},
+		{72 * mib, 2 * mib, false, mib},
+		{96 * mib, 96 * mib, false, 8 * mib},
+	} {
+		if got := nativeRangeChunkSize(video, tc.total, tc.total-tc.remaining, tc.limited); got != tc.want {
+			t.Errorf("%+v: got %d", tc, got)
+		}
+	}
+}
+
+func TestNativeRangePipelineCancelsSlowRefresh(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "slow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	synctest.Test(t, func(t *testing.T) {
+		const total = 8 << 20
+		format := &youtube.Format{URL: "https://slow.example/media", MimeType: "audio/mp4", ContentLength: total}
+		client := &http.Client{Transport: cacheTestTransport(func(r *http.Request) (*http.Response, error) {
+			var start, end int64
+			if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+				return nil, err
+			}
+			if start == 0 {
+				time.Sleep(11 * time.Second)
+			} else {
+				time.Sleep(12 * time.Second)
+			}
+			size := end - start + 1
+			return &http.Response{
+				StatusCode: http.StatusPartialContent, ContentLength: size,
+				Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end, total)}},
+				Body:   io.NopCloser(bytes.NewReader(make([]byte, size))),
+			}, nil
+		})}
+		var canceled atomic.Bool
+		refresh := func(ctx context.Context) {
+			select {
+			case <-ctx.Done():
+				canceled.Store(true)
+			case <-time.After(time.Minute):
+				t.Error("pipeline waited for refresh timeout")
+			}
+		}
+		n, err := (&server{}).runNativeRangePipeline(context.Background(), client, youtubeClientProfile{client: youtube.AndroidClient},
+			func() *youtube.Format { return format }, refresh, nil, file, 0, total, func(int64) error { return nil })
+		if err != nil || n != total || !canceled.Load() {
+			t.Fatalf("bytes=%d err=%v canceled=%v", n, err, canceled.Load())
+		}
+	})
+}
 
 func pipelinePayload(size int64) []byte {
 	payload := make([]byte, size)

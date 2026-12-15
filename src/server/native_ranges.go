@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -104,7 +105,7 @@ func nativeRangeWorkerCount(format *youtube.Format, total int64) int {
 	return nativeRangeConcurrency
 }
 
-func nativeRangeChunkSize(format *youtube.Format, total int64) int64 {
+func nativeRangeChunkSize(format *youtube.Format, total, start int64, limited bool) int64 {
 	if format == nil {
 		return adaptiveRangeChunkSize
 	}
@@ -122,12 +123,23 @@ func nativeRangeChunkSize(format *youtube.Format, total int64) int64 {
 		size := max(int64(256*1024), min(audioRangeMaxChunkSize, (total-1)/nativeRangeConcurrency+1))
 		return ((size + alignment - 1) / alignment) * alignment
 	}
-	if strings.HasPrefix(kind, "video/") && total > 0 {
-		if total <= videoRangeMinChunkSize {
-			return total
+	if strings.HasPrefix(kind, "video/") && total > start {
+		remaining := total - start
+		// With a shared bandwidth cap, preserve the original request count.
+		if limited {
+			remaining = min(total, int64(nativeRangeWorkerCount(format, total))*adaptiveRangeChunkSize)
 		}
+		if remaining <= videoRangeMinChunkSize {
+			return remaining
+		}
+		// Spread the remaining bytes evenly across the fewest rounds of
+		// requests that fit the chunk cap. Workers still claim work continuously.
 		workers := int64(nativeRangeWorkerCount(format, total))
-		size := max(videoRangeMinChunkSize, min(adaptiveRangeChunkSize, (total-1)/workers+1))
+		rounds := int64(1)
+		if !limited {
+			rounds += (remaining - 1) / (workers * adaptiveRangeChunkSize)
+		}
+		size := max(videoRangeMinChunkSize, (remaining-1)/(rounds*workers)+1)
 		return min(adaptiveRangeChunkSize, ((size+alignment-1)/alignment)*alignment)
 	}
 	return adaptiveRangeChunkSize
@@ -276,12 +288,6 @@ type nativeStopError struct{ err error }
 func (e nativeStopError) Error() string { return e.err.Error() }
 func (e nativeStopError) Unwrap() error { return e.err }
 
-// runNativeRangePipeline keeps nativeRangeConcurrency range requests in flight
-// continuously: a worker that finishes a chunk writes it at its offset and
-// immediately claims the next one, so one slow chunk no longer idles the other
-// slots and disk syncs never stall the network. Only the contiguous prefix of
-// written chunks is synced and checkpointed, preserving resume semantics. It
-// returns the durable contiguous offset even when it fails.
 func isTransientChunkFailure(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
@@ -301,11 +307,23 @@ func isTransientChunkFailure(err error) bool {
 	}
 }
 
-func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client, profile youtubeClientProfile, format func() *youtube.Format, onSlow func(), onAcquired func(), file *os.File, start, total int64, checkpoint func(int64) error, progress ...func(int64)) (int64, error) {
+// runNativeRangePipeline keeps range workers busy
+// continuously: a worker that finishes a chunk writes it at its offset and
+// immediately claims the next one, so one slow chunk no longer idles the other
+// slots and disk syncs never stall the network. Only the contiguous prefix of
+// written chunks is synced and checkpointed, preserving resume semantics. It
+// returns the durable contiguous offset even when it fails.
+func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client, profile youtubeClientProfile, format func() *youtube.Format, onSlow func(context.Context), onAcquired func(), file *os.File, start, total int64, checkpoint func(int64) error, progress ...func(int64)) (int64, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	var slowWG sync.WaitGroup
+	defer func() {
+		// A refresh can only help this pipeline. Stop it before joining it.
+		cancel()
+		slowWG.Wait()
+	}()
 	currentFmt := format()
-	chunkSize := nativeRangeChunkSize(currentFmt, total)
+	limited := s.bandwidth != nil && s.bandwidth.Limit() > 0
+	chunkSize := nativeRangeChunkSize(currentFmt, total, start, limited)
 	workerCount := nativeRangeWorkerCount(currentFmt, total)
 	var bytesProgressCb func(int64)
 	if len(progress) > 1 {
@@ -434,8 +452,6 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 		lastFlush = time.Now()
 		return nil
 	}
-	var slowWG sync.WaitGroup
-	defer slowWG.Wait()
 	slowChecked := false
 	for result := range results {
 		if result.err != nil {
@@ -459,7 +475,7 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 		if prefix > previousPrefix {
 			emitLive(prefix >= total)
 		}
-		if !slowChecked && onSlow != nil {
+		if !slowChecked && onSlow != nil && cursor.Load() < total {
 			limit := int64(0)
 			if s.bandwidth != nil {
 				limit = s.bandwidth.Limit()
@@ -469,7 +485,7 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 				slowWG.Add(1)
 				go func() {
 					defer slowWG.Done()
-					onSlow()
+					onSlow(ctx)
 				}()
 			}
 		}
@@ -572,6 +588,28 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 	if len(observers) > 0 {
 		observer = observers[0]
 	}
+	if os.Getenv("YTDL_TRACE_PERFORMANCE") != "" {
+		began := time.Now()
+		var requests, received atomic.Int64
+		acquired, progress := observer.acquired, observer.bytesProgress
+		observer.acquired = func() {
+			requests.Add(1)
+			if acquired != nil {
+				acquired()
+			}
+		}
+		observer.bytesProgress = func(n int64) {
+			received.Add(n)
+			if progress != nil {
+				progress(n)
+			}
+		}
+		defer func(offset int64) {
+			elapsed := time.Since(began)
+			n := received.Load()
+			log.Printf("download metrics mode=native itag=%d start=%d elapsed=%s requests=%d received_bytes=%d MiB_per_sec=%.2f", selected.ItagNo, offset, elapsed.Round(time.Millisecond), requests.Load(), n, float64(n)/(1<<20)/elapsed.Seconds())
+		}(start)
+	}
 	client := s.rangeHTTPClient
 	if client == nil {
 		client = pooledNativeRangeHTTPClient(0)
@@ -611,13 +649,9 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 				return 0, ctx.Err()
 			}
 		} else {
-			var onSlow func()
+			var onSlow func(context.Context)
 			if engine != nil {
-				var refreshedSlow atomic.Bool
-				onSlow = func() {
-					if !refreshedSlow.CompareAndSwap(false, true) {
-						return
-					}
+				onSlow = func(ctx context.Context) {
 					if refreshed, refreshErr := s.refreshMatchingFormat(ctx, engine, videoID, selected, profileID); refreshErr == nil && nativeProfileID(engine) == profileID {
 						setFormat(refreshed)
 					}
