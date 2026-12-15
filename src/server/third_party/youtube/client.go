@@ -313,7 +313,6 @@ func prepareInnertubeContext(clientInfo ClientInfo) inntertubeContext {
 			ClientVersion:     clientInfo.Version,
 			AndroidSDKVersion: clientInfo.AndroidVersion,
 			UserAgent:         clientInfo.UserAgent,
-			VisitorData:       randomVisitorData("US"),
 		},
 	}
 }
@@ -646,7 +645,14 @@ func innertubeClientNameHeader(name string) string {
 }
 
 // httpPost does a HTTP POST request with a body, checks the response to be a 200 OK and returns it
-func (c *Client) httpPost(ctx context.Context, url string, body interface{}) (*http.Response, error) {
+func (c *Client) httpPost(ctx context.Context, url string, body innertubeRequest) (*http.Response, error) {
+	// Keep the request context and header on the same visitor session,
+	// including metadata refreshes and playlist continuations.
+	visitor, err := c.getVisitorId(ctx)
+	if err != nil {
+		return nil, err
+	}
+	body.Context.Client.VisitorData = visitor
 	data, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -662,10 +668,8 @@ func (c *Client) httpPost(ctx context.Context, url string, body interface{}) (*h
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
-	if xgoogvisitorid, err := c.getVisitorId(ctx); err != nil {
-		return nil, err
-	} else if xgoogvisitorid != "" {
-		req.Header.Set("x-goog-visitor-id", xgoogvisitorid)
+	if visitor != "" {
+		req.Header.Set("X-Goog-Visitor-Id", visitor)
 	}
 
 	resp, err := c.httpDo(req)
@@ -785,7 +789,7 @@ func (c *Client) refreshVisitorId(ctx context.Context) error {
 }
 
 // httpPostBodyBytes reads the whole HTTP body and returns it
-func (c *Client) httpPostBodyBytes(ctx context.Context, url string, body interface{}) ([]byte, error) {
+func (c *Client) httpPostBodyBytes(ctx context.Context, url string, body innertubeRequest) ([]byte, error) {
 	resp, err := c.httpPost(ctx, url, body)
 	if err != nil {
 		return nil, err

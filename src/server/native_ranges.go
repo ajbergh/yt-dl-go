@@ -313,7 +313,7 @@ func isTransientChunkFailure(err error) bool {
 // slots and disk syncs never stall the network. Only the contiguous prefix of
 // written chunks is synced and checkpointed, preserving resume semantics. It
 // returns the durable contiguous offset even when it fails.
-func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client, profile youtubeClientProfile, format func() *youtube.Format, onSlow func(context.Context), onAcquired func(), file *os.File, start, total int64, checkpoint func(int64) error, progress ...func(int64)) (int64, error) {
+func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client, profile youtubeClientProfile, format func() *youtube.Format, onSlow func(context.Context), observer nativeRangeObserver, file *os.File, start, total int64, checkpoint func(int64) error, retryForbidden bool) (int64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	var slowWG sync.WaitGroup
 	defer func() {
@@ -325,14 +325,17 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 	limited := s.bandwidth != nil && s.bandwidth.Limit() > 0
 	chunkSize := nativeRangeChunkSize(currentFmt, total, start, limited)
 	workerCount := nativeRangeWorkerCount(currentFmt, total)
-	var bytesProgressCb func(int64)
-	if len(progress) > 1 {
-		bytesProgressCb = progress[1]
+	// Some media servers reject large ranges, others serve only a prefix.
+	// After refreshing a 403, verify the last chunk before sending more
+	// requests. Write it exactly once through the normal checkpoint pipeline.
+	endOffset := total
+	var tailReady chan struct{}
+	if retryForbidden {
+		chunkSize = min(chunkSize, 2<<20)
+		endOffset = start + ((total-start-1)/chunkSize)*chunkSize
+		tailReady = make(chan struct{})
 	}
-	var liveProgressCb func(int64)
-	if len(progress) > 2 {
-		liveProgressCb = progress[2]
-	}
+	bytesProgressCb, liveProgressCb := observer.bytesProgress, observer.liveProgress
 	var liveBytes atomic.Int64
 	liveBytes.Store(start)
 	var lastLiveNs atomic.Int64
@@ -367,14 +370,25 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 	var cursor atomic.Int64
 	cursor.Store(start)
 	var workers sync.WaitGroup
-	for range workerCount {
+	for worker := range workerCount {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			for ctx.Err() == nil {
-				first := cursor.Add(chunkSize) - chunkSize
-				if first >= total {
+			tail := retryForbidden && worker == 0
+			if retryForbidden && !tail {
+				select {
+				case <-tailReady:
+				case <-ctx.Done():
 					return
+				}
+			}
+			for ctx.Err() == nil {
+				first := endOffset
+				if !tail {
+					first = cursor.Add(chunkSize) - chunkSize
+					if first >= endOffset {
+						return
+					}
 				}
 				chunk := nativeRangeChunk{start: first, end: min(first+chunkSize, total) - 1}
 				var err error
@@ -402,7 +416,7 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 							bytesProgressCb(n)
 						}
 					}
-					err = s.readNativeRangeWithAcquired(ctx, client, profile, format(), &chunk, onAcquired, chunkBytesCb)
+					err = s.readNativeRangeWithAcquired(ctx, client, profile, format(), &chunk, observer.acquired, chunkBytesCb)
 					if err != nil && attemptRead > 0 {
 						liveBytes.Add(-attemptRead)
 					}
@@ -420,6 +434,10 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 				results <- rangeResult{start: chunk.start, end: chunk.end + 1, elapsed: chunk.elapsed, err: err}
 				if err != nil {
 					return
+				}
+				if tail {
+					close(tailReady)
+					tail = false
 				}
 			}
 		}()
@@ -469,13 +487,13 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 		}
 		// This is verified, written progress, not a durable resume checkpoint.
 		// Startup detection need not wait for a whole checkpoint window.
-		if prefix > previousPrefix && len(progress) > 0 && progress[0] != nil {
-			progress[0](prefix)
+		if prefix > previousPrefix && observer.progress != nil {
+			observer.progress(prefix)
 		}
 		if prefix > previousPrefix {
 			emitLive(prefix >= total)
 		}
-		if !slowChecked && onSlow != nil && cursor.Load() < total {
+		if !slowChecked && onSlow != nil && cursor.Load() < endOffset {
 			limit := int64(0)
 			if s.bandwidth != nil {
 				limit = s.bandwidth.Limit()
@@ -639,6 +657,7 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 	}
 	attempt := 0
 	forceSequential := false
+	retryForbidden := false
 	for start < selected.ContentLength {
 		if err := ctx.Err(); err != nil {
 			return start, err
@@ -668,7 +687,7 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 					}
 				}
 			}
-			next, err = s.runNativeRangePipeline(ctx, client, profile, currentFormat, onSlow, observer.acquired, file, start, selected.ContentLength, checkpoint, observer.progress, observer.bytesProgress, observer.liveProgress)
+			next, err = s.runNativeRangePipeline(ctx, client, profile, currentFormat, onSlow, observer, file, start, selected.ContentLength, checkpoint, retryForbidden)
 			if next > start {
 				// Progress was made and checkpointed; retry budget starts over.
 				attempt = 0
@@ -710,8 +729,14 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 		if attempt+1 >= adaptiveRangeAttempts {
 			return start, err
 		}
-		if failure != nil && (failure.status == 401 || failure.status == 403) && (attempt > 0 || engine == nil) {
-			return start, err
+		if failure != nil && (failure.status == 401 || failure.status == 403) {
+			if attempt > 0 || engine == nil {
+				return start, err
+			}
+			// Keep smaller ranges even if a later URL expires after progress.
+			if failure.status == http.StatusForbidden {
+				retryForbidden = true
+			}
 		}
 		delay := adaptiveRangeRetryDelay(attempt + 1)
 		if failure != nil && failure.delay > delay {

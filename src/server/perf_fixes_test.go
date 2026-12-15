@@ -1119,7 +1119,7 @@ func TestRound2NativeStartupProbeAndPerChunkTransientRetry(t *testing.T) {
 	format := &youtube.Format{ItagNo: 137, MimeType: `video/mp4; codecs="avc1.640028"`, ContentLength: int64(len(payload)), URL: srv.URL + "/v"}
 	profile := youtubeClientProfile{id: "android", client: youtube.AndroidClient, origin: "https://youtube.com"}
 	var acquiredCalls atomic.Int32
-	got, err := s.runNativeRangePipeline(context.Background(), srv.Client(), profile, func() *youtube.Format { return format }, nil, func() { acquiredCalls.Add(1) }, file, 0, int64(len(payload)), func(int64) error { return nil })
+	got, err := s.runNativeRangePipeline(context.Background(), srv.Client(), profile, func() *youtube.Format { return format }, nil, nativeRangeObserver{acquired: func() { acquiredCalls.Add(1) }}, file, 0, int64(len(payload)), func(int64) error { return nil }, false)
 	if err != nil || got != int64(len(payload)) {
 		t.Fatalf("runNativeRangePipeline failed to recover transient chunk 503: got=%d err=%v", got, err)
 	}
@@ -1599,12 +1599,10 @@ func TestRound3NativeLiveProgressDecoupledFromCheckpoints(t *testing.T) {
 	fmtObj := &youtube.Format{URL: srv.URL, MimeType: `video/mp4; codecs="avc1.640028"`, ContentLength: int64(len(payload))}
 	got, err := s.runNativeRangePipeline(
 		context.Background(), srv.Client(), supportedYouTubeProfiles[0],
-		func() *youtube.Format { return fmtObj }, nil, nil, f, 0, int64(len(payload)),
-		func(int64) error { return nil },
-		nil, nil, func(n int64) {
+		func() *youtube.Format { return fmtObj }, nil, nativeRangeObserver{liveProgress: func(n int64) {
 			liveCalls.Add(1)
 			lastLive.Store(n)
-		},
+		}}, f, 0, int64(len(payload)), func(int64) error { return nil }, false,
 	)
 	if err != nil || got != int64(len(payload)) || liveCalls.Load() == 0 || lastLive.Load() != int64(len(payload)) {
 		t.Fatalf("liveProgress got=(%d, %v) liveCalls=%d lastLive=%d", got, err, liveCalls.Load(), lastLive.Load())

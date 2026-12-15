@@ -78,11 +78,89 @@ func TestNativeRangePipelineCancelsSlowRefresh(t *testing.T) {
 			}
 		}
 		n, err := (&server{}).runNativeRangePipeline(context.Background(), client, youtubeClientProfile{client: youtube.AndroidClient},
-			func() *youtube.Format { return format }, refresh, nil, file, 0, total, func(int64) error { return nil })
+			func() *youtube.Format { return format }, refresh, nativeRangeObserver{}, file, 0, total, func(int64) error { return nil }, false)
 		if err != nil || n != total || !canceled.Load() {
 			t.Fatalf("bytes=%d err=%v canceled=%v", n, err, canceled.Load())
 		}
 	})
+}
+
+func TestNativeForbiddenRecovery(t *testing.T) {
+	const start = 123
+	const total = start + 12<<20
+	payload := pipelinePayload(total)
+	for _, denyTail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("denyTail=%t", denyTail), func(t *testing.T) {
+			var refreshed, tails, oversized atomic.Int32
+			fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var first, last int64
+				_, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &first, &last)
+				if err != nil || first < start || last >= total || last < first {
+					t.Errorf("invalid range %q", r.Header.Get("Range"))
+					w.WriteHeader(400)
+					return
+				}
+				if last-first+1 > 2<<20 {
+					oversized.Add(1)
+					w.WriteHeader(403)
+					return
+				}
+				if r.URL.Path != "/fresh" {
+					t.Error("retry used stale URL")
+				}
+				if refreshed.Add(1) == 1 && last != total-1 {
+					t.Error("retry did not start at the tail")
+				}
+				if last == total-1 {
+					tails.Add(1)
+					if denyTail {
+						w.WriteHeader(403)
+						return
+					}
+				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", first, last, total))
+				w.WriteHeader(206)
+				_, _ = w.Write(payload[first:last+1])
+			}))
+			defer fixture.Close()
+			format := youtube.Format{ItagNo: 137, URL: fixture.URL, MimeType: "video/mp4", ContentLength: total}
+			engine := fixtureClient(0)
+			engine.videoFn = func(_ context.Context, id string) (*youtube.Video, error) {
+				fresh := format
+				fresh.URL += "/fresh"
+				return &youtube.Video{ID: id, Formats: youtube.FormatList{fresh}}, nil
+			}
+			file, err := os.CreateTemp(t.TempDir(), "media")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			if _, err := file.Write(payload[:start]); err != nil {
+				t.Fatal(err)
+			}
+			s := &server{rangeHTTPClient: fixture.Client()}
+			checkpoint := int64(start)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			n, err := s.downloadNativeRangeWindows(ctx, engine, "abcdefghijk", &format, file, start, "", func(offset int64) error {
+				checkpoint = offset
+				return nil
+			})
+			if oversized.Load() == 0 || tails.Load() != 1 {
+				t.Fatalf("large requests=%d tail requests=%d", oversized.Load(), tails.Load())
+			}
+			if denyTail {
+				if !errors.Is(err, errStreamAuthorization) || n != start || checkpoint != start || refreshed.Load() != 1 {
+					t.Fatalf("err=%v n=%d checkpoint=%d requests=%d", err, n, checkpoint, refreshed.Load())
+				}
+				return
+			}
+			got, readErr := os.ReadFile(file.Name())
+			if err != nil || n != total || checkpoint != total || refreshed.Load() != 6 || readErr != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("err=%v n=%d checkpoint=%d requests=%d read=%v", err, n, checkpoint, refreshed.Load(), readErr)
+			}
+		})
+	}
 }
 
 func pipelinePayload(size int64) []byte {

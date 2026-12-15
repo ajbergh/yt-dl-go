@@ -3,6 +3,7 @@ package youtube
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
@@ -39,6 +40,27 @@ func TestExtraFunctionHandlesUnterminatedBodyWithoutPanic(t *testing.T) {
 	body, err := cfgAtZero.extraFunction("fn")
 	if err != nil || body != `fn=function(a){return "ok"}` {
 		t.Fatalf("expected valid extraction at index 0, got body=%q err=%v", body, err)
+	}
+}
+
+func TestInnertubeVisitorMatchesRequestContext(t *testing.T) {
+	client := &Client{}
+	client.SetClientProfile(AndroidClient)
+	client.visitorId.value = "fixture-visitor"
+	client.visitorId.updated = time.Now()
+	client.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var body innertubeRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		header := r.Header.Get("X-Goog-Visitor-Id")
+		if header != "fixture-visitor" || body.Context.Client.VisitorData != header {
+			t.Fatal("visitor does not match the session")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	if _, err := client.videoDataByInnertube(context.Background(), "abcdefghijk"); err != nil {
+		t.Fatal(err)
 	}
 }
 
