@@ -3130,6 +3130,14 @@ func (s *server) transferAdaptiveWebM(ctx context.Context, j *jobState, engine n
 				// session serially for video and audio.
 				rangeBrowserProvider = nil
 			}
+			// Without a browser or a remaining audio source, downloading another
+			// video representation cannot produce a playable WebM pair.
+			if !audioDone && rangeBrowserProvider == nil && nativeAudioErr != nil {
+				if errors.Is(nativeAudioErr, errRead) {
+					return fallback(nativeAudioErr)
+				}
+				return result, nativeAudioErr
+			}
 			if !videoDone {
 				captureStarted := time.Now()
 				videoFormats := []*youtube.Format{selection.video}

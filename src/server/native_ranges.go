@@ -592,6 +592,17 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 		began := time.Now()
 		var requests, received atomic.Int64
 		acquired, progress := observer.acquired, observer.bytesProgress
+		failure := observer.failure
+		observer.failure = func(err error) {
+			var response *nativeRangeFailure
+			if errors.As(err, &response) {
+				log.Printf("native range failure itag=%d status=%d expired=%t unsupported=%t retry_after=%s received_bytes=%d",
+					selected.ItagNo, response.status, response.expired, response.rangeUnsupported, response.delay, received.Load())
+			}
+			if failure != nil {
+				failure(err)
+			}
+		}
 		observer.acquired = func() {
 			requests.Add(1)
 			if acquired != nil {

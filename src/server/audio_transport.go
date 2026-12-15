@@ -321,7 +321,7 @@ func (s *server) downloadNativeAdaptiveTrack(ctx context.Context, j *jobState, e
 		},
 	})
 	probe.Stop()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && err != nil && !errors.Is(err, errStorage) && !errors.Is(err, errStreamRateLimited) {
 		return size, ctx.Err()
 	}
 	if errors.Is(context.Cause(nativeCtx), errAudioNativeStartup) {
@@ -348,8 +348,8 @@ func (s *server) downloadNativeAdaptivePair(ctx context.Context, j *jobState, en
 	if videoFormat.ContentLength > budget || audioFormat.ContentLength > budget-videoFormat.ContentLength {
 		return 0, 0, errItemReservation, errItemReservation
 	}
-	pairCtx, cancelPair := context.WithCancel(ctx)
-	defer cancelPair()
+	pairCtx, cancelPair := context.WithCancelCause(ctx)
+	defer cancelPair(nil)
 	var videoBytes, audioBytes atomic.Int64
 	report := func() {
 		if progress != nil {
@@ -359,28 +359,67 @@ func (s *server) downloadNativeAdaptivePair(ctx context.Context, j *jobState, en
 	shouldCancelPeer := func(err error) bool {
 		return errors.Is(err, errStreamRateLimited) || errors.Is(err, errStorage) || errors.Is(err, errLimit) || errors.Is(err, errItemReservation) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 	}
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		videoSize, videoErr = s.downloadNativeAdaptiveTrack(pairCtx, j, engine, video, videoFormat, videoPart, "video", itemIndex, videoFormat.ContentLength, canBrowser, func(n int64) {
-			videoBytes.Store(n)
-			report()
-		})
-		if videoErr != nil && shouldCancelPeer(videoErr) {
-			cancelPair()
+	// When Chrome can substitute a different WebM representation, speculative
+	// ranges cannot be spliced into it. Only gate fresh, large stereo pairs.
+	// MP4 has separate native AAC fallbacks and benefits from finishing video.
+	var audioStarted chan struct{}
+	if canBrowser && videoFormat.ContentLength >= nativeVideoLargeThreshold && audioFormat.AudioChannels <= 2 {
+		if kind, _, _ := formatType(videoFormat); kind == "video/webm" {
+			_, vErr := os.Lstat(videoPart)
+			_, aErr := os.Lstat(audioPart)
+			if errors.Is(vErr, os.ErrNotExist) && errors.Is(aErr, os.ErrNotExist) {
+				audioStarted = make(chan struct{})
+			}
 		}
-	}()
+	}
+	audioDone := make(chan struct{})
 	go func() {
-		defer wg.Done()
+		defer close(audioDone)
+		var started sync.Once
 		audioSize, audioErr = s.downloadNativeAdaptiveTrack(pairCtx, j, engine, video, audioFormat, audioPart, "audio", itemIndex, audioFormat.ContentLength, canBrowser, func(n int64) {
+			if audioStarted != nil && n > 0 {
+				started.Do(func() { close(audioStarted) })
+			}
 			audioBytes.Store(n)
 			report()
 		})
-		if audioErr != nil && shouldCancelPeer(audioErr) {
-			cancelPair()
+		// After the timeout, let a mostly downloaded video finish so it
+		// can still be muxed with a separately captured audio track.
+		earlyRejection := audioStarted != nil && audioBytes.Load() == 0 &&
+			retryAudioWithBrowser(audioErr) && videoBytes.Load() < videoFormat.ContentLength/2
+		if audioErr != nil && (shouldCancelPeer(audioErr) || earlyRejection) {
+			cancelPair(audioErr)
 		}
 	}()
-	wg.Wait()
+	if audioStarted != nil {
+		// The first live byte releases the video immediately. Bound the wait
+		// even if the audio host is saturated or stalls before sending headers.
+		select {
+		case <-audioStarted:
+		case <-audioDone:
+		case <-time.After(2 * time.Second):
+		case <-pairCtx.Done():
+		}
+		if pairCtx.Err() != nil {
+			<-audioDone
+			if os.Getenv("YTDL_TRACE_PERFORMANCE") != "" && ctx.Err() == nil {
+				log.Printf("native video deferred itag=%d audio_itag=%d", videoFormat.ItagNo, audioFormat.ItagNo)
+			}
+			return 0, audioSize, context.Cause(pairCtx), audioErr
+		}
+	}
+	videoSize, videoErr = s.downloadNativeAdaptiveTrack(pairCtx, j, engine, video, videoFormat, videoPart, "video", itemIndex, videoFormat.ContentLength, canBrowser, func(n int64) {
+		videoBytes.Store(n)
+		report()
+	})
+	if videoErr != nil && shouldCancelPeer(videoErr) {
+		cancelPair(videoErr)
+	}
+	<-audioDone
+	// Internal peer cancellation must preserve the cause for browser fallback.
+	// Never turn a caller cancellation or a storage failure into a retry.
+	if ctx.Err() == nil && errors.Is(videoErr, context.Canceled) && !errors.Is(videoErr, errStorage) {
+		videoErr = context.Cause(pairCtx)
+	}
 	return videoSize, audioSize, videoErr, audioErr
 }

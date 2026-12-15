@@ -250,6 +250,34 @@ func TestBrowserPlaybackResumesAfterSkipClickLeavesPrerollPaused(t *testing.T) {
 	}
 }
 
+func TestBrowserPairStartupStalled(t *testing.T) {
+	for _, tc := range []struct {
+		video, audio  int64
+		elapsed, idle time.Duration
+		want          bool
+	}{
+		{30000, 0, 30, 20, true},
+		{0, 31000, 40, 25, true},
+		{0, 0, 50, 40, false},
+		{31000, 1000, 40, 25, false},
+		{30000, 0, 29, 20, false},
+		{30000, 0, 40, 1, false},
+	} {
+		pair := newSABRCaptureSet(&sabrCapture{cumulativeMs: tc.video}, &sabrCapture{cumulativeMs: tc.audio})
+		if got := browserPairStartupStalled(pair, tc.elapsed*time.Second, tc.idle*time.Second); got != tc.want {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}
+
+func TestBrowserPlaybackRateByHeight(t *testing.T) {
+	for height, want := range map[int]int{0: 4, 1080: 4, 1440: 4, 2160: 2, 4320: 1} {
+		if got := browserRateForHeight(height); got != want {
+			t.Errorf("%dp rate=%d want=%d", height, got, want)
+		}
+	}
+}
+
 func TestBrowserPlaybackQualityUsesRepresentationName(t *testing.T) {
 	for _, test := range []struct {
 		name   string

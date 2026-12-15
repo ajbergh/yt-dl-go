@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -24,9 +23,6 @@ func TestLiveSABRRestartResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.stop() })
-	if response := request(s, "PUT", "/api/settings", `{"storageMode":"managed-only"}`, nil); response.Code != 200 {
-		t.Fatalf("settings: %s", response.Body.String())
-	}
 	video, err := s.engine.GetVideoContext(s.ctx, raw)
 	if err != nil {
 		t.Fatal(err)
@@ -90,11 +86,14 @@ func TestLiveSABRRestartResume(t *testing.T) {
 	}
 	file := completed.Files[0]
 	assertFinalFiles(t, s, completed)
-	assertLiveContainer(t, filepath.Join(c.root, job.ID, file.Name), file.MimeType, file.Height, video.Duration)
+	assertLiveContainer(t, liveMediaPath(t, s, job.ID, file), file.MimeType, file.Height, video.Duration)
 	for key := range before {
 		if _, err := s.store.loadPart(job.ID, 1, key); err == nil {
 			t.Fatalf("completed transfer retained %s checkpoint", key)
 		}
 	}
 	t.Logf("restarted transfer verified height=%d bytes=%d", file.Height, file.Size)
+	if deleted := request(s, "DELETE", "/api/jobs/"+job.ID, "", nil); deleted.Code != 200 && deleted.Code != 204 {
+		t.Errorf("cleanup: %d %s", deleted.Code, deleted.Body.String())
+	}
 }

@@ -4,16 +4,149 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kkdai/youtube/v2"
 )
+
+func TestNativeWebMAudioStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		delay     time.Duration
+		status    int
+		wantVideo bool
+	}{
+		{"rejection before video", 0, 403, false},
+		{"rejection after bounded wait", 3 * time.Second, 403, true},
+		{"rate limit", 0, 429, false},
+		{"caller cancels", 0, 0, false},
+		{"audio starts", 0, 200, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				var requests atomic.Int32
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				began := time.Now()
+				videoRequested := make(chan struct{})
+				client := &http.Client{Transport: cacheTestTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/video" {
+						if requests.Add(1) == 1 {
+							close(videoRequested)
+						}
+						if tc.status != 200 {
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						}
+						// Stop after proving video started before audio EOF.
+						return &http.Response{StatusCode: 403, Body: http.NoBody}, nil
+					}
+					time.Sleep(tc.delay)
+					if tc.status == 0 {
+						cancel()
+						return nil, r.Context().Err()
+					}
+					if tc.status != 200 {
+						return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
+					}
+					reader, writer := io.Pipe()
+					go func() {
+						defer writer.Close()
+						_, _ = writer.Write([]byte("a"))
+						<-videoRequested
+						_, _ = writer.Write([]byte("b"))
+					}()
+					return &http.Response{StatusCode: 200, Body: reader, ContentLength: 2}, nil
+				})}
+				s := &server{rangeHTTPClient: client}
+				v := &youtube.Format{URL: "https://example.org/video", ItagNo: 337, MimeType: "video/webm", ContentLength: nativeVideoLargeThreshold}
+				a := &youtube.Format{URL: "https://example.org/audio", ItagNo: 251, MimeType: "audio/webm", ContentLength: 2, AudioChannels: 2}
+				_, size, vErr, aErr := s.downloadNativeAdaptivePair(ctx, &jobState{}, nil, &youtube.Video{ID: "abcdefghijk"}, v, a,
+					filepath.Join(dir, "video"), filepath.Join(dir, "audio"), 1, v.ContentLength+2, true, nil)
+				if (requests.Load() > 0) != tc.wantVideo {
+					t.Fatalf("video requests = %d", requests.Load())
+				}
+				switch tc.status {
+				case 0:
+					if !errors.Is(aErr, context.Canceled) || !errors.Is(vErr, context.Canceled) {
+						t.Fatalf("cancellation lost: video=%v audio=%v", vErr, aErr)
+					}
+				case 200:
+					if aErr != nil || size != 2 || time.Since(began) >= time.Second {
+						t.Fatalf("audio size=%d err=%v time=%s", size, aErr, time.Since(began))
+					}
+				case 403:
+					if !errors.Is(aErr, errStreamAuthorization) || !retryAudioWithBrowser(vErr) {
+						t.Fatalf("browser recovery lost: video=%v audio=%v", vErr, aErr)
+					}
+				case 429:
+					if !errors.Is(aErr, errStreamRateLimited) || retryAudioWithBrowser(vErr) {
+						t.Fatalf("rate limit lost: video=%v audio=%v", vErr, aErr)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestNativeWebMResumePreservesVideoOnAudioRejection(t *testing.T) {
+	s := newPersistenceTestServer(t)
+	job := bulkFixtureJob(t, s, "paused")
+	const total = nativeVideoLargeThreshold
+	const videoID = "abcdefghijk"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "video")
+	if err := os.WriteFile(path, []byte("saved"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, total-2); err != nil {
+		t.Fatal(err)
+	}
+	video := &youtube.Format{URL: "https://example.org/video", ItagNo: 337, MimeType: "video/webm", ContentLength: total}
+	audio := &youtube.Format{URL: "https://example.org/audio", ItagNo: 251, MimeType: "audio/webm", ContentLength: 2, AudioChannels: 2}
+	if err := s.saveDownloadPart(job, videoID, 1, "video", path, "native-range", video, total-2); err != nil {
+		t.Fatal(err)
+	}
+	s.rangeHTTPClient = &http.Client{Transport: cacheTestTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/audio" {
+			return &http.Response{StatusCode: 403, Body: http.NoBody}, nil
+		}
+		if got := r.Header.Get("Range"); got != fmt.Sprintf("bytes=%d-%d", total-2, total-1) {
+			t.Errorf("unexpected resumed range %q", got)
+			return &http.Response{StatusCode: 403, Body: http.NoBody}, nil
+		}
+		return &http.Response{
+			StatusCode: 206, ContentLength: 2, Body: io.NopCloser(bytes.NewReader([]byte("ok"))),
+			Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", total-2, total-1, total)}},
+		}, nil
+	})}
+	size, _, vErr, aErr := s.downloadNativeAdaptivePair(context.Background(), job, nil, &youtube.Video{ID: videoID},
+		video, audio, path, filepath.Join(dir, "audio"), 1, total+2, true, nil)
+	if size != total || vErr != nil || !errors.Is(aErr, errStreamAuthorization) {
+		t.Fatalf("size=%d video=%v audio=%v", size, vErr, aErr)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for offset, expected := range map[int64]string{0: "saved", total - 2: "ok"} {
+		got := make([]byte, len(expected))
+		if _, err := f.ReadAt(got, offset); err != nil || string(got) != expected {
+			t.Fatalf("offset %d: %q, err=%v", offset, got, err)
+		}
+	}
+}
 
 func TestAudioAuthorizationCooldownSkipsRepeatedNativeFailures(t *testing.T) {
 	var requests atomic.Int32

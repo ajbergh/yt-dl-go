@@ -247,10 +247,7 @@ func (p *chromeBrowserProvider) Prepare(ctx context.Context, id string, format *
 	}
 	videoURL := browserWatchURL(id)
 	p.playbackVideoID = id
-	p.playbackRate = browserPlaybackRate
-	if formatQualityHeight(format) >= 2160 {
-		p.playbackRate = 1
-	}
+	p.playbackRate = browserRateForHeight(formatQualityHeight(format))
 	quality := browserPlaybackQuality(format)
 	p.playbackQuality = quality
 	p.playbackDurationMs, _ = strconv.ParseInt(format.ApproxDurationMs, 10, 64)
@@ -596,7 +593,15 @@ func (p *chromeBrowserProvider) waitForCapture(ctx context.Context, capture sabr
 			ticks++
 			if recovery, ok := capture.(interface{ recoveryPositionMs() (int64, bool) }); ok {
 				position, needed := recovery.recoveryPositionMs()
-				if needed && (lastRepair.IsZero() || time.Since(lastRepair) >= 15*time.Second) {
+				// A seek to zero inside the existing buffer can leave the first
+				// segment missing indefinitely. Escalate that one seek sooner
+				// when no verified media or network activity has followed it.
+				interval := 15 * time.Second
+				if repairAttempts == 1 && position == 0 && capture.verifiedDurationMs() == 0 &&
+					time.Since(time.Unix(0, p.lastNetworkProgress.Load())) >= 5*time.Second {
+					interval = 5 * time.Second
+				}
+				if needed && (lastRepair.IsZero() || time.Since(lastRepair) >= interval) {
 					if position != repairCursor {
 						repairCursor = position
 						repairAttempts = 0
@@ -678,7 +683,14 @@ func (p *chromeBrowserProvider) waitForCapture(ctx context.Context, capture sabr
 				continue
 			}
 			adAdvancing := preroll.observe(time.Now(), state.Ad, state.Position, state.Duration)
-			if stalled() && time.Since(time.Unix(0, p.lastNetworkProgress.Load())) >= browserStreamIdleTimeout && !adAdvancing {
+			idle := time.Since(time.Unix(0, p.lastNetworkProgress.Load()))
+			if !adAdvancing && browserPairStartupStalled(capture, time.Since(waitStart), idle) {
+				if os.Getenv("YTDL_TRACE_PERFORMANCE") != "" {
+					log.Printf("browser pair missing one track after %s without network progress", idle.Round(time.Second))
+				}
+				return errBrowserUnavailable
+			}
+			if !adAdvancing && idle >= browserStreamIdleTimeout && stalled() {
 				p.tracePlaybackState()
 				if os.Getenv("YTDL_TRACE_SABR") != "" {
 					log.Printf("browser capture stalled without media or preroll progress for %s", browserStreamIdleTimeout)
@@ -1293,6 +1305,29 @@ const browserPlaybackReadyTimeout = 10 * time.Second
 // browserPlaybackRate speeds up playback without overloading Chrome while its
 // response bodies are being streamed to the media pipeline.
 const browserPlaybackRate = 4
+
+func browserRateForHeight(height int) int {
+	switch {
+	case height > 2160:
+		return 1
+	case height == 2160:
+		return 2
+	default:
+		return browserPlaybackRate
+	}
+}
+
+// Retry a one-sided startup only after the network has gone quiet. A long
+// in-flight response, two progressing tracks or a healthy restored prefix
+// must retain the normal idle and overall deadlines.
+func browserPairStartupStalled(capture sabrResponseCapture, elapsed, idle time.Duration) bool {
+	pair, ok := capture.(*sabrCaptureSet)
+	if !ok || len(pair.captures) != 2 || elapsed < 30*time.Second || idle < 20*time.Second {
+		return false
+	}
+	a, b := pair.captures[0].verifiedDurationMs(), pair.captures[1].verifiedDurationMs()
+	return min(a, b) == 0 && max(a, b) >= 30000
+}
 
 func (p *chromeBrowserProvider) tracePlaybackState() {
 	if os.Getenv("YTDL_TRACE_PERFORMANCE") == "" {
