@@ -222,7 +222,8 @@ func publicPlayerAssetLifetime(headers http.Header, now time.Time) time.Duration
 }
 
 func publicPlayerAssetRequest(request *http.Request) bool {
-	if request.Method != http.MethodGet || (request.URL.Host != "youtube.com" && request.URL.Host != "www.youtube.com") || !strings.HasPrefix(request.URL.Path, "/s/player/") || !strings.HasSuffix(request.URL.Path, "/base.js") || request.Header.Get("Authorization") != "" {
+	playerJS := strings.HasSuffix(request.URL.Path, "/base.js") || strings.HasSuffix(request.URL.Path, "/tv-player-ias.js")
+	if request.Method != http.MethodGet || (request.URL.Host != "youtube.com" && request.URL.Host != "www.youtube.com") || !strings.HasPrefix(request.URL.Path, "/s/player/") || !playerJS || request.Header.Get("Authorization") != "" {
 		return false
 	}
 	for _, cookie := range request.Cookies() {

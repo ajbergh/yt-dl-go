@@ -602,6 +602,73 @@ func (s *server) downloadNativeSequential(ctx context.Context, client *http.Clie
 }
 
 func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeClient, videoID string, selected *youtube.Format, file *os.File, start int64, profileID string, checkpoint func(int64) error, observers ...nativeRangeObserver) (int64, error) {
+	offset, err := s.downloadRangeSource(ctx, engine, videoID, selected, file, start, profileID, checkpoint, nil, observers...)
+	e, ok := engine.(interface{ mediaLookup() *mediaResolver })
+	if !ok || (!errors.Is(err, errStreamAuthorization) && !errors.Is(err, errStreamExpired)) || ctx.Err() != nil {
+		return offset, err
+	}
+	// Keep the selected representation and its verified checkpoint. The
+	// resolver supplies only a fresh delivery URL for that same revision.
+	resolver := e.mediaLookup()
+	if resolver == nil {
+		return offset, err
+	}
+	var previous *mediaResult
+	for range 2 {
+		result := resolver.get(ctx, videoID, previous)
+		if ctx.Err() != nil {
+			return offset, ctx.Err()
+		}
+		source := result.match(selected)
+		if source == nil {
+			if os.Getenv("YTDL_TRACE_PERFORMANCE") != "" {
+				log.Printf("native resolver miss itag=%d candidates=%d", selected.ItagNo, len(result.formats))
+			}
+			break
+		}
+		if os.Getenv("YTDL_TRACE_PERFORMANCE") != "" {
+			log.Printf("native resolver itag=%d client=%s grant=%t", selected.ItagNo, tvProfile.client.Name, source.grant != nil)
+		}
+		f := *selected
+		f.URL = source.url
+		retries := resolver.retryAfter
+		for {
+			offset, err = s.downloadRangeSource(ctx, nil, videoID, &f, file, offset, profileID, checkpoint, source, observers...)
+			delay, remaining := nextPlaybackRetry(err, time.Since(result.received), retries)
+			if delay == 0 {
+				break
+			}
+			retries = remaining
+			select {
+			case <-ctx.Done():
+				return offset, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		if !errors.Is(err, errStreamExpired) {
+			break
+		}
+		previous = result
+	}
+	return offset, err
+}
+
+// Newly issued TV URLs sometimes reject the tail for a few seconds. Both
+// tracks retry the same URL on a shared schedule, skipping elapsed slots.
+func nextPlaybackRetry(err error, age time.Duration, slots []time.Duration) (time.Duration, []time.Duration) {
+	var failure *nativeRangeFailure
+	if !errors.As(err, &failure) || failure.status != http.StatusForbidden || failure.expired {
+		return 0, nil
+	}
+	for i, slot := range slots {
+		if delay := slot - age; delay > 0 && delay >= failure.delay {
+			return delay, slots[i+1:]
+		}
+	}
+	return 0, nil
+}
+
+func (s *server) downloadRangeSource(ctx context.Context, engine nativeClient, videoID string, selected *youtube.Format, file *os.File, start int64, profileID string, checkpoint func(int64) error, source *resolvedMedia, observers ...nativeRangeObserver) (int64, error) {
 	var observer nativeRangeObserver
 	if len(observers) > 0 {
 		observer = observers[0]
@@ -657,18 +724,24 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 	}
 	attempt := 0
 	forceSequential := false
-	retryForbidden := false
+	retryForbidden := source != nil
 	for start < selected.ContentLength {
 		if err := ctx.Err(); err != nil {
 			return start, err
 		}
 		profile := youtubeClientProfile{id: "android", client: youtube.AndroidClient, origin: "https://youtube.com"}
-		if source, ok := engine.(interface{ RequestProfile() youtubeClientProfile }); ok {
-			profile = source.RequestProfile()
+		if provider, ok := engine.(interface{ RequestProfile() youtubeClientProfile }); ok {
+			profile = provider.RequestProfile()
 		}
 		// Reload after a metadata refresh so rotated grants are usable without
 		// changing the track fingerprint or discarding its verified prefix.
-		client := s.cfg.mediaAuth.client(base, videoID, profile, selected.ItagNo)
+		var client *http.Client
+		if source != nil {
+			profile = tvProfile
+			client = source.grant.client(base, profile, selected.ItagNo)
+		} else {
+			client = s.cfg.mediaAuth.client(base, videoID, profile, selected.ItagNo)
+		}
 		var next int64
 		var err error
 		if forceSequential {

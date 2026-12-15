@@ -174,8 +174,8 @@ type playbackContext struct {
 }
 
 type contentPlaybackContext struct {
-	// SignatureTimestamp string `json:"signatureTimestamp"`
-	HTML5Preference string `json:"html5Preference"`
+	SignatureTimestamp int    `json:"signatureTimestamp,omitempty"`
+	HTML5Preference    string `json:"html5Preference"`
 }
 
 type inntertubeContext struct {
@@ -192,6 +192,9 @@ type innertubeClient struct {
 	TimeZone          string `json:"timeZone"`
 	UTCOffset         int    `json:"utcOffsetMinutes"`
 	DeviceModel       string `json:"deviceModel,omitempty"`
+	DeviceMake        string `json:"deviceMake,omitempty"`
+	OSName            string `json:"osName,omitempty"`
+	OSVersion         string `json:"osVersion,omitempty"`
 	VisitorData       string `json:"visitorData,omitempty"`
 }
 
@@ -203,6 +206,9 @@ type ClientInfo struct {
 	UserAgent      string
 	AndroidVersion int
 	DeviceModel    string
+	DeviceMake     string
+	OSName         string
+	OSVersion      string
 }
 
 var (
@@ -309,6 +315,9 @@ func prepareInnertubeContext(clientInfo ClientInfo) inntertubeContext {
 			GL:                "US",
 			TimeZone:          "UTC",
 			DeviceModel:       clientInfo.DeviceModel,
+			DeviceMake:        clientInfo.DeviceMake,
+			OSName:            clientInfo.OSName,
+			OSVersion:         clientInfo.OSVersion,
 			ClientName:        clientInfo.Name,
 			ClientVersion:     clientInfo.Version,
 			AndroidSDKVersion: clientInfo.AndroidVersion,
@@ -629,6 +638,8 @@ func (c *Client) httpGetBodyBytes(ctx context.Context, url string) ([]byte, erro
 
 func innertubeClientNameHeader(name string) string {
 	switch name {
+	case "TVHTML5":
+		return "7"
 	case "WEB":
 		return "1"
 	case "ANDROID":

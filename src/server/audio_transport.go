@@ -42,6 +42,9 @@ func audioTransportKey(engine nativeClient, format *youtube.Format) string {
 // and a rejected grant must not affect another video or a rotated grant.
 func (s *server) nativeTransportKey(engine nativeClient, id string, format *youtube.Format) string {
 	key := audioTransportKey(engine, format)
+	if provider, ok := engine.(interface{ mediaLookup() *mediaResolver }); key != "" && ok && provider.mediaLookup() != nil {
+		key += "\x00resolver\x00" + id
+	}
 	if key == "" || s.cfg.mediaAuth == "" {
 		return key
 	}

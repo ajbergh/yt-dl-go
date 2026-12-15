@@ -61,9 +61,19 @@ does not increase the configured job limit or implicitly lower the quality.
 A reservation error is distinct from the aggregate job-limit error; diagnostic
 logs identify browser-pair, browser-track, and mux-output failures.
 
+## Automatic media resolution
+
+Native recovery is enabled by default. No extra software, login, token file or environment variable is needed for this step. If a media URL expires or still returns HTTP 401 or 403 after the normal refresh, the Go client requests fresh signed URLs from a public TV playback session. It uses the matching player version in an isolated, time-limited Goja runtime. The server caches the compiled player in memory and shares the session lookup between the two tracks of a download.
+
+The resolver checks the video ID, itag, MIME type, byte length, modification timestamp and variant before resuming at the verified offset. A new URL can return a temporary 403. The downloader checks the final range before starting parallel requests and can retry at six and eleven seconds after resolution. Cancellation interrupts the wait. Rate limits, storage failures and download limits remain separate errors.
+
+If native delivery fails, eligible downloads automatically use the existing temporary browser session. This requires a supported browser and is unavailable while a bandwidth cap is active. A private video, sign-in requirement, unavailable track or upstream outage can still prevent completion.
+
+With `YTDL_TRACE_PERFORMANCE=1`, the `native resolver` line identifies the delivery client and whether the matched stream carries a separate grant. A signed URL may succeed without one. Use the native-only test below to check both tracks without browser recovery.
+
 ## Optional native media authorization
 
-If you have a valid Google Video Server (GVS) [Proof of Origin token](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide), set `YTDL_MEDIA_AUTH_FILE` to the absolute path of a private local JSON file before starting the server. The downloader does not obtain or generate tokens. Leave the variable unset for ordinary unauthenticated downloads.
+If you already have a valid Google Video Server (GVS) [Proof of Origin token](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide), set `YTDL_MEDIA_AUTH_FILE` to the absolute path of a private local JSON file before starting the server. Manual grants apply to the original native requests. Automatic resolution works without this file.
 
 The following example contains a dummy token. Use one entry per video and extractor profile. Supply the raw base64url token and an RFC 3339 expiry no later than the actual expiration. Profiles are `android` (initial default), `ios`, `embedded` and `web`. A grant must work with the active client and session. Providing a grant does not force a profile change or guarantee that YouTube will accept the request.
 

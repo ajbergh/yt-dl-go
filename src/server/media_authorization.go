@@ -72,17 +72,23 @@ func (path mediaAuthFile) read() ([]mediaGrant, error) {
 			}
 		}
 		if !known || !videoID.MatchString(grant.VideoID) || seen[key] || grant.ExpiresAt.IsZero() ||
-			grant.GVSToken == "" || len(grant.GVSToken) > 16384 || strings.ContainsAny(grant.GVSToken, "\r\n") {
+			!validGVSToken(grant.GVSToken) {
 			return nil, errMediaAuthFile
-		}
-		if _, err := base64.RawURLEncoding.DecodeString(grant.GVSToken); err != nil {
-			if _, err := base64.URLEncoding.DecodeString(grant.GVSToken); err != nil {
-				return nil, errMediaAuthFile
-			}
 		}
 		seen[key] = true
 	}
 	return grants, nil
+}
+
+func validGVSToken(token string) bool {
+	if token == "" || len(token) > 16384 || strings.ContainsAny(token, "\r\n") {
+		return false
+	}
+	if _, err := base64.RawURLEncoding.DecodeString(token); err == nil {
+		return true
+	}
+	_, err := base64.URLEncoding.DecodeString(token)
+	return err == nil
 }
 
 func (path mediaAuthFile) lookup(id, client string) *mediaGrant {
@@ -105,7 +111,10 @@ func (path mediaAuthFile) lookup(id, client string) *mediaGrant {
 // Bind a private transport to this track only. Concurrent downloads share
 // the underlying guarded connection pool, never the grant or mutable URLs.
 func (path mediaAuthFile) client(base *http.Client, id string, profile youtubeClientProfile, itag int) *http.Client {
-	grant := path.lookup(id, profile.id)
+	return path.lookup(id, profile.id).client(base, profile, itag)
+}
+
+func (grant *mediaGrant) client(base *http.Client, profile youtubeClientProfile, itag int) *http.Client {
 	if grant == nil || itag <= 0 || base.Transport == nil {
 		return base
 	}

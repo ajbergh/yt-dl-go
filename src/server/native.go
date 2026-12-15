@@ -39,6 +39,7 @@ var supportedYouTubeProfiles = []youtubeClientProfile{
 type youtubeExtractor struct {
 	timeout   time.Duration
 	mediaAuth mediaAuthFile
+	resolver  *mediaResolver
 	mu        sync.RWMutex
 	profile   int
 	fallback  bool
@@ -82,7 +83,9 @@ func youtubeExtractorHealth() profileProbeResult {
 
 func newYouTubeExtractor(timeout time.Duration) *youtubeExtractor {
 	initializeYouTubeProfileProbe()
-	return &youtubeExtractor{timeout: timeout}
+	return &youtubeExtractor{timeout: timeout, resolver: &mediaResolver{
+		load: resolveTVMedia, retryAfter: []time.Duration{6 * time.Second, 11 * time.Second},
+	}}
 }
 
 var sharedProfileTransports = struct {
