@@ -29,6 +29,7 @@ type config struct {
 	runtimeSettingsFromDB bool
 	browserPath           string
 	browserPathEnv        bool
+	mediaAuth             mediaAuthFile
 	origins, hosts        map[string]bool
 	maxJobs               int
 	timeout, retain       time.Duration
@@ -236,6 +237,10 @@ func randomID(bytes int) string {
 // newServer opens private storage and SQLite, loads preferences/history, and
 // queues interrupted jobs for recovery before returning the HTTP handler state.
 func newServer(c config) (*server, error) {
+	c.mediaAuth = mediaAuthFile(os.Getenv("YTDL_MEDIA_AUTH_FILE"))
+	if _, err := c.mediaAuth.read(); err != nil {
+		return nil, err
+	}
 	root, err := filepath.Abs(c.root)
 	if err != nil {
 		return nil, errors.New("invalid DATA_DIR")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"log"
@@ -35,6 +36,24 @@ func audioTransportKey(engine nativeClient, format *youtube.Format) string {
 		return ""
 	}
 	return parsed.Host + "\x00" + nativeProfileID(engine) + "\x00" + strconv.Itoa(format.ItagNo)
+}
+
+// An anonymous rejection must not suppress a newly authorized download,
+// and a rejected grant must not affect another video or a rotated grant.
+func (s *server) nativeTransportKey(engine nativeClient, id string, format *youtube.Format) string {
+	key := audioTransportKey(engine, format)
+	if key == "" || s.cfg.mediaAuth == "" {
+		return key
+	}
+	profile := nativeProfileID(engine)
+	if profile == "" {
+		profile = "android"
+	}
+	if grant := s.cfg.mediaAuth.lookup(id, profile); grant != nil {
+		sum := sha256.Sum256([]byte(grant.GVSToken))
+		return key + "\x00" + id + "\x00" + string(sum[:])
+	}
+	return key
 }
 
 func (state *audioTransportState) prefersBrowser(key string, now time.Time) bool {
@@ -129,7 +148,7 @@ func (s *server) downloadAudioSource(ctx context.Context, j *jobState, engine na
 	started := time.Now()
 	duration, _ := strconv.ParseInt(format.ApproxDurationMs, 10, 64)
 	canBrowser := s.browserFactory != nil && !s.bandwidthLimited() && duration > 0
-	key := audioTransportKey(engine, format)
+	key := s.nativeTransportKey(engine, video.ID, format)
 	var provider browserMediaProvider
 	resumeBrowser := false
 	resumeNative := false
@@ -257,7 +276,7 @@ func (s *server) hasCheckpointMethod(j *jobState, itemIndex int, partKey, path, 
 
 // shouldTryNativeAdaptive reports whether an adaptive video/audio pair should
 // attempt fast parallel native HTTP ranges before lazily starting Chrome.
-func (s *server) shouldTryNativeAdaptive(j *jobState, itemIndex int, engine nativeClient, videoFormat, audioFormat *youtube.Format, videoPart, audioPart string) (bool, error) {
+func (s *server) shouldTryNativeAdaptive(j *jobState, itemIndex int, engine nativeClient, id string, videoFormat, audioFormat *youtube.Format, videoPart, audioPart string) (bool, error) {
 	if videoFormat == nil || audioFormat == nil || videoFormat.URL == "" || audioFormat.URL == "" ||
 		videoFormat.ContentLength <= 0 || audioFormat.ContentLength <= 0 {
 		return false, nil
@@ -282,16 +301,17 @@ func (s *server) shouldTryNativeAdaptive(j *jobState, itemIndex int, engine nati
 	if err != nil {
 		return false, err
 	}
-	if !videoResumeNative && s.audioTransport.prefersBrowser(audioTransportKey(engine, videoFormat), now) {
+	if !videoResumeNative && s.audioTransport.prefersBrowser(s.nativeTransportKey(engine, id, videoFormat), now) {
 		return false, nil
 	}
-	if !audioResumeNative && s.audioTransport.prefersBrowser(audioTransportKey(engine, audioFormat), now) {
+	if !audioResumeNative && s.audioTransport.prefersBrowser(s.nativeTransportKey(engine, id, audioFormat), now) {
 		return false, nil
 	}
 	return true, nil
 }
 
 func (s *server) downloadNativeAdaptiveTrack(ctx context.Context, j *jobState, engine nativeClient, video *youtube.Video, format *youtube.Format, path, partKey string, itemIndex int, budget int64, canBrowser bool, progress func(int64)) (int64, error) {
+	key := s.nativeTransportKey(engine, video.ID, format)
 	nativeCtx := ctx
 	var probe *nativeStartupProbe
 	var authorizationErr, rateLimitErr error
@@ -335,7 +355,7 @@ func (s *server) downloadNativeAdaptiveTrack(ctx context.Context, j *jobState, e
 	if err != nil && authorizationErr != nil {
 		cacheErr = authorizationErr
 	}
-	s.audioTransport.record(audioTransportKey(engine, format), cacheErr, time.Now())
+	s.audioTransport.record(key, cacheErr, time.Now())
 	return size, err
 }
 

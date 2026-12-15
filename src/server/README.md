@@ -61,6 +61,34 @@ does not increase the configured job limit or implicitly lower the quality.
 A reservation error is distinct from the aggregate job-limit error; diagnostic
 logs identify browser-pair, browser-track, and mux-output failures.
 
+## Optional native media authorization
+
+If you have a valid Google Video Server (GVS) [Proof of Origin token](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide), set `YTDL_MEDIA_AUTH_FILE` to the absolute path of a private local JSON file before starting the server. The downloader does not obtain or generate tokens. Leave the variable unset for ordinary unauthenticated downloads.
+
+The following example contains a dummy token. Use one entry per video and extractor profile. Supply the raw base64url token and an RFC 3339 expiry no later than the actual expiration. Profiles are `android` (initial default), `ios`, `embedded` and `web`. A grant must work with the active client and session. Providing a grant does not force a profile change or guarantee that YouTube will accept the request.
+
+~~~json
+[
+  {
+    "videoId": "abcdefghijk",
+    "client": "android",
+    "expiresAt": "2030-01-01T00:00:00Z",
+    "gvsToken": "dGVzdC1vbmx5"
+  }
+]
+~~~
+
+Keep the file outside the repository and download directory. Use a regular file of at most 1 MiB with owner-only permissions (0600 on Unix or a private user ACL on Windows). An invalid configured file prevents startup. Replace the file atomically to rotate tokens. Native attempts reread it, including after a 403 refresh. Unreadable, expired or unmatched grants leave the normal download and fallback behavior in place.
+
+Only matching HTTPS Google Video playback requests receive the extra `pot` parameter. The downloader leaves existing tokens intact and keeps the configured token out of stored formats, resume records and browser capture.
+
+To check both native tracks independently at a 1080p ceiling, run the following in PowerShell from this directory. The test uses temporary storage, skips browser fallback and fails if either track is rejected or incomplete. Leave `YTDL_MEDIA_AUTH_FILE` unset for a baseline.
+
+~~~powershell
+$env:YTDL_LIVE_NATIVE_URL = 'https://www.youtube.com/watch?v=HOfdboHvshg'
+go test -run '^TestLiveNativeTracks$' -count=1 -v .
+~~~
+
 ## Live resolution regression test
 
 The opt-in live matrix downloads each supplied authorized video at every supported quality ceiling (`480`, `720`, `1080`, `1440`, `2160`, and `best`). Choose samples with different durations; additional comma-separated sample URLs are supported. Each ceiling selects the best eligible source at or below that height; a source with a lower maximum resolution is still tested. A download that falls back below its selected source resolution fails the test.
@@ -99,6 +127,7 @@ Managed sidecars use the finalized media basename plus `.<language>.vtt` or `.<l
 | `JOB_TIMEOUT` | `none` | Optional overall job deadline; accepts `none`, `0`, or a duration of at least one second. Items have separate size- and duration-aware deadlines, and network reads fail after 60 seconds without data. |
 | `RETENTION` | `never` | Keep finished Library records by default. An explicit duration of at least five minutes expires only records whose finalized files have verified published copies; empty failed/cancelled jobs are cleaned after 24h by default. |
 | `CHROME_PATH` | unset | Chrome/Chromium/Edge executable for adaptive capture |
+| `YTDL_MEDIA_AUTH_FILE` | unset | Absolute path to private native GVS grants (see above) |
 | `NO_BROWSER` | unset | Legacy/automation switch; `1` suppresses automatic OS browser launch |
 
 Runtime arguments `--background` and `--no-browser` are supported aliases that suppress automatic browser launch while keeping the HTTP service/workers in the foreground process. The service logs the UI URL so it can be opened manually later. Unknown runtime arguments are rejected instead of being silently ignored. `NO_BROWSER=1` remains supported for CI and existing automation. If the legacy `./downloads/state.db` is found and the destination is empty, startup offers a copy migration. Close any running downloader, then run `youtube-downloader --migrate-legacy-data` (with `DATA_DIR` set if a custom destination is intended). The command copies the database and managed data, rebases managed job and resumable-part paths, and leaves the original untouched. An empty destination database is saved beside the destination before the copy is installed.

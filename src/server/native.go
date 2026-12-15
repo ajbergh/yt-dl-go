@@ -37,10 +37,11 @@ var supportedYouTubeProfiles = []youtubeClientProfile{
 }
 
 type youtubeExtractor struct {
-	timeout  time.Duration
-	mu       sync.RWMutex
-	profile  int
-	fallback bool
+	timeout   time.Duration
+	mediaAuth mediaAuthFile
+	mu        sync.RWMutex
+	profile   int
+	fallback  bool
 }
 
 // newNativeClient selects the compatible YouTube client profile and applies
@@ -333,7 +334,11 @@ func (e *youtubeExtractor) GetStreamContext(ctx context.Context, video *youtube.
 		reader io.ReadCloser
 		length int64
 	}
-	result, err := withYouTubeProfile(e.currentProfile(), e.timeout, func(client *youtube.Client) (streamResult, error) {
+	profile := e.currentProfile()
+	result, err := withYouTubeProfile(profile, e.timeout, func(client *youtube.Client) (streamResult, error) {
+		if video != nil && format != nil {
+			client.HTTPClient = e.mediaAuth.client(client.HTTPClient, video.ID, profile, format.ItagNo)
+		}
 		reader, length, err := client.GetStreamContext(ctx, video, format)
 		return streamResult{reader: reader, length: length}, err
 	})

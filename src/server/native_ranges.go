@@ -639,9 +639,9 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 			log.Printf("download metrics mode=native itag=%d start=%d elapsed=%s requests=%d received_bytes=%d MiB_per_sec=%.2f", selected.ItagNo, offset, elapsed.Round(time.Millisecond), requests.Load(), n, float64(n)/(1<<20)/elapsed.Seconds())
 		}(start)
 	}
-	client := s.rangeHTTPClient
-	if client == nil {
-		client = pooledNativeRangeHTTPClient(0)
+	base := s.rangeHTTPClient
+	if base == nil {
+		base = pooledNativeRangeHTTPClient(0)
 	}
 	var formatLock sync.RWMutex
 	current := selected
@@ -666,6 +666,9 @@ func (s *server) downloadNativeRangeWindows(ctx context.Context, engine nativeCl
 		if source, ok := engine.(interface{ RequestProfile() youtubeClientProfile }); ok {
 			profile = source.RequestProfile()
 		}
+		// Reload after a metadata refresh so rotated grants are usable without
+		// changing the track fingerprint or discarding its verified prefix.
+		client := s.cfg.mediaAuth.client(base, videoID, profile, selected.ItagNo)
 		var next int64
 		var err error
 		if forceSequential {

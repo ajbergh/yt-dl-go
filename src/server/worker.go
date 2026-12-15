@@ -144,7 +144,9 @@ func (c synchronizedNativeClient) GetStreamURLContext(ctx context.Context, video
 // injectable through server.engine.
 func (s *server) operationEngine() nativeClient {
 	if _, ok := s.engine.(*youtube.Client); ok {
-		return newYouTubeExtractor(0)
+		engine := newYouTubeExtractor(0)
+		engine.mediaAuth = s.cfg.mediaAuth
+		return engine
 	}
 	return synchronizedNativeClient{client: s.engine, mu: &s.engineMu}
 }
@@ -2317,7 +2319,7 @@ func (s *server) transferAdaptiveMKV(ctx context.Context, j *jobState, engine na
 	var videoBrowserUsed, audioBrowserUsed bool
 	videoDone, audioDone := false, false
 	canBrowser := s.browserFactory != nil && !s.bandwidthLimited()
-	tryNative, checkErr := s.shouldTryNativeAdaptive(j, queueIndex, engine, selection.video, selection.audio, videoPart, audioPart)
+	tryNative, checkErr := s.shouldTryNativeAdaptive(j, queueIndex, engine, video.ID, selection.video, selection.audio, videoPart, audioPart)
 	if checkErr != nil {
 		return result, checkErr
 	}
@@ -2722,7 +2724,7 @@ func (s *server) transferAdaptiveMP4(ctx context.Context, j *jobState, engine na
 		stereoAAC = s.resolveRangeFormat(ctx, engine, video, stereoAACFormat(video))
 	}
 	canBrowser := s.browserFactory != nil && !s.bandwidthLimited()
-	tryNative, checkErr := s.shouldTryNativeAdaptive(j, queueIndex, engine, selection.video, selection.audio, videoPart, audioPart)
+	tryNative, checkErr := s.shouldTryNativeAdaptive(j, queueIndex, engine, video.ID, selection.video, selection.audio, videoPart, audioPart)
 	if checkErr != nil {
 		return result, checkErr
 	}
@@ -3039,7 +3041,7 @@ func (s *server) transferAdaptiveWebM(ctx context.Context, j *jobState, engine n
 	videoDone := false
 	audioDone := false
 	canBrowser := s.browserFactory != nil && !s.bandwidthLimited()
-	tryNative, checkErr := s.shouldTryNativeAdaptive(j, queueIndex, engine, selection.video, selection.audio, videoPart, audioPart)
+	tryNative, checkErr := s.shouldTryNativeAdaptive(j, queueIndex, engine, video.ID, selection.video, selection.audio, videoPart, audioPart)
 	if checkErr != nil {
 		return result, checkErr
 	}
