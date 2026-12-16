@@ -161,7 +161,7 @@ func (s *server) transferChapterMP3(ctx context.Context, j *jobState, engine nat
 		}
 		output.output = fileHandle
 		output.buffered = bufio.NewWriterSize(fileHandle, audioOutputBufferSize)
-		enc, encErr := mp3.NewEncoder(mp3.EncoderConfig{SampleRate: info.SampleRate, Channels: info.Channels, Bitrate: bitrateKbps * 1000, RateControl: mp3.RateControlFast})
+		enc, encErr := mp3.NewEncoder(mp3.EncoderConfig{SampleRate: info.SampleRate, Channels: info.Channels, Bitrate: bitrateKbps * 1000})
 		if encErr != nil {
 			return errAudioConvert
 		}
