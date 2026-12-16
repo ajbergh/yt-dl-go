@@ -128,10 +128,6 @@ type webMTrackSource struct {
 	fatal  *muxAsyncError
 }
 
-type nonClosingWriteCloser struct{ *os.File }
-
-func (nonClosingWriteCloser) Close() error { return nil }
-
 func (s *webMTrackSource) close() {
 	if s == nil {
 		return

@@ -321,11 +321,6 @@ func parseMP4ColrBox(body []byte) *mkvColour {
 	}
 }
 
-func parseMP4SampleEntry(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry, error) {
-	entry, _, err := parseMP4SampleEntryWithColour(stsdBody, wantTrackType)
-	return entry, err
-}
-
 func parseMP4SampleEntryWithColour(stsdBody []byte, wantTrackType uint64) (webm.TrackEntry, *mkvColour, error) {
 	if len(stsdBody) < 8 {
 		return webm.TrackEntry{}, nil, errMux
