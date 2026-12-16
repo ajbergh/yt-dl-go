@@ -4,6 +4,16 @@ This file summarizes notable user-facing changes. Version **v0.1.0** was publicl
 
 ## [Unreleased]
 
+## [0.4.2] — 2026-12-15
+
+### Changed
+
+- Native video and audio downloads can refresh expired media URLs through YouTube's TV playback session and retry the transfer. Browser-assisted capture remains available when native delivery cannot complete.
+
+### Distribution
+
+- Build and test the macOS desktop app and installer for Apple Silicon. macOS 13.3 or later is required. The app is ad-hoc signed and the PKG installer is unsigned. Neither package is notarized, so Gatekeeper may block installation or first launch. Windows packages are unsigned.
+
 ## [0.4.1]
 
 ### Fixed

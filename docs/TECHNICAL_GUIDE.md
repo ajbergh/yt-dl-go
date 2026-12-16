@@ -72,8 +72,11 @@ For browser-assisted adaptive HD/4K delivery, install Chrome, Chromium, or
 Microsoft Edge. Discovery is automatic; advanced settings or `CHROME_PATH` can
 select an executable. The embedded desktop WebView does not replace that
 dependency. Temporary capture sessions do not import your normal browser's
-cookies or credentials. YouTube delivery changes can affect availability and
-completion.
+cookies or credentials. Native video and audio downloads can refresh expired
+media URLs through a YouTube TV playback session and retry the transfer. This
+does not use a signed-in account or browser cookies. Browser-assisted capture
+remains the fallback when native delivery cannot complete. YouTube delivery
+changes can affect availability and completion.
 
 ## Saved data, backups, and recovery
 
