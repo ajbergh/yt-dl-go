@@ -12,7 +12,7 @@ require (
 	github.com/kkdai/youtube/v2 v2.10.6
 	github.com/tphakala/go-m4a v0.9.0
 	github.com/tphakala/go-mp3 v0.5.0
-	github.com/wailsapp/wails/v2 v2.17.1
+	github.com/wailsapp/wails/v2 v2.17.2
 	github.com/yapingcat/gomedia v0.0.0-20240906162731-17feea57090c
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
