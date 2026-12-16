@@ -35,6 +35,7 @@ func writeTestGrant(t *testing.T, path mediaAuthFile, token string) mediaAuthFil
 	if err := os.WriteFile(string(path), data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	prepareTestPrivateFile(t, string(path))
 	return path
 }
 

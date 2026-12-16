@@ -44,6 +44,42 @@ func prepareTestDataDir(t testing.TB, path string) {
 	}
 }
 
+func prepareTestPrivateFile(t testing.TB, path string) {
+	t.Helper()
+	currentUser, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustees := []*windows.SID{
+		currentUser.User.Sid,
+		mustTestSID(t, "S-1-5-18"),
+		mustTestSID(t, "S-1-5-32-544"),
+	}
+	entries := make([]windows.EXPLICIT_ACCESS, 0, len(trustees))
+	for index, sid := range trustees {
+		trusteeType := windows.TRUSTEE_TYPE(windows.TRUSTEE_IS_GROUP)
+		if index == 0 {
+			trusteeType = windows.TRUSTEE_IS_USER
+		}
+		entries = append(entries, windows.EXPLICIT_ACCESS{
+			AccessPermissions: windows.ACCESS_MASK(windows.GENERIC_ALL),
+			AccessMode:        windows.GRANT_ACCESS,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  trusteeType,
+				TrusteeValue: windows.TrusteeValueFromSID(sid),
+			},
+		})
+	}
+	acl, err := windows.ACLFromEntries(entries, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, currentUser.User.Sid, nil, acl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func mustTestSID(t testing.TB, value string) *windows.SID {
 	t.Helper()
 	sid, err := windows.StringToSid(value)

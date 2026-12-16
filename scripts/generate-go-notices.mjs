@@ -9,7 +9,13 @@ const licensesRoot = path.join(serverRoot, "licenses");
 const goLicensesRoot = path.join(licensesRoot, "go");
 const reportPath = path.join(serverRoot, "GO_THIRD_PARTY_NOTICES.md");
 const csvPath = path.join(licensesRoot, "go-dependencies.csv");
-const ignoredPackages = ["youtube-downloader", "github.com/dop251/goja/ftoa"];
+const ignoredPackages = [
+  "youtube-downloader",
+  "github.com/dop251/goja/ftoa",
+  // go-licenses cannot resolve module metadata through this local replacement.
+  // Keep its tracked upstream MIT license in the generated report below.
+  "github.com/kkdai/youtube/v2",
+];
 const cacheDirectory = mkdtempSync(path.join(repoRoot, ".go-licenses-cache-"));
 const outputsDirectory = mkdtempSync(path.join(repoRoot, ".go-licenses-output-"));
 process.on("exit", () => {
@@ -72,7 +78,6 @@ function parseCsvLine(line) {
   return fields;
 }
 
-const ignoreArgs = ignoredPackages.flatMap(value => ["--ignore", value]);
 const targets = [
   ["linux", "amd64"],
   ["windows", "amd64"],
@@ -82,6 +87,10 @@ const rowByPackage = new Map();
 const savedFiles = new Map();
 for (const [goos, goarch] of targets) {
   const target = { GOOS: goos, GOARCH: goarch, CGO_ENABLED: "0" };
+  const standardLibraryPackages = run("go", ["list", "std"], {}, target)
+    .trim().split(/\r?\n/).filter(Boolean);
+  const ignoreArgs = [...ignoredPackages, ...standardLibraryPackages]
+    .flatMap(value => ["--ignore", value]);
   run("go-licenses", ["check", "./...", "--disallowed_types=forbidden,unknown", ...ignoreArgs], {
     stdio: ["ignore", "ignore", "inherit"],
   }, target);
@@ -102,6 +111,11 @@ for (const [goos, goarch] of targets) {
     if (!previous) savedFiles.set(relativePath, contents);
   }
 }
+rowByPackage.set("github.com/kkdai/youtube/v2", ["github.com/kkdai/youtube/v2", "https://pkg.go.dev/github.com/kkdai/youtube/v2@v2.10.6", "MIT"]);
+savedFiles.set(
+  path.join("github.com", "kkdai", "youtube", "v2", "LICENSE"),
+  readFileSync(path.join(serverRoot, "third_party", "youtube", "LICENSE")),
+);
 const rows = [...rowByPackage.values()];
 if (rows.length === 0) throw new Error("go-licenses returned no dependency report");
 if (rows.some(row => !row[0] || !row[2] || /\bunknown\b/i.test(row[2]))) {

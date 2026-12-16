@@ -8,9 +8,9 @@ on:
 
 env:
   GO_VERSION: '1.26'
-  # Pinned to match the local toolchain (golangci-lint 2.12.2) so the git
+  # Pinned to match the local toolchain (golangci-lint 2.15.0) so the git
   # hooks, `task lint`, and CI all run the identical linter version.
-  GOLANGCI_LINT_VERSION: 'v2.12.2'
+  GOLANGCI_LINT_VERSION: 'v2.15.0'
   # The differential and PSNR gates are only meaningful against FFmpeg built
   # from this exact commit. A distro ffmpeg predates the NMR coder this port
   # targets and is not a valid oracle. Keep in sync with PROVENANCE.md.
@@ -248,12 +248,21 @@ jobs:
       # asserting bit-identical output and never-panic.
       - name: Fuzz SIMD trellis differential
         run: scripts/fuzz-smoke.sh FuzzNMRTrellisStep ./internal/coder/ 20
+      # The SIMD NMR node cost (default build) against the scalar loop it must match.
+      - name: Fuzz SIMD NMR node cost differential
+        run: scripts/fuzz-smoke.sh FuzzNMRNodeCostEquiv ./internal/coder/ 20
+      # The SIMD high-pass filter (default build) against the scalar filter it must match.
+      - name: Fuzz SIMD high-pass filter differential
+        run: scripts/fuzz-smoke.sh FuzzHpFilterEquiv ./internal/psy/ 20
       # The SIMD AbsPow34 kernel (default build) against the scalar reference it must match.
       - name: Fuzz SIMD AbsPow34 differential
         run: scripts/fuzz-smoke.sh FuzzAbsPow34Equiv ./internal/dsp/ 20
       # The SIMD QuantizeBands kernel (default build) against the scalar reference it must match.
       - name: Fuzz SIMD QuantizeBands differential
         run: scripts/fuzz-smoke.sh FuzzQuantizeBandsEquiv ./internal/dsp/ 20
+      # The SIMD band-cost kernel (default build) against the scalar loop it must match.
+      - name: Fuzz SIMD band cost differential
+        run: scripts/fuzz-smoke.sh FuzzBandCostEquiv ./internal/coder/ 20
 
   # The differential/PSNR gates are the only check that can tell a correct
   # encoder from a plausible-but-wrong one; PSNR alone cannot see a misported
@@ -348,9 +357,9 @@ jobs:
         # a skip. Without it this job could silently degrade to the very bug it
         # closes. -count=1 because setup-go restores the Go test cache, and a
         # cached ok would otherwise satisfy the gate without running it. The
-        # default run gates the SIMD trellis and AbsPow34 kernels byte-identical
-        # against the oracle (not merely transitively through the scalar), on
-        # the AVX2 path this runner provides, so the SIMD build cannot drift.
+        # default run gates every SIMD kernel byte-identical against the oracle
+        # (not merely transitively through the scalar), on the AVX2 path this
+        # runner provides, so the SIMD build cannot drift.
         # The noasm run gates the pure-Go scalar path against the same oracle.
         run: |
           GOAAC_FFMPEG="$HOME/ffmpeg-oracle/ffmpeg" \
