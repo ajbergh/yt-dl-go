@@ -636,12 +636,12 @@ func TestManifestBoundedLookaheadByteRangeEncryptedAndFixedDASH(t *testing.T) {
 
 func TestSingleVideoJobReleasesJobSlotDuringConversion(t *testing.T) {
 	s := &server{
-		settings:        AppSettings{MaxConcurrentDownloads: 1},
-		scheduleChanged: make(chan struct{}),
-		convertSlots:    1,
-		activeDownloads: 1,
+		settings:           AppSettings{MaxConcurrentDownloads: 1},
+		scheduleChanged:    make(chan struct{}),
+		convertSlots:       1,
+		activeDownloads:    1,
 		activeDownloadJobs: 1,
-		activeItems:     1,
+		activeItems:        1,
 	}
 	j := &jobState{
 		Job:          Job{ID: "vid-1", Kind: "video", Status: "downloading"},
@@ -1608,5 +1608,3 @@ func TestRound3NativeLiveProgressDecoupledFromCheckpoints(t *testing.T) {
 		t.Fatalf("liveProgress got=(%d, %v) liveCalls=%d lastLive=%d", got, err, liveCalls.Load(), lastLive.Load())
 	}
 }
-
-

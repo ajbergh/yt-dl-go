@@ -54,30 +54,30 @@ type sabrCapture struct {
 	doneOnce           sync.Once
 	handlers           sync.WaitGroup
 
-	formatVerified    bool
-	formatDigest      [sha256.Size]byte
-	acceptSelected    bool
-	initWritten       bool
-	initDigest        [sha256.Size]byte
-	active            map[uint64][]*sabrSegment
-	ready             map[uint64]*sabrCompletedSegment
-	readyBytes        int64
-	written           map[uint64][sha256.Size]byte
-	nextSequence      uint64
-	sequenceSet       bool
-	endSegment        uint64
-	cumulativeMs      int64
-	totalWritten      int64
-	complete          bool
-	trace             bool
+	formatVerified       bool
+	formatDigest         [sha256.Size]byte
+	acceptSelected       bool
+	initWritten          bool
+	initDigest           [sha256.Size]byte
+	active               map[uint64][]*sabrSegment
+	ready                map[uint64]*sabrCompletedSegment
+	readyBytes           int64
+	written              map[uint64][sha256.Size]byte
+	nextSequence         uint64
+	sequenceSet          bool
+	endSegment           uint64
+	cumulativeMs         int64
+	totalWritten         int64
+	complete             bool
+	trace                bool
 	savedSegments        []sabrSavedSegment
 	checkpointedSegments int
 	checkpointedBytes    int64
 	saveCheckpoint       func(sabrCheckpoint) error
 	restored             bool
-	repairPending     bool
-	repairThrough     uint64
-	sawRequestedMedia bool
+	repairPending        bool
+	repairThrough        uint64
+	sawRequestedMedia    bool
 }
 
 // A quality switch can start midway through a track, and a completed SABR

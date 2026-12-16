@@ -120,7 +120,7 @@ func TestNativeForbiddenRecovery(t *testing.T) {
 				}
 				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", first, last, total))
 				w.WriteHeader(206)
-				_, _ = w.Write(payload[first:last+1])
+				_, _ = w.Write(payload[first : last+1])
 			}))
 			defer fixture.Close()
 			format := youtube.Format{ItagNo: 137, URL: fixture.URL, MimeType: "video/mp4", ContentLength: total}
