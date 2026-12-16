@@ -102,10 +102,13 @@ cover each OS family and the architectures intended for publication.
 
 ## 4. Signing and publication
 
-- [ ] Configure the protected `macos-signing` environment and credentials before
-      pushing a stable tag. Verify Developer ID signatures and stapled notarization
-      in CI for the extracted app and final PKG. Check Windows signing status.
-- [ ] Hash and attest final bytes after signing; do not reuse pre-signing hashes.
+- [ ] For stable tags that require macOS signing, configure the protected
+      `macos-signing` environment and credentials before pushing the tag. Verify
+      Developer ID signatures and stapled notarization in CI for the extracted app
+      and final PKG. For the approved v0.4.2 exception, verify and disclose that the
+      app is ad-hoc signed and the PKG is unsigned and not notarized. Check Windows
+      signing status.
+- [ ] Hash and attest final bytes after any signing; do not reuse pre-signing hashes.
 - [ ] Preserve a trusted prior build and a compatible complete data backup for rollback.
 - [ ] Push the approved new stable tag only after source/version review. The tag
       workflow creates a draft, not a published release.

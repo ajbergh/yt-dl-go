@@ -12,7 +12,7 @@ This file summarizes notable user-facing changes. Version **v0.1.0** was publicl
 
 ### Distribution
 
-- Build and test the macOS desktop app and installer for Apple Silicon. macOS 13.3 or later is required. Stable macOS packages are signed with Apple Developer ID and notarized. Windows packages are unsigned.
+- Build and test the macOS desktop app and installer for Apple Silicon. macOS 13.3 or later is required. For v0.4.2, the app is ad-hoc signed, the PKG is unsigned, and neither package is notarized; Gatekeeper may block installation or first launch. Windows packages are unsigned.
 
 ## [0.4.1]
 

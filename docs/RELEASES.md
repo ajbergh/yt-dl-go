@@ -108,15 +108,17 @@ The standalone executable, packaged application executable, and setup EXE should
 ### macOS
 
 Stable tag builds require Apple Developer ID signing and notarization for both
-macOS desktop packages. The protected Wails path signs the `.app` with Developer ID
+macOS desktop packages, except for explicitly documented version-specific releases.
+The protected Wails path signs the `.app` with Developer ID
 Application and staples the notarization ticket before archiving. The final PKG
 uses a separate Developer ID Installer identity and is notarized and stapled
 before hashing and attestation. CI assesses the extracted app and final PKG with
 Gatekeeper tools before assembling the release draft. Ordinary validation builds
 use an ad-hoc app signature. See [protected signing setup](DESKTOP.md#protected-macos-signing).
 
-Version v0.4.1 has a one-time exception. Its macOS app is ad-hoc signed and the
-PKG is unsigned, with no notarization for either package.
+Version v0.4.1 was released with an ad-hoc signed app and an unsigned PKG, with no
+notarization for either package. Version v0.4.2 has the same maintainer-approved
+exception: the app is ad-hoc signed, the PKG is unsigned, and neither is notarized.
 
 ### Linux
 
@@ -137,7 +139,7 @@ Before changing a generated draft to a normal published release:
 3. run the packaged executable with `--version` and confirm version, commit, and build timestamp;
 4. verify every package checksum and `SHA256SUMS.txt`;
 5. verify GitHub/Sigstore provenance;
-6. require macOS signing and notarization for stable tag builds, and record Windows signing status;
+6. verify macOS signing and notarization, or record an approved exception and disclose the unsigned status; record Windows signing status;
 7. rebuild/repackage/re-attest whenever signing changes artifact bytes;
 8. install and smoke-test the final packages on the target operating systems;
 9. review generated release notes and asset names;

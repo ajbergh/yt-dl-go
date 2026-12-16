@@ -71,8 +71,10 @@ installers available:
 Every download has a SHA-256 checksum. Verify files with the
 [checksum manifest](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/SHA256SUMS.txt),
 and read the [release notes](https://github.com/ajbergh/yt-dl-go/releases/tag/v0.4.2)
-for verification instructions, platform support, and signing status. Stable macOS
-desktop tag builds require Developer ID signing and notarization.
+for verification instructions, platform support, and signing status. The v0.4.2
+macOS app is ad-hoc signed; its PKG is unsigned, and neither is notarized. Gatekeeper
+may block installation or first launch. Other stable macOS tag builds require
+Developer ID signing and notarization.
 
 The release page also includes the browser/server edition and source archives.
 

@@ -170,8 +170,9 @@ a protected GitHub environment named `macos-signing` with these secrets:
 - `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`: notarization credentials.
 
 Configure the environment's approval and tag restrictions before pushing a stable
-tag. The job requires signing credentials to assemble a stable release draft.
-PRs and dry runs use an ad-hoc app signature. The signing script imports
+tag that requires signing. Version v0.4.2 is an approved unsigned exception and does
+not require this environment. Stable builds otherwise require signing credentials
+to assemble a release draft. PRs and dry runs use an ad-hoc app signature. The signing script imports
 the identity into a temporary keychain, signs with hardened runtime and a
 timestamp, submits to Apple's notary service, staples and validates the ticket,
 and checks Gatekeeper acceptance. Packaging, checksums and provenance happen
