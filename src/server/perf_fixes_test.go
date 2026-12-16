@@ -47,9 +47,9 @@ func TestNewServerInitializesRangeHTTPClient(t *testing.T) {
 
 func TestDownloadNativeRangeWindowsFallsBackOn200OKMultiChunk(t *testing.T) {
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 64*1024) // 1 MiB (> audio chunk size of 256 KiB)
-	var requests int
+	var requests atomic.Int32
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
+		requests.Add(1)
 		// Intentionally ignore Range header and return full 200 OK body.
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(payload)

@@ -91,6 +91,7 @@ func TestConversionQueueHonorsCancellation(t *testing.T) {
 }
 
 func TestMP3PlaylistCompletesWithSingleConversionSlot(t *testing.T) {
+	t.Setenv("CONVERT_SLOTS", "1")
 	data, err := os.ReadFile("testdata/audio/silence.m4a")
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +106,6 @@ func TestMP3PlaylistCompletesWithSingleConversionSlot(t *testing.T) {
 		return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 	}
 	s := testServer(t, fake, nil)
-	s.convertSlots = 1
 	body := `{"url":"` + testPlaylist + `","quality":"best","mediaType":"audio","audioFormat":"mp3","audioBitrate":"192k","rightsConfirmed":true}`
 	response := request(s, "POST", "/api/jobs", body, nil)
 	var created Job
