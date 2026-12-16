@@ -14,7 +14,7 @@ From a single clip to a full playlist, take control of quality, format, and ever
 step of your queue. Then watch, listen, and find your favorites in a Vault that
 keeps your media close at hand.
 
-**[Download v0.4.0](#get-the-app)** · **[See what's new](https://github.com/ajbergh/yt-dl-go/releases/tag/v0.4.0)** · **[Get started](#from-link-to-library)**
+**[Download v0.4.2](#get-the-app)** · **[See what's new](https://github.com/ajbergh/yt-dl-go/releases/tag/v0.4.2)** · **[Get started](#from-link-to-library)**
 
 ## Built for your collection
 
@@ -52,25 +52,25 @@ available for offline playback.
 ## Get the app
 
 Choose **AMD64** for Intel/AMD computers or **ARM64** for Windows on ARM and Apple
-Silicon. Download **v0.4.0** directly below, with both portable packages and
+Silicon. Download **v0.4.2** directly below, with both portable packages and
 installers available:
 
 | Platform | Portable package | Installer |
 | --- | --- | --- |
-| Windows 10/11 — AMD64 | [EXE](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-windows-amd64.exe) and [ZIP with notices](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-windows-amd64.zip) | [Setup EXE](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-windows-amd64-setup.exe) |
-| Windows 10/11 — ARM64 | [EXE](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-windows-arm64.exe) and [ZIP with notices](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-windows-arm64.zip) | [Setup EXE](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-windows-arm64-setup.exe) |
-| macOS — Intel (AMD64) | [App archive (.tar.gz)](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-darwin-amd64.tar.gz), containing `YouTube Vault.app` | [PKG](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-darwin-amd64.pkg) |
-| macOS — Apple Silicon (ARM64) | [App archive (.tar.gz)](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-darwin-arm64.tar.gz), containing `YouTube Vault.app` | [PKG](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-darwin-arm64.pkg) |
-| Linux — AMD64 | [Portable archive (.tar.gz)](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-linux-amd64.tar.gz) | [DEB](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-linux-amd64.deb) |
-| Linux — ARM64 | [Portable archive (.tar.gz)](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-linux-arm64.tar.gz) | [DEB](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/youtube-vault-linux-arm64.deb) |
+| Windows 10/11 — AMD64 | [EXE](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-windows-amd64.exe) and [ZIP with notices](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-windows-amd64.zip) | [Setup EXE](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-windows-amd64-setup.exe) |
+| Windows 10/11 — ARM64 | [EXE](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-windows-arm64.exe) and [ZIP with notices](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-windows-arm64.zip) | [Setup EXE](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-windows-arm64-setup.exe) |
+| macOS — Intel (AMD64) | [App archive (.tar.gz)](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-darwin-amd64.tar.gz), containing `YouTube Vault.app` | [PKG](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-darwin-amd64.pkg) |
+| macOS — Apple Silicon (ARM64) | [App archive (.tar.gz)](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-darwin-arm64.tar.gz), containing `YouTube Vault.app` | [PKG](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-darwin-arm64.pkg) |
+| Linux — AMD64 | [Portable archive (.tar.gz)](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-linux-amd64.tar.gz) | [DEB](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-linux-amd64.deb) |
+| Linux — ARM64 | [Portable archive (.tar.gz)](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-linux-arm64.tar.gz) | [DEB](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/youtube-vault-linux-arm64.deb) |
 
 - **Windows:** choose Setup for an installer with shortcuts and an uninstaller, or use the portable EXE. Keep the companion ZIP with its notices when sharing the portable app. Setup installs the required WebView2 runtime when missing and needs internet access for that step.
 - **macOS:** new desktop builds require macOS 13.3 or later. Use the PKG to install into Applications, or extract the app archive and open YouTube Vault.
 - **Linux:** use the DEB on supported Debian/Ubuntu systems, or choose the portable archive. See the [installation and runtime requirements](docs/DESKTOP.md) for compatible system libraries.
 
 Every download has a SHA-256 checksum. Verify files with the
-[checksum manifest](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.0/SHA256SUMS.txt),
-and read the [release notes](https://github.com/ajbergh/yt-dl-go/releases/tag/v0.4.0)
+[checksum manifest](https://github.com/ajbergh/yt-dl-go/releases/download/v0.4.2/SHA256SUMS.txt),
+and read the [release notes](https://github.com/ajbergh/yt-dl-go/releases/tag/v0.4.2)
 for verification instructions, platform support, and signing status. Stable macOS
 desktop tag builds require Developer ID signing and notarization.
 
@@ -113,7 +113,7 @@ bypasses, and live-stream recording are unsupported.
 
 - [Architecture, source builds, and troubleshooting](docs/TECHNICAL_GUIDE.md)
 - [Desktop installation and platform requirements](docs/DESKTOP.md)
-- [What's new](CHANGELOG.md) and [release notes](https://github.com/ajbergh/yt-dl-go/releases/tag/v0.4.0)
+- [What's new](CHANGELOG.md) and [release notes](https://github.com/ajbergh/yt-dl-go/releases/tag/v0.4.2)
 - [Contributing](CONTRIBUTING.md), [security](SECURITY.md), and [roadmap](roadmap.md)
 
 ## License
