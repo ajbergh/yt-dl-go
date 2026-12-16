@@ -8,6 +8,8 @@ type DesktopBridge = {
   Connection(): Promise<ServiceConnection>;
   Save(path: string): Promise<boolean>;
   Confirm(title: string, message: string): Promise<boolean>;
+  EnableCloseGuard(): Promise<void>;
+  CloseWindow(): Promise<void>;
   UIReady?(): Promise<void>;
   UIStage?(stage: string): Promise<void>; // Available only in the e2e-tagged native smoke build.
 };
@@ -15,6 +17,7 @@ type DesktopBridge = {
 declare global {
   interface Window {
     go?: { main?: { DesktopApp?: DesktopBridge } };
+    runtime?: { EventsOn(event: string, callback: () => void): () => void };
   }
 }
 

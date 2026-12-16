@@ -23,6 +23,8 @@ import { ContextMenuArea, type ContextMenuItem } from "../components/context-men
 type QueueJobAction = "pause" | "resume" | "cancel" | "retry" | "remove" | "forget-history";
 
 type QueuePageProps = {
+  downloadFormOpen: boolean;
+  setDownloadFormOpen: Dispatch<SetStateAction<boolean>>;
   url: string;
   setUrl: Dispatch<SetStateAction<string>>;
   batchMode: boolean;
@@ -55,6 +57,8 @@ type QueuePageProps = {
   totalCurrentSpeed: number;
   completedQueueCount: number;
   queuedCount: number;
+  pausedCount: number;
+  failedCount: number;
   jobs: DownloadJob[];
   batchAction: (action: "pause" | "resume") => void | Promise<void>;
   clearCompleted: () => void;
@@ -77,11 +81,12 @@ type QueuePageProps = {
 };
 
 export function QueuePage({
+  downloadFormOpen, setDownloadFormOpen,
   url, setUrl, batchMode, setBatchMode, drafts, setDrafts, serviceReady, inspecting, inspectLinks,
   formError, setFormError, mp3Supported, settings, applyMediaTypeToAll, applyQualityToAll, applyVideoStrategyToAll, applyAudioFormatToAll,
   applyAudioBitrateToAll, applyCategoryToAll, updatePlaylistSelection, togglePlaylistEntry,
   rightsConfirmed, setRightsConfirmed, startPaused, setStartPaused, submitting, addDownloads, visibleQueueRows, activeCount,
-  totalCurrentSpeed, completedQueueCount, queuedCount, jobs, batchAction, clearCompleted,
+  totalCurrentSpeed, completedQueueCount, queuedCount, pausedCount, failedCount, jobs, batchAction, clearCompleted,
   queuedJobsOrdered, reorderQueuedJobs, reorderPlaylistItems, busyAction, downloadNext: downloadNextInput, queueFilter,
   setQueueFilter, search, setSearch, filteredQueue, retryPlaylistItem: retryPlaylistItemInput, retryAllFailedItems: retryAllFailedItemsInput, updateJobConfiguration: updateJobConfigurationInput,
   bulkJobAction, saveFile: saveFileInput, jobAction: jobActionInput,
@@ -135,13 +140,18 @@ export function QueuePage({
 
   return (
 <>
-            <section id="new-download" className={`${panel} scroll-mt-24 overflow-hidden`} aria-labelledby="new-download-heading">
+            <section id="new-download" className={`${panel} scroll-mt-48 overflow-hidden sm:scroll-mt-36 md:scroll-mt-24`} aria-labelledby="new-download-heading">
+              <div className="flex items-center justify-between gap-3 px-5 pt-4 sm:px-7">
+                <h2 id="new-download-heading" className="text-xl font-bold tracking-tight">New download</h2>
+                <button type="button" className={button} aria-expanded={downloadFormOpen} aria-controls="new-download-form"
+                  onClick={() => setDownloadFormOpen(open => !open)}>{downloadFormOpen ? "Hide form" : "Show form"}</button>
+              </div>
+              <div id="new-download-form" hidden={!downloadFormOpen}>
               <div className="grid md:grid-cols-[4.5rem_1fr]">
                 <div className="hidden items-start justify-center bg-rose-600 py-8 text-white md:flex"><DownloadCloud className="size-6" aria-hidden="true" /></div>
                 <form onSubmit={addDownloads} className="min-w-0 p-5 sm:p-7">
                   <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
                     <div>
-                      <h2 id="new-download-heading" className="text-2xl font-bold tracking-tight">New download</h2>
                       <p className="mt-1 text-xs text-neutral-400">Choose a video or playlist, then pick the quality and format.</p>
                     </div>
                     <div className="flex items-center rounded-lg border border-neutral-800 bg-neutral-950 p-1 text-xs">
@@ -307,6 +317,7 @@ export function QueuePage({
                   </div>}
                 </form>
               </div>
+              </div>
             </section>
 
             <ContextMenuArea label="Queue" items={[
@@ -316,7 +327,7 @@ export function QueuePage({
               { label: "Clear queue filters", disabled: !search && queueFilter === "all", action: () => { setSearch(""); setQueueFilter("all"); } },
             ]}><section aria-labelledby="queue-heading" className="space-y-3" tabIndex={0}>
               <div className="flex flex-wrap items-end justify-between gap-3">
-                 <div><h2 id="queue-heading" className="text-xl font-bold">Downloads <span className="ml-1 text-sm font-medium text-neutral-400">({visibleQueueRows.length})</span></h2><p className="mt-1 text-xs text-neutral-400">{activeCount} / {settings.maxConcurrentDownloads} active · {formatBytes(totalCurrentSpeed)}/s combined</p></div>
+                 <div><h2 id="queue-heading" tabIndex={-1} className="text-xl font-bold">Downloads <span className="ml-1 text-sm font-medium text-neutral-400">({visibleQueueRows.length})</span></h2><p className="mt-1 text-xs text-neutral-400">{activeCount} / {settings.maxConcurrentDownloads} active · {formatBytes(totalCurrentSpeed)}/s combined</p></div>
                 <div className="flex flex-wrap gap-2">
                   <button type="button" className={button} onClick={() => void batchAction("pause")} disabled={!serviceReady || !jobs.some(job => job.status === "queued" || job.status === "downloading" || job.status === "processing")}><Pause className="size-3.5" aria-hidden="true" />Pause all</button>
                   <button type="button" className={button} onClick={() => void batchAction("resume")} disabled={!serviceReady || !jobs.some(job => job.status === "paused")}><Play className="size-3.5" aria-hidden="true" />Resume all</button>
@@ -338,7 +349,7 @@ export function QueuePage({
                 <div className="flex items-center gap-4 font-mono text-xs"><span className="text-emerald-300">{formatBytes(totalCurrentSpeed)}/s</span><span className="text-neutral-400">Up to {settings.maxConcurrentDownloads} at once</span></div>
               </div>
 
-              {queuedJobsOrdered.length > 0 && <div className={`${panel} space-y-3 p-3`}>
+              {queuedJobsOrdered.length > 0 && (queueFilter === "all" || queueFilter === "queued") && !search.trim() && <div className={`${panel} space-y-3 p-3`}>
                 <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="text-xs font-bold uppercase tracking-wider text-neutral-300">Queued work order</p><p className="mt-1 text-xs text-neutral-400">Drag queued jobs or playlist items. Active downloads stay in place.</p></div><span className="rounded-full bg-neutral-800 px-2 py-1 text-xs text-neutral-300">{queuedCount} queued download{queuedCount === 1 ? "" : "s"}</span></div>
                 <DndContext sensors={queueSensors} collisionDetection={closestCenter} onDragEnd={event => void reorderQueuedJobs(event)}>
                   <SortableContext items={queuedJobsOrdered.map(job => `job:${job.id}`)} strategy={verticalListSortingStrategy}>
@@ -365,8 +376,8 @@ export function QueuePage({
 
               <div className={`${panel} flex flex-wrap items-center justify-between gap-3 p-3`}>
                 <div className="grid w-full grid-cols-2 gap-1 rounded-lg border border-neutral-800 bg-neutral-950 p-1 min-[480px]:flex min-[480px]:w-auto">
-                  {(["all", "active", "queued", "completed"] as const).map(value => {
-                    const count = value === "all" ? visibleQueueRows.length : value === "active" ? activeCount : value === "queued" ? queuedCount : completedQueueCount;
+                  {(["all", "active", "queued", "paused", "failed", "completed"] as const).map(value => {
+                    const count = value === "all" ? visibleQueueRows.length : value === "active" ? activeCount : value === "queued" ? queuedCount : value === "paused" ? pausedCount : value === "failed" ? failedCount : completedQueueCount;
                     return <button key={value} type="button" aria-pressed={queueFilter === value} onClick={() => setQueueFilter(value)} className={`rounded-md px-2.5 py-1.5 text-xs font-semibold capitalize ${queueFilter === value ? "bg-neutral-800 text-white" : "text-neutral-400 hover:text-neutral-200"}`}>{value} ({count})</button>;
                   })}
                 </div>
@@ -375,8 +386,11 @@ export function QueuePage({
 
               {filteredQueue.length === 0 ? <div className={`${panel} px-5 py-12 text-center`}>
                 <div className="mx-auto mb-3 grid size-12 place-items-center rounded-2xl bg-neutral-800 text-neutral-400"><Layers className="size-5" aria-hidden="true" /></div>
-                <h3 className="text-sm font-semibold text-neutral-200">{jobs.length === 0 ? "No downloads yet" : visibleQueueRows.length === 0 ? "Queue is clear" : "No videos match this filter"}</h3>
-                <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-neutral-400">{visibleQueueRows.length === 0 && jobs.length > 0 ? "Cleared downloads remain in your vault. Add another link to start a download." : serviceReady ? "Add a link to start downloading. Progress will appear here." : "Your saved history is loading. Downloads will be available shortly."}</p>
+                <h3 className="text-sm font-semibold text-neutral-200">{search || queueFilter !== "all" ? "No downloads match these filters" : jobs.length === 0 ? "No downloads yet" : "Queue is clear"}</h3>
+                {search || queueFilter !== "all" ? <>
+                  <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-neutral-400">Try another search or clear the filters.</p>
+                  <button type="button" className={button + " mt-4"} onClick={() => { setSearch(""); setQueueFilter("all"); }}>Clear queue filters</button>
+                </> : <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-neutral-400">{visibleQueueRows.length === 0 && jobs.length > 0 ? "Cleared downloads remain in your vault. Add another link to start a download." : serviceReady ? "Add a link to start downloading. Progress will appear here." : "Your saved history is loading. Downloads will be available shortly."}</p>}
               </div> : <div className="space-y-2.5">
                 {filteredQueue.map(({ job, item }) => {
                   const firstVisible = firstVisibleItems.get(job.id) === item.index;
@@ -430,7 +444,7 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ job, item, firstVisibl
                         {batchControls && job.status === "paused" && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "resume")} aria-label={`Resume playlist ${job.title}`}><Play className="size-3.5" aria-hidden="true" /><span>Resume batch</span></button>}
                         {batchControls && (isActive(job) || job.status === "paused" || job.status === "queued") && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "cancel")} aria-label={`Cancel playlist ${job.title}`}><X className="size-3.5" aria-hidden="true" /></button>}
                         {item.status === "completed" && (item.fileIds?.length ?? 0) > 1 ? <button type="button" className={button} disabled={busyAction === `${job.id}:${item.fileIds?.join(",")}`} onClick={() => void saveFile(job, item.fileIds)} aria-label={`Save chapter files for ${item.title}`}><ArrowDownToLine className="size-3.5" aria-hidden="true" /><span>Save chapters</span></button> : item.status === "completed" && item.fileId && <button type="button" className={button} disabled={busyAction === `${job.id}:${item.fileId}`} onClick={() => void saveFile(job, item.fileId)} aria-label={`Save ${item.title}`}><ArrowDownToLine className="size-3.5" aria-hidden="true" /><span>Save</span></button>}
-                        {job.kind === "video" && (job.status === "failed" || job.status === "cancelled") && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "retry")} aria-label={`Retry ${item.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /></button>}
+                        {job.kind === "video" && (job.status === "failed" || job.status === "cancelled") && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "retry")} aria-label={`Retry ${item.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /><span>Retry</span></button>}
                         {batchControls && (job.status === "failed" || job.status === "partial" || job.status === "cancelled") && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "retry")} aria-label={`Retry playlist ${job.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /><span>Retry batch</span></button>}
                         {job.kind === "playlist" && (job.status === "partial" || job.status === "failed" || job.status === "cancelled") && (item.status === "failed" || item.status === "cancelled") && <button type="button" className={button} disabled={busyAction === `${job.id}:retry-item:${item.index}` || item.retryRequested === true} onClick={() => void retryPlaylistItem(job, item)} aria-label={`Retry item ${item.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /><span>{item.retryRequested ? "Retry queued" : "Retry item"}</span></button>}
                         {batchControls && job.kind === "playlist" && ["partial", "failed", "cancelled"].includes(job.status) && (job.items ?? []).some(value => value.status === "failed" || value.status === "cancelled") && <button type="button" className={button} disabled={busyAction === `${job.id}:retry-failed`} onClick={() => void retryAllFailedItems(job)} aria-label={`Retry all failed items in ${job.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /><span>Retry failed</span></button>}
@@ -441,6 +455,7 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ job, item, firstVisibl
                     </div>
                     {firstVisible && editingJobID === job.id && <JobConfigurationEditor key={job.id} job={job} categories={settings.userCategories} busy={busyAction === `${job.id}:configuration`} onSave={patch => void updateJobConfiguration(job, patch)} />}
                     {itemError && item.status === "failed" && <p className="mt-3 flex items-start gap-1.5 text-xs text-red-300"><AlertCircle className="mt-0.5 size-3 shrink-0" aria-hidden="true" />{userFacingMessage(itemError)}</p>}
+                    {job.kind === "playlist" && item.status === "failed" && !["partial", "failed", "cancelled"].includes(job.status) && <p className="mt-2 text-xs text-neutral-400">Retry is available after this batch stops.</p>}
                     {jobNote && firstVisible && <p className="mt-3 text-xs leading-relaxed text-amber-300/80">{userFacingMessage(jobNote)}</p>}
                   </article></ContextMenuArea>;
 }, (previous, next) => previous.rowVersion === next.rowVersion);

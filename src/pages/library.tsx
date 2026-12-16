@@ -17,7 +17,7 @@ import { addCollection, collectionNameIsAvailable, removeCollection, renameColle
 import { useLibraryOrganization } from "../hooks/use-library-organization";
 import { chooseMediaKeys, setCollectionBatch } from "../lib/library-selection";
 import {
-  LibraryThumbnail, button, dateLabel, durationLabel, field, formatBytes,
+  LibraryThumbnail, button, dateLabel, durationLabel, field, formatBytes, panel, primaryButton,
   statusClass, statusLabels, type LibraryFilter,
 } from "../components/downloader/view-model";
 
@@ -29,6 +29,7 @@ type LibraryStats = {
 };
 type LibraryJobAction = "retry" | "delete-all" | "remove-library-item" | "delete-library-file";
 type LibraryPageProps = {
+  onAddLinks: () => void;
   serviceReady: boolean;
   libraryJobs: DownloadJob[];
   visibleLibraryJobs: DownloadJob[];
@@ -109,7 +110,7 @@ function stoppedJob(job: DownloadJob): boolean {
 }
 
 export function LibraryPage({
-  serviceReady, libraryJobs, visibleLibraryJobs, libraryTotalJobs, libraryTotalFiles, view, onViewChange, librarySearch, setLibrarySearch,
+  onAddLinks, serviceReady, libraryJobs, visibleLibraryJobs, libraryTotalJobs, libraryTotalFiles, view, onViewChange, librarySearch, setLibrarySearch,
   libraryFilter, setLibraryFilter, libraryCategory, setLibraryCategory,
   libraryChannel, setLibraryChannel, libraryCategories, libraryChannels,
   libraryLayout, setLibraryLayout, libraryStats, mediaCounts: counts, onOrganizationSaved, hasMoreLibrary, loadingLibraryMore,
@@ -530,7 +531,7 @@ export function LibraryPage({
               </label>
               <button type="button" onClick={() => setShowFilters(value => !value)} aria-expanded={showFilters}
                 className={button + (showFilters ? " border-rose-500/60" : "")}>
-                <SlidersHorizontal className="size-4" aria-hidden="true" /> Filters
+                <SlidersHorizontal className="size-4" aria-hidden="true" /> Filters{(libraryCategory !== "all" || libraryChannel !== "all") ? ` (${Number(libraryCategory !== "all") + Number(libraryChannel !== "all")})` : ""}
               </button>
               <div role="group" aria-label="Vault view" className="flex rounded-lg border border-neutral-700 bg-neutral-950 p-1">
                 <button type="button" aria-label="Grid" aria-pressed={libraryLayout === "grid"} onClick={() => setLibraryLayout("grid")}
@@ -545,23 +546,6 @@ export function LibraryPage({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {(["all", "video", "audio"] as const).map(value => (
-                <button type="button" key={value} onClick={() => navigate(value)} aria-pressed={libraryFilter === value && section === "all"}
-                  className={"min-h-11 rounded-full border px-3 py-1.5 text-xs font-semibold capitalize transition-colors " +
-                    (libraryFilter === value && section === "all" ? "border-rose-600 bg-rose-600/20 text-rose-100" : "border-neutral-700 text-neutral-400 hover:text-white")}>
-                  {value === "all" ? "All media" : value}
-                </button>
-              ))}
-              <button type="button" aria-pressed={section === "playlists"} onClick={() => browsePlaylist("")}
-                className={"flex items-center gap-1.5 min-h-11 rounded-full border px-3 py-1.5 text-xs font-semibold " +
-                  (section === "playlists" ? "border-rose-600 bg-rose-600/20 text-rose-100" : "border-neutral-700 text-neutral-400")}>
-                <Layers className="size-3" /> Playlists
-              </button>
-              <button type="button" aria-pressed={section === "favorites"} onClick={() => navigate("all", "favorites")}
-                className={"flex items-center gap-1.5 min-h-11 rounded-full border px-3 py-1.5 text-xs font-semibold " +
-                  (section === "favorites" ? "border-rose-600 bg-rose-600/20 text-rose-100" : "border-neutral-700 text-neutral-400")}>
-                <Heart className="size-3" /> Favorites
-              </button>
               <label className="ml-auto flex items-center gap-2 text-xs text-neutral-400">
                 <ArrowDownAZ className="size-4" aria-hidden="true" />
                 <span className="sr-only">Sort media</span>
@@ -583,6 +567,11 @@ export function LibraryPage({
                 {libraryChannels.map(([channel, count]) => <option key={channel} value={channel}>{channel} ({count})</option>)}
               </select>
             </div>
+            {(libraryCategory !== "all" || libraryChannel !== "all") && <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-300" aria-label="Active filters">
+              <span>Active filters:</span>
+              {libraryCategory !== "all" && <button type="button" className={button} onClick={() => setLibraryCategory("all")} aria-label={`Remove category filter ${libraryCategory}`}>Category: {libraryCategory}<X className="size-3" aria-hidden="true" /></button>}
+              {libraryChannel !== "all" && <button type="button" className={button} onClick={() => setLibraryChannel("all")} aria-label={`Remove channel filter ${libraryChannel}`}>Channel: {libraryChannel}<X className="size-3" aria-hidden="true" /></button>}
+            </div>}
             {section === "playlists" && playlistJobs.length > 0 && <div aria-label="Source playlists" className="flex flex-wrap gap-2 border-t border-neutral-800 pt-3">
               <button type="button" aria-pressed={!selectedPlaylistID} onClick={() => browsePlaylist("")}
                 className={button}>All playlists</button>
@@ -593,11 +582,21 @@ export function LibraryPage({
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-500">
               <p>{filtered.length} visible · {libraryJobs.length} of {libraryTotalFiles} matching media loaded across {libraryTotalJobs} sources</p>
               <button type="button" onClick={() => { setSelectedKeys(visibleKeys); setSelectionAnchor(visibleKeys[0] || ""); setSelectedKey(visibleKeys[0] || ""); }}
-                disabled={!filtered.length} aria-label="Select all visible media"
-                className="min-h-11 rounded-lg px-3 text-rose-300 hover:bg-neutral-800 hover:text-rose-200 disabled:text-neutral-600">Select all loaded</button>
+                disabled={!filtered.length}
+                className="min-h-11 rounded-lg px-3 text-rose-300 hover:bg-neutral-800 hover:text-rose-200 disabled:text-neutral-600">Select all {filtered.length} loaded items</button>
               {filtersActive && <button type="button" onClick={resetFilters} className="flex min-h-11 items-center gap-1 rounded-lg px-3 text-rose-300 hover:text-rose-200"><X className="size-3" />Reset filters</button>}
             </div>
           </div>
+
+          <details className={`${panel} px-4 py-3 text-xs text-neutral-300`}>
+            <summary className="cursor-pointer font-semibold">Keyboard shortcuts</summary>
+            <ul className="mt-2 space-y-1 leading-relaxed">
+              <li>Ctrl or Command + F: search the Vault</li>
+              <li>Ctrl or Command + A: select all loaded, visible media</li>
+              <li>Shift + click: select a range; Ctrl or Command + click: toggle an item</li>
+              <li>Arrow keys: navigate media; Enter: preview; Escape: clear selection</li>
+            </ul>
+          </details>
 
           {bulkSelected.length > 0 && <div role="group" aria-label="Bulk media actions" className="space-y-3 rounded-2xl border border-rose-700/40 bg-rose-950/15 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -638,6 +637,7 @@ export function LibraryPage({
               <Film className="mx-auto size-9 text-rose-400" aria-hidden="true" />
               <h3 className="mt-3 font-semibold">Your media vault is empty</h3>
               <p className="mt-1 text-sm text-neutral-400">Finished downloads appear here automatically.</p>
+              <button type="button" className={primaryButton + " mt-4"} onClick={onAddLinks}><Plus className="size-4" aria-hidden="true" />Add links</button>
             </div>
           ) : filtered.length === 0 ? (
             <div className="rounded-2xl border border-neutral-800 bg-neutral-900/60 px-6 py-14 text-center">
@@ -790,7 +790,6 @@ export function LibraryPage({
       {!inspectorOpen && selected && <button type="button" className={button + " fixed bottom-5 right-5 z-20 shadow-xl"} onClick={() => setInspectorOpen(true)}>
         <Activity className="size-4" />Show details
       </button>}
-      <p className="sr-only">Vault shortcuts: Control or Command F to search. Control or Command A selects all visible media. Shift selects ranges, Control or Command toggles individual items, arrows navigate, Enter previews, and Escape clears selection.</p>
     </section></ContextMenuArea>
   );
 }

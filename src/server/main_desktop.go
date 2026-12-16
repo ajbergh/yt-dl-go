@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/menu"
@@ -30,10 +31,12 @@ var desktopIcon []byte
 // DesktopApp exposes bootstrap, native dialogs, and save operations. The
 // existing authenticated HTTP API remains the shared engine control plane.
 type DesktopApp struct {
-	ctx     context.Context
-	service *desktopService
-	ready   chan struct{}
-	err     error
+	ctx               context.Context
+	service           *desktopService
+	ready             chan struct{}
+	err               error
+	closeGuardEnabled atomic.Bool
+	closeApproved     atomic.Bool
 }
 
 func (a *DesktopApp) Connection() (desktopConnection, error) {
@@ -68,6 +71,23 @@ func (a *DesktopApp) Confirm(title, message string) (bool, error) {
 		Buttons: []string{"Yes", "No"}, DefaultButton: "No", CancelButton: "No",
 	})
 	return err == nil && result == "Yes", err
+}
+
+func (a *DesktopApp) EnableCloseGuard() {
+	a.closeGuardEnabled.Store(true)
+}
+
+func (a *DesktopApp) CloseWindow() {
+	a.closeApproved.Store(true)
+	wruntime.Quit(a.ctx)
+}
+
+func (a *DesktopApp) beforeClose(ctx context.Context) bool {
+	if !a.closeGuardEnabled.Load() || a.closeApproved.Swap(false) {
+		return false
+	}
+	wruntime.EventsEmit(ctx, "app:close-requested")
+	return true
 }
 
 func (a *DesktopApp) startup(ctx context.Context, c config) {
@@ -166,7 +186,8 @@ func main() {
 			app.ctx = ctx
 			go app.startup(ctx, c)
 		},
-		OnDomReady: func(context.Context) { log.Print("Desktop WebView DOM ready") },
+		OnDomReady:    func(context.Context) { log.Print("Desktop WebView DOM ready") },
+		OnBeforeClose: app.beforeClose,
 		OnShutdown: func(context.Context) {
 			<-app.ready
 			if app.service != nil {

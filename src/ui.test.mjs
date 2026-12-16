@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act, createElement } from "react";
+import { BrowserRouter } from "react-router-dom";
 import { HomePage } from "./pages/home";
 import { mergeJobActionResult } from "./hooks/use-jobs";
 import { terminalNotification } from "./components/downloader/view-model";
@@ -8,6 +9,7 @@ import { userFacingMessage } from "./lib/messages";
 import { namingTokenNames, previewFilename, sanitizeFilenameComponent } from "./lib/naming";
 import { addCollection, collectionNameIsAvailable, normalizeCollections, renameCollection, removeCollection, toggleCollectionItem } from "./lib/library-collections";
 import { chooseMediaKeys, setCollectionBatch, setFavoriteBatch } from "./lib/library-selection";
+import { initializeDesktop } from "./lib/desktop";
 
 describe("filename naming preview", () => {
   test("shows each token and sanitizes the single-pass preview like the publisher", () => {
@@ -128,12 +130,14 @@ const inspection = {
 
 beforeAll(async () => { ({ createRoot } = await import("react-dom/client")); });
 beforeEach(async () => {
+  testWindow.history.replaceState(null, "", "/");
   requests = [];
   rows = [];
   rejectedBulkIDs = new Set();
   rejectedLibraryFileKeys = new Set();
   testWindow.confirm = () => true;
   delete testWindow.go;
+  delete testWindow.runtime;
   missing = [];
   storageWarnings = [];
   healthEngine = "native-go";
@@ -362,13 +366,15 @@ beforeEach(async () => {
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root.render(createElement(HomePage));
+    root.render(createElement(BrowserRouter, { window: testWindow }, createElement(HomePage)));
     await new Promise(resolve => setTimeout(resolve, 0));
   });
 });
 afterEach(async () => {
   delete testWindow.go;
   await act(async () => root.unmount());
+  delete testWindow.runtime;
+  await initializeDesktop();
   container.remove();
   globalThis.fetch = realFetch;
 });
@@ -414,14 +420,110 @@ async function connect() {
 async function remount() {
   requests = [];
   await act(async () => root.unmount());
+  testWindow.history.replaceState(null, "", "/");
   root = createRoot(container);
   await act(async () => {
-    root.render(createElement(HomePage));
+    root.render(createElement(BrowserRouter, { window: testWindow }, createElement(HomePage)));
     await new Promise(resolve => setTimeout(resolve, 10));
   });
 }
 
 describe("Downloader UI and Go API integration", () => {
+  test("filters paused and failed playlist entries and clears both queue filters", async () => {
+    const item = (index, title, status) => ({ index, playlistIndex: index, title, status, progress: null, downloadedBytes: 0, totalBytes: 0, speedBytesPerSec: 0, etaSeconds: 0 });
+    rows = [
+      { ...job, id: "paused", title: "Paused playlist", status: "paused", items: [item(1, "Paused entry", "paused"), item(2, "Finished entry", "completed")] },
+      { ...job, id: "failed", title: "Failed playlist", status: "partial", items: [item(1, "Failed entry", "failed"), item(2, "Another failed entry", "failed")] },
+    ];
+    await remount();
+    expect(button("paused (1)")).toBeTruthy();
+    expect(button("failed (2)")).toBeTruthy();
+    await click(button("failed (2)"));
+    expect(container.querySelector('article[aria-label="Failed entry"]')).toBeTruthy();
+    expect(container.querySelector('article[aria-label="Paused entry"]')).toBeNull();
+    await click(container.querySelector('button[aria-label="Retry item Failed entry"]'));
+    expect(requests.some(request => request.path === "/api/jobs/failed/retry-item")).toBe(true);
+    await click(button("paused (1)"));
+    expect(container.querySelector('article[aria-label="Paused entry"]')).toBeTruthy();
+    await setInput(container.querySelector('input[aria-label="Search queue"]'), "not found");
+    expect(container.textContent).toContain("No downloads match these filters");
+    await click(button("Clear queue filters"));
+    expect(container.querySelector('input[aria-label="Search queue"]').value).toBe("");
+    expect(button("all").getAttribute("aria-pressed")).toBe("true");
+    expect(container.querySelector('article[aria-label="Paused entry"]')).toBeTruthy();
+  });
+
+  test("offers Vault shortcuts and starts adding links from an empty Vault", async () => {
+    await click(button("Vault"));
+    expect(container.querySelector("details summary").textContent).toBe("Keyboard shortcuts");
+    expect(container.querySelector("details").textContent).toContain("select all loaded, visible media");
+    const empty = [...container.querySelectorAll("h3")].find(element => element.textContent === "Your media vault is empty").parentElement;
+    await click([...empty.querySelectorAll("button")].find(element => element.textContent.trim() === "Add links"));
+    expect(container.querySelector("#video-url")).toBeTruthy();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    expect(document.activeElement.id).toBe("video-url");
+  });
+
+  test("guards unsaved preferences across tabs and clears the browser guard after saving or reverting", async () => {
+    const unloading = () => {
+      const event = new testWindow.Event("beforeunload", { cancelable: true });
+      testWindow.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(unloading()).toBe(false);
+    await click(button("Settings"));
+    await setInput(container.querySelector("#download-location"), "C:\\Changed");
+    expect(unloading()).toBe(true);
+    await click(button("Queue"));
+    expect(unloading()).toBe(true);
+    await click(button("Settings"));
+    await setInput(container.querySelector("#download-location"), "C:\\Downloads\\YouTube_Vault");
+    expect(unloading()).toBe(false);
+    await setInput(container.querySelector("#download-location"), "C:\\Changed");
+    await click(button("Save preferences"));
+    expect(unloading()).toBe(false);
+  });
+
+  test("native close confirmation handles cancellation, errors, and approval", async () => {
+    let closeRequested;
+    let confirmations = 0;
+    let closes = 0;
+    let answer = false;
+    let closeFails = false;
+    let guardEnabled = false;
+    testWindow.go = { main: { DesktopApp: {
+      Connection: async () => ({ base: "http://127.0.0.1:1234", token: "a".repeat(64) }),
+      EnableCloseGuard: async () => { guardEnabled = true; },
+      Confirm: async () => { confirmations++; if (answer === "error") throw new Error("Confirmation failed"); return answer; },
+      CloseWindow: async () => { closes++; if (closeFails) throw new Error("Close failed"); },
+    } } };
+    testWindow.runtime = { EventsOn: (name, callback) => { expect(name).toBe("app:close-requested"); closeRequested = callback; return () => {}; } };
+    await initializeDesktop();
+    await remount();
+    expect(guardEnabled).toBe(true);
+    await click(button("Settings"));
+    await setInput(container.querySelector("#download-location"), "C:\\Changed");
+    await click(button("Queue"));
+    await act(async () => { closeRequested(); await Promise.resolve(); });
+    expect(confirmations).toBe(1);
+    expect(closes).toBe(0);
+    answer = "error";
+    await act(async () => { closeRequested(); await Promise.resolve(); });
+    expect(container.textContent).toContain("Could not close the app: Confirmation failed");
+    expect(closes).toBe(0);
+    answer = true;
+    closeFails = true;
+    await act(async () => { closeRequested(); await Promise.resolve(); });
+    expect(closes).toBe(1);
+    expect(container.textContent).toContain("Could not close the app: Close failed");
+    const unload = new testWindow.Event("beforeunload", { cancelable: true });
+    testWindow.dispatchEvent(unload);
+    expect(unload.defaultPrevented).toBe(true);
+    closeFails = false;
+    await act(async () => { closeRequested(); await Promise.resolve(); });
+    expect(closes).toBe(2);
+  });
+
   test("keeps global Browse counts across section changes, filters, and pagination and refreshes favorites", async () => {
     const files = Array.from({ length: 62 }, (_, index) => ({
       id: `count-${index}`, title: `Count media ${index}`, name: `${index}.mp4`, size: 100,
@@ -431,6 +533,10 @@ describe("Downloader UI and Go API integration", () => {
     organizationResponse = { revision: 1, favorites: ["fixture-job:count-0", "missing:stale"], collections: [] };
     await remount();
     await click(button("Vault"));
+    expect(button("Select all 50 loaded items")).toBeTruthy();
+    await click(button("Select all 50 loaded items"));
+    expect(container.querySelector('[aria-label="Bulk media actions"]').textContent).toContain("50 loaded media items selected");
+    await click(button("Clear selection"));
     const counts = () => [...container.querySelectorAll('nav[aria-label="Media sections"] button')].map(item => item.textContent.trim());
     const expected = ["All media62", "Videos7", "Audio55", "Favorites1", "Recently added", "Playlists1", "Channels1"];
     expect(counts()).toEqual(expected);
@@ -531,7 +637,7 @@ describe("Downloader UI and Go API integration", () => {
     await click(button("Settings"));
     await contextMenu(container.querySelector('div[aria-label="Settings"]'));
     await click(menuItem("Show advanced settings"));
-    expect(container.querySelector('button[aria-label="Advanced settings"]').getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector('button[aria-controls="advanced-settings"]').getAttribute("aria-expanded")).toBe("true");
     await contextMenu(container.querySelector("#download-location"));
     expect(document.querySelector('[role="menu"]')).toBeNull();
   });
@@ -572,6 +678,19 @@ describe("Downloader UI and Go API integration", () => {
     expect(button("Saved")).toBeTruthy();
   });
 
+  test("stores the selected section in the URL while preserving other parameters", async () => {
+    testWindow.history.replaceState(null, "", "/?source=test");
+    await act(async () => testWindow.dispatchEvent(new testWindow.PopStateEvent("popstate")));
+    await click(button("Vault"));
+    expect(testWindow.location.search).toContain("source=test");
+    expect(testWindow.location.search).toContain("view=vault");
+    await click(button("Settings"));
+    expect(testWindow.location.search).toContain("view=settings");
+    await click(button("Add links"));
+    expect(testWindow.location.search).toBe("?source=test");
+    expect(document.activeElement.id).toBe("video-url");
+  });
+
   test("retains a thumbnail placeholder when artwork is missing or fails", async () => {
     rows = [{ ...job, status: "completed", files: [
       { id: "missing-art", name: "missing.mp4", size: 1000, publishedAvailable: true },
@@ -599,7 +718,7 @@ describe("Downloader UI and Go API integration", () => {
     assertProductCopy();
     await click(button("Settings"));
     assertProductCopy();
-    await click(container.querySelector('button[aria-label="Advanced settings"]'));
+    await click(container.querySelector('button[aria-controls="advanced-settings"]'));
     assertProductCopy();
     expect(container.textContent).toContain("Currently applied:");
     expect(container.textContent).not.toContain("source:");
@@ -635,7 +754,7 @@ describe("Downloader UI and Go API integration", () => {
     };
     await remount();
     await click(button("Settings"));
-    await click(container.querySelector('button[aria-label="Advanced settings"]'));
+    await click(container.querySelector('button[aria-controls="advanced-settings"]'));
     await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
     expect(requests.some(item => item.path === "/api/diagnostics")).toBe(true);
     expect(container.textContent).toContain("Saved data diagnostics");
@@ -713,6 +832,9 @@ describe("Downloader UI and Go API integration", () => {
       items: [playlistEntries[0]],
     });
     expect(container.textContent).toContain("1 download added to the queue.");
+    expect(container.querySelector("#new-download-form").hidden).toBe(true);
+    await click(button("Show form"));
+    expect(container.querySelector("#new-download-form").hidden).toBe(false);
   });
   test("queues a selected caption language and SRT sidecar format", async () => {
     await connect();
@@ -819,8 +941,8 @@ describe("Downloader UI and Go API integration", () => {
 
   test("hides advanced tweaks initially and preserves edits when collapsed", async () => {
     await click(button("Settings"));
-    const toggle = () => container.querySelector('button[aria-label="Advanced settings"]');
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    const toggle = () => container.querySelector('button[aria-controls="advanced-settings"]');
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
     expect(container.querySelector("#advanced-settings")).toBeNull();
     expect(requests.some(item => item.path === "/api/diagnostics")).toBe(false);
     expect(container.querySelector("#download-location")).toBeTruthy();
@@ -841,12 +963,12 @@ describe("Downloader UI and Go API integration", () => {
 
   test("restores automatic video selection while preserving output and transfer preferences", async () => {
     await click(button("Settings"));
-    await click(container.querySelector('button[aria-label="Advanced settings"]'));
+    await click(container.querySelector('button[aria-controls="advanced-settings"]'));
     await setSelect(container.querySelector('select[aria-label="Default maximum video quality"]'), "720");
     await setSelect(container.querySelector('select[aria-label="Default video format"]'), "av1");
     await click(container.querySelector('input[aria-label="Allow 360p recovery fallback"]'));
     await setInput(container.querySelector('input[aria-label="Global bandwidth limit in MiB per second"]'), "5");
-    await click(container.querySelector('button[aria-label="Advanced settings"]'));
+    await click(container.querySelector('button[aria-controls="advanced-settings"]'));
     await click(button("Use automatic video defaults"));
     await click(button("Save preferences"));
     const save = requests.find(item => item.path === "/api/settings" && item.method === "PUT");
@@ -873,7 +995,7 @@ describe("Downloader UI and Go API integration", () => {
 
   test("persists only a supported preference through the service API", async () => {
     await click(button("Settings"));
-    await click(container.querySelector('button[aria-label="Advanced settings"]'));
+    await click(container.querySelector('button[aria-controls="advanced-settings"]'));
     expect(container.textContent).toContain("Performance and limits");
     expect(container.textContent).toContain("Currently applied:");
     expect(container.querySelector('input[aria-label="Maximum bytes per job"]')).toBeNull();
@@ -892,7 +1014,7 @@ describe("Downloader UI and Go API integration", () => {
   });
   test("keeps 360p recovery disabled unless the user opts in", async () => {
     await click(button("Settings"));
-    await click(container.querySelector('button[aria-label="Advanced settings"]'));
+    await click(container.querySelector('button[aria-controls="advanced-settings"]'));
     const fallback = container.querySelector('input[aria-label="Allow 360p recovery fallback"]');
     expect(fallback).toBeTruthy();
     expect(fallback.checked).toBe(false);
@@ -903,7 +1025,7 @@ describe("Downloader UI and Go API integration", () => {
   });
   test("persists a global bandwidth limit in MiB per second", async () => {
     await click(button("Settings"));
-    await click(container.querySelector('button[aria-label="Advanced settings"]'));
+    await click(container.querySelector('button[aria-controls="advanced-settings"]'));
     const bandwidth = container.querySelector('input[aria-label="Global bandwidth limit in MiB per second"]');
     expect(bandwidth).toBeTruthy();
     expect(bandwidth.value).toBe("0");
@@ -1040,7 +1162,7 @@ describe("Downloader UI and Go API integration", () => {
   });
   test("uses the download folder as the only vault location", async () => {
     await click(button("Settings"));
-    await click(container.querySelector('button[aria-label="Advanced settings"]'));
+    await click(container.querySelector('button[aria-controls="advanced-settings"]'));
     expect(container.querySelector('input[name="storage-mode"]')).toBeNull();
     expect(container.textContent).toContain("This folder is your vault");
     await click(button("Save preferences"));
@@ -1274,6 +1396,11 @@ describe("Downloader UI and Go API integration", () => {
 
     await setSelect(container.querySelector('select[aria-label="Filter vault by channel"]'), "Channel A");
     expect(container.querySelectorAll('section[aria-labelledby="library-heading"] article')).toHaveLength(1);
+    expect(button("Filters (2)")).toBeTruthy();
+    expect(container.querySelector('button[aria-label="Remove category filter Music"]')).toBeTruthy();
+    await click(container.querySelector('button[aria-label="Remove category filter Music"]'));
+    expect(button("Filters (1)")).toBeTruthy();
+    expect(container.querySelector('select[aria-label="Filter vault by category"]').value).toBe("all");
 
     await click(button("List"));
     expect(window.localStorage.getItem("yt-dl-go:library-layout")).toBe("list");
@@ -1405,7 +1532,7 @@ describe("Downloader UI and Go API integration", () => {
     expect(container.querySelector('[role="group"][aria-label="Bulk media actions"]').textContent).toContain("3 loaded media items selected");
     await act(async () => card("Beta").dispatchEvent(new testWindow.MouseEvent("click", { bubbles: true, ctrlKey: true })));
     expect(container.querySelector('[role="group"][aria-label="Bulk media actions"]').textContent).toContain("2 loaded media items selected");
-    await click(button("Select all loaded"));
+    await click(button("Select all 3 loaded items"));
     await click(button("Favorite selected"));
     expect([...organizationResponse.favorites].sort()).toEqual(["bulk-media-job:file-0", "bulk-media-job:file-1", "bulk-media-job:file-2"]);
     await setSelect(container.querySelector('select[aria-label="Bulk collection"]'), "c_media");
@@ -1456,7 +1583,7 @@ describe("Downloader UI and Go API integration", () => {
     await remount();
     await connect();
     await click(button("Vault"));
-    await click(button("Select all loaded"));
+    await click(button("Select all 3 loaded items"));
     const prompts = [];
     const originalConfirm = testWindow.confirm;
     try {
@@ -1546,7 +1673,7 @@ describe("Downloader UI and Go API integration", () => {
     await click(container.querySelector('[data-media-card][aria-label="Select Active file"]'));
     for (const label of ["Preview", "Reveal", "Copy path", "Open folder"]) expect(button(label).disabled).toBe(false);
     for (const label of ["Forget item", "Delete selected file", "Delete entire download"]) expect(button(label).disabled).toBe(true);
-    await click(container.querySelector('button[aria-label="Select all visible media"]'));
+    await click([...container.querySelectorAll("button")].find(item => item.textContent.startsWith("Select all ") && item.textContent.endsWith(" loaded items")));
     expect(button("Forget selected (keep files)").disabled).toBe(true);
     expect(requests.some(item => item.method === "DELETE")).toBe(false);
   });

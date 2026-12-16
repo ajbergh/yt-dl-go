@@ -86,6 +86,13 @@ The release page also includes the browser/server edition and source archives.
 Right-click downloads, media cards, or collections for useful shortcuts. Enable
 system notifications in Settings to get alerts when downloads finish or fail.
 Your queue, preferences, and Vault are saved between launches.
+After adding a download, the new-download form collapses; use **Add links** to
+open it again. Vault bulk actions affect the loaded, visible selection only.
+Queue, Vault, and Settings also have bookmarkable URLs in the browser edition.
+Use the Queue's **Paused** and **Failed** filters to find downloads needing
+attention, and clear the search and status filter together when nothing matches.
+Open **Keyboard shortcuts** in the Vault for selection and navigation help. The
+app warns before closing or reloading with unsaved preferences.
 
 ## Your media, your space
 

@@ -58,7 +58,7 @@ export function SettingsPage({
   { label: advancedSettings ? "Hide advanced settings" : "Show advanced settings", action: () => setAdvancedSettings(value => !value) },
   { label: "Check for updates", disabled: !serviceReady || checkingUpdates, action: checkForUpdates },
 ]}><div tabIndex={0} aria-label="Settings" className="mx-auto max-w-4xl space-y-5">
-          <div><p className="mb-1 text-xs font-bold uppercase tracking-[0.16em] text-neutral-400">Configuration</p><h2 className="text-2xl font-bold">Settings</h2><p className="mt-1 text-xs text-neutral-400">Choose where downloads go and how they are organized. Changes apply to new downloads after saving.</p></div>
+          <div><p className="mb-1 text-xs font-bold uppercase tracking-[0.16em] text-neutral-400">Configuration</p><h2 className="text-2xl font-bold">Settings</h2><p className="mt-1 text-xs text-neutral-400">Choose where downloads go and how they are organized. Save changes to apply them; some advanced limits require a restart.</p></div>
           {(serviceError || !serviceReady) && <p role={serviceError ? "alert" : "status"} className="rounded-xl border border-amber-800/60 bg-amber-950/30 p-4 text-sm text-amber-200">{serviceError ? userFacingMessage(serviceError) : "Starting the app. Settings will be available shortly."}</p>}
 
           <form ref={preferencesForm} onSubmit={savePreferences} className="space-y-5">
@@ -110,7 +110,7 @@ export function SettingsPage({
               <div className="rounded-xl border border-neutral-800 p-4">
                 <div className="flex items-center justify-between gap-3">
                   <div><h4 id="advanced-settings-heading" className="text-xs font-bold">Advanced settings</h4><p id="advanced-settings-description" className="mt-1 text-xs text-neutral-400">Adjust formats, transfer limits, storage, file naming, and permissions.</p></div>
-                  <button type="button" role="switch" aria-label="Advanced settings" aria-checked={advancedSettings} aria-expanded={advancedSettings} aria-controls="advanced-settings" aria-describedby="advanced-settings-description" className={button} onClick={() => setAdvancedSettings(value => !value)}>{advancedSettings ? "On" : "Off"}</button>
+                  <button type="button" aria-expanded={advancedSettings} aria-controls="advanced-settings" aria-describedby="advanced-settings-description" className={button} onClick={() => setAdvancedSettings(value => !value)}>{advancedSettings ? "Hide advanced settings" : "Show advanced settings"}</button>
                 </div>
               </div>
               {advancedSettings && <div id="advanced-settings" role="region" aria-labelledby="advanced-settings-heading" className="space-y-4">
@@ -137,7 +137,7 @@ export function SettingsPage({
                 </label>
                 <label className="block text-xs font-medium text-neutral-300">Global bandwidth limit <span className="float-right font-mono text-rose-300">{settings.bandwidthLimitBytesPerSec > 0 ? `${(settings.bandwidthLimitBytesPerSec / 1048576).toFixed(settings.bandwidthLimitBytesPerSec % 1048576 === 0 ? 0 : 2)} MiB/s` : "Unlimited"}</span>
                   <input aria-label="Global bandwidth limit in MiB per second" type="number" min="0" max="1024" step="0.25" value={settings.bandwidthLimitBytesPerSec / 1048576} onChange={event => changeSetting("bandwidthLimitBytesPerSec", Math.max(0, Math.round((Number(event.target.value) || 0) * 1048576)))} className={`${field} mt-1.5`} />
-                  <span className="mt-1 block text-xs leading-relaxed text-neutral-400">0 = unlimited. The cap is shared fairly across active transfers and applies immediately.</span>
+                  <span className="mt-1 block text-xs leading-relaxed text-neutral-400">0 = unlimited. After saving, the cap applies immediately and is shared fairly across active transfers.</span>
                 </label>
               </div>
               <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4">
@@ -228,7 +228,7 @@ export function SettingsPage({
               </div>
               {serviceError && <p role="alert" className="text-xs text-red-300">{userFacingMessage(serviceError)}</p>}
               <div className="sticky bottom-3 z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-700 bg-neutral-900 p-4 shadow-xl">
-                <p className={`max-w-lg text-xs leading-relaxed ${settingsDirty ? "text-amber-300" : "text-neutral-400"}`}>{settingsDirty ? "Unsaved changes — save to apply your preferences." : "Changes apply to new downloads after saving."}</p>
+                <p className={`max-w-lg text-xs leading-relaxed ${settingsDirty ? "text-amber-300" : "text-neutral-400"}`}>{settingsDirty ? "Unsaved changes — save to apply your preferences. Some advanced limits require a restart." : "Download defaults apply to new downloads after saving; some advanced limits require a restart."}</p>
                 <button type="submit" className={primaryButton} disabled={!serviceReady || savingSettings}>{savingSettings && <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />}{settingsSaved ? <Check className="size-4" aria-hidden="true" /> : null}{savingSettings ? "Saving…" : settingsSaved ? "Saved" : "Save preferences"}</button>
               </div>
             </section>

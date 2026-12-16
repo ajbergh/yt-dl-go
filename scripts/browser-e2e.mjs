@@ -424,6 +424,15 @@ async function main() {
     await clickSelector(cdp, 'input[aria-label="Confirm download rights"]');
     await clickSelector(cdp, 'input[aria-label="Add as paused"]');
     await clickButton(cdp, "Add 1 to queue");
+    await waitFor(cdp, `document.querySelector("#new-download-form")?.hidden === true`, "collapsed new-download form");
+    for (const width of [320, 680]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 720, deviceScaleFactor: 1, mobile: width < 640 });
+      await clickButton(cdp, "Settings");
+      await clickButton(cdp, "Add links");
+      await waitFor(cdp, `document.activeElement?.id === "video-url"`, "reopened download field");
+      await waitFor(cdp, `document.querySelector("#new-download-heading").getBoundingClientRect().top >= document.querySelector("header").getBoundingClientRect().bottom`, "download form heading below header");
+    }
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
     await waitForBackendJobStatus(baseURL, "paused");
     await waitForEnabledSelector(cdp, '[aria-label^="Edit queued settings for "]', "paused configuration editor");
     await rightClickSelector(cdp, 'article[id^="queue-job-"]');
@@ -473,6 +482,7 @@ async function main() {
     await waitFor(cdp, bodyIncludes("Completed"), "completed job", 30000);
     await clickButton(cdp, "Vault");
     await waitFor(cdp, bodyIncludes("Media Vault"), "Vault page");
+    assert.equal(await cdp.evaluate(`new URL(location.href).searchParams.get("view")`), "vault");
     await waitFor(cdp, bodyIncludes("E2E Fixture Video"), "completed Vault item");
     await captureScreenshot(cdp, "library-desktop");
     await captureScreenshot(cdp, "library-mobile", 390, 844);
@@ -493,17 +503,18 @@ async function main() {
 
     // 7: save settings through the real UI/API.
     await clickButton(cdp, "Settings");
-    assert.equal(await cdp.evaluate(`document.querySelector('button[aria-label="Advanced settings"]').getAttribute("aria-checked")`), "false");
+    assert.equal(await cdp.evaluate(`new URL(location.href).searchParams.get("view")`), "settings");
+    assert.equal(await cdp.evaluate(`document.querySelector('button[aria-controls="advanced-settings"]').getAttribute("aria-expanded")`), "false");
     assert.equal(await cdp.evaluate(`document.querySelector('#advanced-settings') === null`), true);
     await captureScreenshot(cdp, "settings-basic");
     await captureScreenshot(cdp, "settings-basic-mobile", 390, 844);
-    await clickSelector(cdp, 'button[aria-label="Advanced settings"]');
+    await clickSelector(cdp, 'button[aria-controls="advanced-settings"]');
     await captureScreenshot(cdp, "settings-advanced");
     await captureScreenshot(cdp, "settings-advanced-mobile", 390, 844);
     await setValue(cdp, "#naming-pattern", "E2E {title}");
     await setValue(cdp, 'select[aria-label="Default video format"]', "av1");
     await setValue(cdp, 'input[aria-label="Maximum concurrent downloads"]', "2");
-    await clickSelector(cdp, 'button[aria-label="Advanced settings"]');
+    await clickSelector(cdp, 'button[aria-controls="advanced-settings"]');
     await clickButton(cdp, "Save preferences");
     await waitFor(cdp, bodyIncludes("Saved"), "settings save acknowledgement");
 
@@ -519,7 +530,7 @@ async function main() {
     await cdp.send("Page.reload", { ignoreCache: true });
     await waitFor(cdp, bodyIncludes("Ready"), "service reconnect after restart", 30000);
     await clickButton(cdp, "Settings");
-    await clickSelector(cdp, 'button[aria-label="Advanced settings"]');
+    await clickSelector(cdp, 'button[aria-controls="advanced-settings"]');
     await waitFor(cdp, `document.querySelector("#naming-pattern")?.value === "E2E {title}"`, "persisted naming pattern");
     assert.equal(await readValue(cdp, 'select[aria-label="Default video format"]'), "av1");
     assert.equal(await readValue(cdp, 'input[aria-label="Maximum concurrent downloads"]'), "2");

@@ -3,7 +3,8 @@
  * state; this page owns navigation, inspection drafts, filters, and previews.
  * Library rows are loaded file pages; navigation totals come from server metadata.
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { MP3Preview } from "../components/downloader/mp3-preview";
 import { LibraryPage } from "./library";
 import { QueuePage } from "./queue";
@@ -11,6 +12,7 @@ import { SettingsPage } from "./settings";
 import { useService } from "../hooks/use-service";
 import { useSettings } from "../hooks/use-settings";
 import { useJobs } from "../hooks/use-jobs";
+import { confirmAction, desktopBridge, desktopConnection } from "../lib/desktop";
 import {
   Activity, AlertCircle, Check, Clock3, Film, HardDrive, Layers, Plus, Settings, X,
 } from "lucide-react";
@@ -28,7 +30,32 @@ import {
 export function HomePage() {
   const previewMedia = useRef<HTMLMediaElement | null>(null);
   const previewDialog = useRef<HTMLDivElement | null>(null);
-  const [tab, setTab] = useState<Tab>("queue");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const view = searchParams.get("view");
+  const tab: Tab = view === "vault" ? "library" : view === "settings" ? "settings" : "queue";
+  const [downloadFormOpen, setDownloadFormOpen] = useState(true);
+  const focusDownloadAfterNavigation = useRef(false);
+  function focusDownloadForm() {
+    document.getElementById("new-download")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    document.getElementById("video-url")?.focus({ preventScroll: true });
+  }
+  useEffect(() => {
+    if (tab !== "queue" || !downloadFormOpen || !focusDownloadAfterNavigation.current) return;
+    focusDownloadAfterNavigation.current = false;
+    focusDownloadForm();
+  }, [tab, downloadFormOpen]);
+  function setTab(next: Tab) {
+    const params = new URLSearchParams(window.location.search);
+    const current = params.get("view");
+    if ((next === "queue" && !current) || (next === "library" && current === "vault") || (next === "settings" && current === "settings")) return;
+    if (next === "queue") params.delete("view");
+    else params.set("view", next === "library" ? "vault" : "settings");
+    setSearchParams(params);
+  }
+  function openDownloadForm() {
+    if (tab === "queue" && downloadFormOpen) focusDownloadForm();
+    else { focusDownloadAfterNavigation.current = true; setTab("queue"); setDownloadFormOpen(true); }
+  }
   const {
     connection, serviceReady, jobs, setJobs, libraryJobs, libraryPage, setLibraryQuery, loadMoreLibrary, loadingLibraryMore, refreshLibrary, settings, setSettings, runtimeSettingSources, setRuntimeSettingSources, runtimeSettingValues, setRuntimeSettingValues, mp3Supported,
     buildInfo, updateStatus, updateError, checkingUpdates, checkForUpdates,
@@ -49,6 +76,46 @@ export function HomePage() {
   } = useSettings({
     connection, serviceReady, settings, setSettings, setRuntimeSettingSources, setRuntimeSettingValues, setServiceError, setNotice,
   });
+  const [closeGuardError, setCloseGuardError] = useState("");
+  const closeGuardUnavailable = Boolean(desktopConnection() && (!desktopBridge()?.EnableCloseGuard || !desktopBridge()?.CloseWindow || !window.runtime?.EventsOn));
+  const settingsDirtyRef = useRef(settingsDirty);
+  const desktopCloseApproved = useRef(false);
+  const closePending = useRef(false);
+  useLayoutEffect(() => { settingsDirtyRef.current = settingsDirty; }, [settingsDirty]);
+  useEffect(() => {
+    if (!settingsDirty) return;
+    function beforeUnload(event: BeforeUnloadEvent) {
+      if (desktopCloseApproved.current) return;
+      event.preventDefault();
+      event.returnValue = "";
+    }
+    window.addEventListener("beforeunload", beforeUnload);
+    return () => window.removeEventListener("beforeunload", beforeUnload);
+  }, [settingsDirty]);
+  useEffect(() => {
+    if (!desktopConnection()) return;
+    const bridge = desktopBridge();
+    const runtime = window.runtime;
+    if (!bridge?.EnableCloseGuard || !bridge.CloseWindow || !runtime?.EventsOn) return;
+    const unsubscribe = runtime.EventsOn("app:close-requested", () => {
+      if (closePending.current) return;
+      closePending.current = true;
+      void (async () => {
+        try {
+          if (settingsDirtyRef.current && !await confirmAction("You have unsaved preferences. Close without saving?", "Unsaved preferences")) return;
+          desktopCloseApproved.current = true;
+          await bridge.CloseWindow();
+        } catch (error) {
+          desktopCloseApproved.current = false;
+          setCloseGuardError(`Could not close the app: ${errorMessage(error)}`);
+        } finally {
+          closePending.current = false;
+        }
+      })();
+    });
+    void bridge.EnableCloseGuard().catch(error => setCloseGuardError(`Could not protect unsaved settings on exit: ${errorMessage(error)}`));
+    return unsubscribe;
+  }, []);
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
   const [search, setSearch] = useState("");
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
@@ -138,6 +205,8 @@ export function HomePage() {
   );
   const activeCount = visibleQueueRows.filter(({ item }) => item.status === "downloading" || item.status === "processing").length;
   const queuedCount = visibleQueueRows.filter(({ item }) => item.status === "queued").length;
+  const pausedCount = visibleQueueRows.filter(({ item }) => item.status === "paused").length;
+  const failedCount = visibleQueueRows.filter(({ item }) => item.status === "failed" || item.status === "partial").length;
   const completedQueueCount = visibleQueueRows.filter(({ item }) => item.status === "completed").length;
   const totalCurrentSpeed = queueRows.reduce((sum, { item }) => sum + ((item.status === "downloading" || item.status === "processing") ? item.speedBytesPerSec : 0), 0);
   const libraryCategories = useMemo(() => libraryPage.categories.map(facet => [facet.value, facet.count] as [string, number]), [libraryPage.categories]);
@@ -312,6 +381,8 @@ export function HomePage() {
       setBatchMode(false);
       setStartPaused(false);
       setTab("queue");
+      setDownloadFormOpen(false);
+      window.requestAnimationFrame(() => document.getElementById("queue-heading")?.focus());
     } catch (error) {
       if (added.length) {
         setJobs(previous => [...added, ...previous.filter(item => !added.some(value => value.id === item.id))]);
@@ -328,6 +399,8 @@ export function HomePage() {
     if (query && !`${item.title} ${item.author ?? ""} ${job.title} ${job.url}`.toLowerCase().includes(query)) return false;
     if (queueFilter === "active") return item.status === "downloading" || item.status === "processing";
     if (queueFilter === "queued") return item.status === "queued";
+    if (queueFilter === "paused") return item.status === "paused";
+    if (queueFilter === "failed") return item.status === "failed" || item.status === "partial";
     if (queueFilter === "completed") return item.status === "completed";
     return true;
   });
@@ -364,7 +437,7 @@ export function HomePage() {
               {serviceReady ? <><Activity className="size-3.5 text-emerald-400" aria-hidden="true" /><span className="text-emerald-300">Ready</span></>
                 : <><AlertCircle className="size-3.5 text-amber-400" aria-hidden="true" /><span className="text-neutral-300">{serviceError ? "Retrying…" : "Starting…"}</span></>}
             </div>
-            <button type="button" className={primaryButton} onClick={() => { setTab("queue"); window.requestAnimationFrame(() => { document.getElementById("new-download")?.scrollIntoView({ behavior: "smooth", block: "start" }); document.getElementById("video-url")?.focus({ preventScroll: true }); }); }}>
+            <button type="button" className={primaryButton} onClick={openDownloadForm}>
               <Plus className="size-4" aria-hidden="true" /><span className="hidden sm:inline">Add links</span><span className="sm:hidden">Add</span>
             </button>
           </div>
@@ -377,8 +450,11 @@ export function HomePage() {
         {storageWarnings.map(warning => <div key={warning.path} role="alert" className="flex items-start gap-2 rounded-xl border border-amber-800/60 bg-amber-950/40 px-4 py-3 text-sm text-amber-200"><HardDrive className="mt-0.5 size-4 shrink-0" aria-hidden="true" /><span className="min-w-0 break-words">Low disk space: {warning.path} has less than 5% free. Downloads will continue. Free up space on this disk.</span></div>)}
         {pollError && <div role="alert" className="flex items-start gap-2 rounded-xl border border-amber-800/60 bg-amber-950/40 px-4 py-3 text-sm text-amber-200"><AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />{pollError}</div>}
         {actionError && <div role="alert" className="flex items-start gap-2 rounded-xl border border-red-900 bg-red-950/40 px-4 py-3 text-sm text-red-200"><X className="mt-0.5 size-4 shrink-0" aria-hidden="true" />{actionError}</div>}
+        {(closeGuardError || closeGuardUnavailable) && <div role="alert" className="flex items-start gap-2 rounded-xl border border-red-900 bg-red-950/40 px-4 py-3 text-sm text-red-200"><X className="mt-0.5 size-4 shrink-0" aria-hidden="true" />{closeGuardError || "The app could not protect unsaved settings on exit. Save your changes before closing."}</div>}
 
         {tab === "queue" && <QueuePage
+          downloadFormOpen={downloadFormOpen}
+          setDownloadFormOpen={setDownloadFormOpen}
           url={url}
           setUrl={setUrl}
           batchMode={batchMode}
@@ -411,6 +487,8 @@ export function HomePage() {
           totalCurrentSpeed={totalCurrentSpeed}
           completedQueueCount={completedQueueCount}
           queuedCount={queuedCount}
+          pausedCount={pausedCount}
+          failedCount={failedCount}
           jobs={jobs}
           batchAction={batchAction}
           clearCompleted={() => clearCompleted(visibleQueueRows)}
@@ -433,6 +511,7 @@ export function HomePage() {
         />}
 
         {tab === "library" && <LibraryPage
+          onAddLinks={openDownloadForm}
           serviceReady={serviceReady}
           libraryJobs={libraryJobs}
           visibleLibraryJobs={visibleLibraryJobs}

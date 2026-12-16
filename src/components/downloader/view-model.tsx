@@ -29,7 +29,7 @@ export type Draft = Inspection & {
   selectedPlaylistIndexes: number[];
   playlistExpanded: boolean;
 };
-export type QueueFilter = "all" | "active" | "queued" | "completed";
+export type QueueFilter = "all" | "active" | "queued" | "paused" | "failed" | "completed";
 export type LibraryFilter = "all" | "video" | "audio";
 export type QueueRow = { job: DownloadJob; item: QueueItem };
 
