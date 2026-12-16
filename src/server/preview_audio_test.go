@@ -23,7 +23,7 @@ import (
 // and decorrelated channels, exercising joint-stereo transitions/reservoirs.
 func previewMP3Fixture(t *testing.T) []byte {
 	t.Helper()
-	encoder, err := mp3.NewEncoder(mp3.EncoderConfig{SampleRate: 44100, Channels: 2, Bitrate: 192000, RateControl: mp3.RateControlFast})
+	encoder, err := mp3.NewEncoder(mp3.EncoderConfig{SampleRate: 44100, Channels: 2, Bitrate: 192000})
 	if err != nil {
 		t.Fatal(err)
 	}
