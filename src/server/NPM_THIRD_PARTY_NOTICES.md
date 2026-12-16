@@ -9,13 +9,13 @@ Generated from production dependencies in the root `package-lock.json` with `lic
 | `@dnd-kit/sortable@10.0.0` | `10.0.0` | MIT | [repository](https://github.com/clauderic/dnd-kit) | [text](licenses/npm/-dnd-kit-sortable-10.0.0-75007c69.txt) |
 | `@dnd-kit/utilities@3.2.2` | `3.2.2` | MIT | [repository](https://github.com/clauderic/dnd-kit) | [text](licenses/npm/-dnd-kit-utilities-3.2.2-676033e8.txt) |
 | `@fontsource-variable/geist@5.3.0` | `5.3.0` | OFL-1.1 | [repository](https://github.com/fontsource/font-files) | [text](licenses/npm/-fontsource-variable-geist-5.3.0-879d838b.txt) |
-| `@types/react@19.3.0` | `19.3.0` | MIT | [repository](https://github.com/DefinitelyTyped/DefinitelyTyped) | [text](licenses/npm/-types-react-19.3.0-04c98f24.txt) |
+| `@types/react@19.3.3` | `19.3.3` | MIT | [repository](https://github.com/DefinitelyTyped/DefinitelyTyped) | [text](licenses/npm/-types-react-19.3.3-50d352cf.txt) |
 | `cookie@1.1.1` | `1.1.1` | MIT | [repository](https://github.com/jshttp/cookie) | [text](licenses/npm/cookie-1.1.1-51314e74.txt) |
 | `csstype@3.2.3` | `3.2.3` | MIT | [repository](https://github.com/frenic/csstype) | [text](licenses/npm/csstype-3.2.3-d7516620.txt) |
-| `lucide-react@1.70.0` | `1.70.0` | ISC | [repository](https://github.com/lucide-icons/lucide) | [text](licenses/npm/lucide-react-1.70.0-f45f33b2.txt) |
+| `lucide-react@1.84.0` | `1.84.0` | ISC | [repository](https://github.com/lucide-icons/lucide) | [text](licenses/npm/lucide-react-1.84.0-daa6e901.txt) |
 | `react-dom@19.3.1` | `19.3.1` | MIT | [repository](https://github.com/react/react) | [text](licenses/npm/react-dom-19.3.1-7e691db2.txt) |
-| `react-router-dom@7.18.5` | `7.18.5` | MIT | [repository](https://github.com/remix-run/react-router) | [text](licenses/npm/react-router-dom-7.18.5-db749446.txt) |
-| `react-router@7.18.5` | `7.18.5` | MIT | [repository](https://github.com/remix-run/react-router) | [text](licenses/npm/react-router-7.18.5-f4b60b05.txt) |
+| `react-router-dom@7.18.7` | `7.18.7` | MIT | [repository](https://github.com/remix-run/react-router) | [text](licenses/npm/react-router-dom-7.18.7-e7e907b6.txt) |
+| `react-router@7.18.7` | `7.18.7` | MIT | [repository](https://github.com/remix-run/react-router) | [text](licenses/npm/react-router-7.18.7-a6b3dbb0.txt) |
 | `react@19.3.1` | `19.3.1` | MIT | [repository](https://github.com/react/react) | [text](licenses/npm/react-19.3.1-f4529719.txt) |
 | `scheduler@0.28.0` | `0.28.0` | MIT | [repository](https://github.com/react/react) | [text](licenses/npm/scheduler-0.28.0-e06edbe7.txt) |
 | `set-cookie-parser@2.7.3` | `2.7.3` | MIT | [repository](https://github.com/nfriedly/set-cookie-parser) | [text](licenses/npm/set-cookie-parser-2.7.3-36f6c3ac.txt) |
