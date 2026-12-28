@@ -1085,6 +1085,45 @@ describe("Downloader UI and Go API integration", () => {
     expect(requests.filter(item => item.path === "/api/jobs" && !item.method)).toHaveLength(1);
   });
 
+  test("applies compact SSE progress deltas without replacing files or polling the full queue", async () => {
+    rows = [{
+      ...job,
+      id: "delta-job",
+      kind: "video",
+      title: "Delta video",
+      status: "downloading",
+      mediaType: "video",
+      progress: 10,
+      downloadedBytes: 100,
+      totalBytes: 1000,
+      speedBytesPerSec: 10,
+      etaSeconds: 90,
+      totalCount: 1,
+      files: [{ id: "keep-file", name: "keep.mp4", size: 1000 }],
+      items: [{ index: 1, videoId: "abcdefghijk", title: "Delta video", status: "downloading", progress: 10, downloadedBytes: 100, totalBytes: 1000, speedBytesPerSec: 10, etaSeconds: 90 }],
+    }];
+    liveEvent = {
+      type: "job-progress",
+      jobProgress: {
+        jobId: "delta-job",
+        status: "downloading",
+        progress: 50,
+        currentItem: "Delta video",
+        downloadedBytes: 500,
+        totalBytes: 1000,
+        speedBytesPerSec: 100,
+        etaSeconds: 5,
+        activeItemCount: 1,
+        item: { index: 1, status: "downloading", progress: 50, downloadedBytes: 500, totalBytes: 1000, speedBytesPerSec: 100, etaSeconds: 5 },
+      },
+    };
+    await remount();
+    await connect();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(container.textContent).toContain("Downloading 50%");
+    expect(requests.filter(item => item.path === "/api/jobs" && !item.method)).toHaveLength(1);
+  });
+
   test("shows a downloaded track waiting for a conversion slot separately from active conversion", async () => {
     const audioItem = { index: 1, videoId: "abcdefghijk", title: "Waiting track", status: "processing", progress: 100, downloadedBytes: 1000, totalBytes: 1000, speedBytesPerSec: 0, etaSeconds: 0 };
     rows = [{

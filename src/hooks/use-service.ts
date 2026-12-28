@@ -8,7 +8,7 @@ import { desktopBridge, reportDesktopSmokeStage } from "../lib/desktop";
 import { clampLibrarySearch } from "../lib/library-search";
 import {
   api, streamServiceEvents,
-  type AppSettings, type BuildInfo, type DownloadJob, type LibraryPageResponse, type LibraryQuery, type RuntimeSettingSources, type RuntimeSettingValues, type ServiceConnection, type ServiceEvent, type ServiceHealth, type UpdateStatus,
+  type AppSettings, type BuildInfo, type DownloadJob, type JobProgressEvent, type JobProgressItem, type LibraryPageResponse, type LibraryQuery, type QueueItem, type RuntimeSettingSources, type RuntimeSettingValues, type ServiceConnection, type ServiceEvent, type ServiceHealth, type UpdateStatus,
 } from "../lib/downloader";
 import {
   builtInServiceConnection, errorMessage, notificationAPI, queueItemsFor, terminalNotification,
@@ -19,6 +19,60 @@ import {
 export function reconcileQueueJobs(previous: DownloadJob[], incoming: DownloadJob[]): DownloadJob[] {
   const ids = new Set(incoming.map(job => job.id));
   return [...incoming, ...previous.filter(job => !ids.has(job.id) && ["completed", "partial", "failed", "cancelled"].includes(job.status))];
+}
+
+function mergeQueueItemProgress(item: QueueItem, delta: JobProgressItem): QueueItem {
+  const next: QueueItem = {
+    ...item,
+    index: delta.index,
+    status: delta.status ?? item.status,
+    progress: delta.progress,
+    downloadedBytes: delta.downloadedBytes,
+    totalBytes: delta.totalBytes,
+    speedBytesPerSec: delta.speedBytesPerSec,
+    etaSeconds: delta.etaSeconds,
+    waitingToConvert: delta.waitingToConvert ?? false,
+  };
+  if (delta.error) next.error = delta.error; else delete next.error;
+  if (delta.fileId) next.fileId = delta.fileId; else delete next.fileId;
+  if (delta.fileIds) next.fileIds = delta.fileIds; else delete next.fileIds;
+  return next;
+}
+
+// Merge one compact progress delta into the resident job and its updated queue
+// item. Files and unrelated items are preserved; unknown jobs are ignored until
+// the snapshot or periodic reconciliation restores them.
+export function applyJobProgress(jobs: DownloadJob[], progress: JobProgressEvent): DownloadJob[] {
+  const jobId = progress.jobId;
+  if (!jobId) return jobs;
+  const jobIndex = jobs.findIndex(job => job.id === jobId);
+  if (jobIndex < 0) return jobs;
+  const job = jobs[jobIndex];
+  let items = job.items;
+  if (items && progress.item) {
+    const delta = progress.item;
+    const itemIndex = items.findIndex(item => item.index === delta.index);
+    if (itemIndex >= 0) {
+      const mergedItems = items.slice();
+      mergedItems[itemIndex] = mergeQueueItemProgress(items[itemIndex], delta);
+      items = mergedItems;
+    }
+  }
+  const updated: DownloadJob = {
+    ...job,
+    ...(progress.status ? { status: progress.status } : {}),
+    progress: progress.progress,
+    downloadedBytes: progress.downloadedBytes,
+    totalBytes: progress.totalBytes,
+    speedBytesPerSec: progress.speedBytesPerSec,
+    etaSeconds: progress.etaSeconds,
+    ...(progress.activeItemCount !== undefined ? { activeItemCount: progress.activeItemCount } : {}),
+    ...(progress.currentItem !== undefined ? { currentItem: progress.currentItem } : {}),
+    ...(items ? { items } : {}),
+  };
+  const next = jobs.slice();
+  next[jobIndex] = updated;
+  return next;
 }
 
 // Preserve locally changed fields while adopting unrelated authoritative updates.
@@ -459,6 +513,8 @@ export function useService() {
         applyServerSettings(event.settings);
         if (event.settingsSources) setRuntimeSettingSources(event.settingsSources);
         if (event.settingsEffective) setRuntimeSettingValues(event.settingsEffective);
+      } else if (event.type === "job-progress" && event.jobProgress) {
+        setJobs(previous => applyJobProgress(previous, event.jobProgress!));
       } else if (event.job) {
         maybeNotifyTerminal(event.job);
         mergeLiveJob(event.job);

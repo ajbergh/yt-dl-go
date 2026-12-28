@@ -13,10 +13,51 @@ type serviceEvent struct {
 	Type              string            `json:"type"`
 	Job               *Job              `json:"job,omitempty"`
 	JobID             string            `json:"jobId,omitempty"`
+	JobProgress       *jobProgressEvent `json:"jobProgress,omitempty"`
 	Jobs              *[]Job            `json:"jobs,omitempty"`
 	Settings          *AppSettings      `json:"settings,omitempty"`
 	SettingsSources   map[string]string `json:"settingsSources,omitempty"`
 	SettingsEffective map[string]any    `json:"settingsEffective,omitempty"`
+}
+
+type jobProgressItem struct {
+	Index            int      `json:"index"`
+	Status           string   `json:"status"`
+	Progress         *float64 `json:"progress"`
+	DownloadedBytes  int64    `json:"downloadedBytes"`
+	TotalBytes       int64    `json:"totalBytes"`
+	SpeedBytesPerSec int64    `json:"speedBytesPerSec"`
+	ETASeconds       int64    `json:"etaSeconds"`
+	Error            string   `json:"error,omitempty"`
+	FileID           string   `json:"fileId,omitempty"`
+	FileIDs          []string `json:"fileIds,omitempty"`
+	WaitingToConvert bool     `json:"waitingToConvert,omitempty"`
+}
+
+// jobProgressEvent is the compact incremental progress payload. It updates an
+// existing job and at most one queue item without resending files or the full
+// playlist on every progress tick.
+type jobProgressEvent struct {
+	JobID            string           `json:"jobId"`
+	Status           string           `json:"status,omitempty"`
+	Progress         *float64         `json:"progress"`
+	CurrentItem      string           `json:"currentItem,omitempty"`
+	DownloadedBytes  int64            `json:"downloadedBytes"`
+	TotalBytes       int64            `json:"totalBytes"`
+	SpeedBytesPerSec int64            `json:"speedBytesPerSec"`
+	ETASeconds       int64            `json:"etaSeconds"`
+	ActiveItemCount  int              `json:"activeItemCount"`
+	Item             *jobProgressItem `json:"item,omitempty"`
+}
+
+const clientEventBuffer = 128
+
+func cloneProgress(value *float64) *float64 {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
 }
 
 type eventBroker struct {
@@ -34,7 +75,7 @@ func newEventBroker() *eventBroker {
 func (b *eventBroker) close() { b.closeOnce.Do(func() { close(b.done) }) }
 
 func (b *eventBroker) subscribe() chan serviceEvent {
-	ch := make(chan serviceEvent, 128)
+	ch := make(chan serviceEvent, clientEventBuffer)
 	b.mu.Lock()
 	b.clients[ch] = struct{}{}
 	b.mu.Unlock()
@@ -50,6 +91,95 @@ func (b *eventBroker) unsubscribe(ch chan serviceEvent) {
 	b.mu.Unlock()
 }
 
+func progressEventJobID(event serviceEvent) string {
+	if event.JobProgress != nil && event.JobProgress.JobID != "" {
+		return event.JobProgress.JobID
+	}
+	if event.JobID != "" {
+		return event.JobID
+	}
+	if event.Job != nil {
+		return event.Job.ID
+	}
+	return ""
+}
+
+type progressCoalesceKey struct {
+	jobID     string
+	itemIndex int
+}
+
+func progressEventKey(event serviceEvent) progressCoalesceKey {
+	key := progressCoalesceKey{jobID: progressEventJobID(event)}
+	if event.JobProgress != nil && event.JobProgress.Item != nil {
+		key.itemIndex = event.JobProgress.Item.Index
+	}
+	return key
+}
+
+// compactClientEvents keeps slow clients bounded without losing state changes
+// to progress bursts. Duplicate pending progress for the same job item is
+// coalesced to its latest update, then older progress is dropped before any
+// state event.
+func compactClientEvents(events []serviceEvent, capacity int) []serviceEvent {
+	keep := make([]bool, len(events))
+	latestProgress := make(map[progressCoalesceKey]int)
+	for index, event := range events {
+		if event.Type == "job-progress" {
+			key := progressEventKey(event)
+			if previous, ok := latestProgress[key]; ok {
+				keep[previous] = false
+			}
+			latestProgress[key] = index
+		}
+		keep[index] = true
+	}
+	retained := make([]serviceEvent, 0, len(events))
+	for index, event := range events {
+		if keep[index] {
+			retained = append(retained, event)
+		}
+	}
+	for len(retained) > capacity {
+		dropped := false
+		for index, event := range retained {
+			if event.Type != "job-progress" {
+				continue
+			}
+			retained = append(retained[:index], retained[index+1:]...)
+			dropped = true
+			break
+		}
+		if !dropped {
+			retained = retained[len(retained)-capacity:]
+			break
+		}
+	}
+	return retained
+}
+
+func (b *eventBroker) enqueueSlowClient(ch chan serviceEvent, event serviceEvent) {
+	buffered := make([]serviceEvent, 0, cap(ch)+1)
+	for {
+		select {
+		case pending := <-ch:
+			buffered = append(buffered, pending)
+		default:
+			buffered = append(buffered, event)
+			goto compact
+		}
+	}
+compact:
+	retained := compactClientEvents(buffered, cap(ch))
+	for _, pending := range retained {
+		select {
+		case ch <- pending:
+		default:
+			return
+		}
+	}
+}
+
 func (b *eventBroker) publish(event serviceEvent) {
 	if b == nil {
 		return
@@ -61,16 +191,10 @@ func (b *eventBroker) publish(event serviceEvent) {
 		select {
 		case ch <- event:
 		default:
-			// Preserve recent state for a slow client rather than blocking all
-			// workers on a UI connection. Periodic reconciliation repairs gaps.
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- event:
-			default:
-			}
+			// Preserve state changes for a slow client rather than blocking all
+			// workers on a UI connection. Progress is coalesced or dropped first;
+			// periodic reconciliation repairs any remaining state gaps.
+			b.enqueueSlowClient(ch, event)
 		}
 	}
 	b.mu.Unlock()
@@ -92,6 +216,46 @@ func (s *server) publishJobEventLocked(eventType string, j *jobState) {
 	}
 	job := snapshot(j)
 	s.events.publish(serviceEvent{Type: eventType, Job: &job, JobID: j.ID})
+}
+
+func jobProgressSnapshotLocked(j *jobState, index int) *jobProgressEvent {
+	progress := &jobProgressEvent{
+		JobID:            j.ID,
+		Status:           j.Status,
+		Progress:         cloneProgress(j.Progress),
+		CurrentItem:      j.CurrentItem,
+		DownloadedBytes:  j.DownloadedBytes,
+		TotalBytes:       j.TotalBytes,
+		SpeedBytesPerSec: j.SpeedBytesPerSec,
+		ETASeconds:       j.ETASeconds,
+		ActiveItemCount:  j.ActiveItemCount,
+	}
+	if index >= 1 && index <= len(j.Items) {
+		item := &j.Items[index-1]
+		progress.Item = &jobProgressItem{
+			Index:            item.Index,
+			Status:           item.Status,
+			Progress:         cloneProgress(item.Progress),
+			DownloadedBytes:  item.DownloadedBytes,
+			TotalBytes:       item.TotalBytes,
+			SpeedBytesPerSec: item.SpeedBytesPerSec,
+			ETASeconds:       item.ETASeconds,
+			Error:            item.Error,
+			FileID:           item.FileID,
+			FileIDs:          append([]string(nil), item.FileIDs...),
+			WaitingToConvert: item.WaitingToConvert,
+		}
+	}
+	return progress
+}
+
+func (s *server) publishJobProgressLocked(j *jobState, index int) {
+	if s == nil || s.events == nil || j == nil || !s.events.hasClients() {
+		return
+	}
+	s.events.publish(serviceEvent{
+		Type: "job-progress", JobID: j.ID, JobProgress: jobProgressSnapshotLocked(j, index),
+	})
 }
 
 func (s *server) publishDeletedEventLocked(jobID string) {

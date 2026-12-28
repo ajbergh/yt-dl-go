@@ -183,6 +183,7 @@ type server struct {
 	activeDownloads     int
 	activeDownloadJobs  int
 	activeItems         int
+	pendingEnqueues     int
 	activeConversions   int
 	convertSlots        int
 	unthrottleMu        sync.Mutex
@@ -205,6 +206,38 @@ type server struct {
 	bandwidth           *bandwidthLimiter
 	audioTransport      audioTransportState
 	events              *eventBroker
+	fileRemoveAll       func(string) error
+	fileRemove          func(string) error
+	fileReadDir         func(string) ([]os.DirEntry, error)
+	fileMkdirAll        func(string, os.FileMode) error
+}
+
+func (s *server) removeAll(path string) error {
+	if s != nil && s.fileRemoveAll != nil {
+		return s.fileRemoveAll(path)
+	}
+	return os.RemoveAll(path)
+}
+
+func (s *server) removeFile(path string) error {
+	if s != nil && s.fileRemove != nil {
+		return s.fileRemove(path)
+	}
+	return os.Remove(path)
+}
+
+func (s *server) readDir(path string) ([]os.DirEntry, error) {
+	if s != nil && s.fileReadDir != nil {
+		return s.fileReadDir(path)
+	}
+	return os.ReadDir(path)
+}
+
+func (s *server) mkdirAll(path string, mode os.FileMode) error {
+	if s != nil && s.fileMkdirAll != nil {
+		return s.fileMkdirAll(path, mode)
+	}
+	return os.MkdirAll(path, mode)
 }
 
 func runtimeSettingSources(settings AppSettings, cfg config) map[string]string {
@@ -246,10 +279,11 @@ func terminal(status string) bool {
 	return status == "completed" || status == "partial" || status == "failed" || status == "cancelled"
 }
 
-// activeJobCountLocked counts jobs that still occupy the download backlog.
+// activeJobCountLocked counts jobs that still occupy the download backlog,
+// including enqueues reserving capacity while their directories are created.
 // Finished Library records do not consume MAX_JOBS capacity.
 func (s *server) activeJobCountLocked() int {
-	count := 0
+	count := s.pendingEnqueues
 	for _, job := range s.jobs {
 		switch job.Status {
 		case "queued", "downloading", "processing", "paused":
@@ -1014,12 +1048,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// Removing a job drops history and working files. The library media
 		// in the user's download folder is preserved.
-		if err := removeManagedCopies(j); err != nil {
+		j.deleting = true
+		j.jobRemovalPending = true
+		if err := s.removeManagedCopiesLocked(j); err != nil {
+			s.abortJobRemovalLocked(j)
 			fail(w, 500, "Could not remove the job's working files")
 			return
 		}
-		j.deleting = true
-		j.jobRemovalPending = true
 		if err := s.persistOperationLocked("delete job", j.ID, func(store *jobStore) error {
 			return store.deleteJob(j.ID)
 		}); err != nil {
@@ -1062,18 +1097,36 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if err := removeOutputCopies(j); err != nil {
-			_ = s.persistJobLocked(j)
+		plans, err := planOutputCopyRemoval(j)
+		if err != nil {
 			fail(w, 500, "Could not delete the library files")
-			return
-		}
-		if err := removeManagedCopies(j); err != nil {
-			_ = s.persistJobLocked(j)
-			fail(w, 500, "Library files were deleted, but working files could not be removed")
 			return
 		}
 		j.deleting = true
 		j.jobRemovalPending = true
+		s.mu.Unlock()
+		applied, removeErr := s.performOutputCopyRemoval(plans)
+		s.mu.Lock()
+		if s.jobs[j.ID] != j || j.removed {
+			// Unreachable while removal flags are held, but keep any partial
+			// removals and clear exclusivity flags defensively.
+			applyOutputCopyRemovalsLocked(j, applied)
+			j.deleting, j.jobRemovalPending = false, false
+			log.Printf("delete job all job=%s: job changed during output removal (removed=%d)", j.ID, len(applied))
+			fail(w, 500, "Could not delete the library files")
+			return
+		}
+		applyOutputCopyRemovalsLocked(j, applied)
+		if removeErr != nil {
+			s.abortJobRemovalLocked(j)
+			fail(w, 500, "Could not delete the library files")
+			return
+		}
+		if err := s.removeManagedCopiesLocked(j); err != nil {
+			s.abortJobRemovalLocked(j)
+			fail(w, 500, "Library files were deleted, but working files could not be removed")
+			return
+		}
 		if err := s.persistOperationLocked("delete job", j.ID, func(store *jobStore) error {
 			return store.deleteJob(j.ID)
 		}); err != nil {
@@ -1353,8 +1406,8 @@ func (s *server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func discardPausedParts(j *jobState) error {
-	entries, err := os.ReadDir(j.dir)
+func (s *server) discardPausedPartsInDir(dir string) error {
+	entries, err := s.readDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -1363,7 +1416,7 @@ func discardPausedParts(j *jobState) error {
 	}
 	for _, entry := range entries {
 		if strings.HasSuffix(entry.Name(), ".part") || strings.Contains(entry.Name(), ".source.") {
-			if err := os.Remove(filepath.Join(j.dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := s.removeFile(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
@@ -1372,8 +1425,20 @@ func discardPausedParts(j *jobState) error {
 }
 
 // Called only while the job has no running worker. Finalized media is retained.
+// The job's deleting flag blocks concurrent mutations while directory I/O runs
+// without the global server lock.
 func (s *server) discardResumableOutputLocked(j *jobState) error {
-	if err := discardPausedParts(j); err != nil {
+	if j == nil || s.jobs[j.ID] != j || j.removed {
+		return errors.New("job changed while removing unfinished output")
+	}
+	dir := j.dir
+	s.mu.Unlock()
+	err := s.discardPausedPartsInDir(dir)
+	s.mu.Lock()
+	if s.jobs[j.ID] != j || j.removed {
+		return errors.New("job changed while removing unfinished output")
+	}
+	if err != nil {
 		return fmt.Errorf("could not remove unfinished output: %w", err)
 	}
 	if err := s.persistOperationLocked("delete resumable download state", j.ID, func(store *jobStore) error {
@@ -1384,6 +1449,103 @@ func (s *server) discardResumableOutputLocked(j *jobState) error {
 	}
 	s.recordPersistenceSuccess()
 	return nil
+}
+
+// removeManagedCopiesLocked removes the private work directory without holding
+// s.mu. Callers must set the job's removal flags before calling so concurrent
+// resume, delete, or start operations cannot race the filesystem work.
+func (s *server) removeManagedCopiesLocked(j *jobState) error {
+	if j == nil || j.removed || s.jobs[j.ID] != j {
+		return errors.New("job changed while removing working files")
+	}
+	dir := j.dir
+	s.mu.Unlock()
+	err := s.removeAll(dir)
+	s.mu.Lock()
+	if j.removed || s.jobs[j.ID] != j {
+		return errors.New("job changed while removing working files")
+	}
+	if err != nil {
+		return err
+	}
+	markManagedCopiesRemoved(j)
+	return nil
+}
+
+type outputCopyRemoval struct {
+	fileIndex       int
+	fileID          string
+	mediaPath       string
+	subtitlePath    string
+	removeMedia     bool
+	removeSubtitle  bool
+	mediaRemoved    bool
+	subtitleRemoved bool
+}
+
+// planOutputCopyRemoval validates every path before any file is unlinked.
+func planOutputCopyRemoval(j *jobState) ([]outputCopyRemoval, error) {
+	plans := make([]outputCopyRemoval, 0, len(j.Files))
+	for index, file := range j.Files {
+		if file.PublishedAvailable {
+			if err := validateOutputCopy(j, file); err != nil {
+				return nil, err
+			}
+		}
+		if file.Subtitle != nil && file.Subtitle.PublishedAvailable {
+			if err := validateSubtitleOutputCopy(j, *file.Subtitle); err != nil {
+				return nil, err
+			}
+		}
+		plan := outputCopyRemoval{fileIndex: index, fileID: file.ID}
+		if file.Subtitle != nil && file.Subtitle.PublishedAvailable {
+			plan.removeSubtitle, plan.subtitlePath = true, file.Subtitle.OutputPath
+		}
+		if file.PublishedAvailable {
+			plan.removeMedia, plan.mediaPath = true, file.OutputPath
+		}
+		if plan.removeSubtitle || plan.removeMedia {
+			plans = append(plans, plan)
+		}
+	}
+	return plans, nil
+}
+
+func (s *server) performOutputCopyRemoval(plans []outputCopyRemoval) ([]outputCopyRemoval, error) {
+	applied := make([]outputCopyRemoval, 0, len(plans))
+	for _, plan := range plans {
+		if plan.removeSubtitle {
+			if err := s.removeFile(plan.subtitlePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return applied, err
+			}
+			plan.subtitleRemoved = true
+		}
+		if plan.removeMedia {
+			if err := s.removeFile(plan.mediaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				applied = append(applied, plan)
+				return applied, err
+			}
+			plan.mediaRemoved = true
+		}
+		applied = append(applied, plan)
+	}
+	return applied, nil
+}
+
+func applyOutputCopyRemovalsLocked(j *jobState, applied []outputCopyRemoval) {
+	for _, removal := range applied {
+		if removal.fileIndex < 0 || removal.fileIndex >= len(j.Files) || j.Files[removal.fileIndex].ID != removal.fileID {
+			continue
+		}
+		file := &j.Files[removal.fileIndex]
+		if removal.subtitleRemoved && file.Subtitle != nil {
+			file.Subtitle.PublishedAvailable = false
+		}
+		if removal.mediaRemoved {
+			file.PublishedAvailable = false
+		}
+		syncStoredFile(j, *file)
+	}
 }
 
 func (s *server) create(w http.ResponseWriter, r *http.Request) {
@@ -1511,12 +1673,13 @@ func (s *server) enqueueJobWithFallback(w http.ResponseWriter, u, kind, quality,
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.ctx.Err() != nil {
+		s.mu.Unlock()
 		fail(w, 503, "Downloader service is stopping")
 		return
 	}
 	if s.activeJobCountLocked() >= s.cfg.maxJobs {
+		s.mu.Unlock()
 		fail(w, 429, "Active job capacity reached; wait for a job to finish or cancel one")
 		return
 	}
@@ -1545,12 +1708,14 @@ func (s *server) enqueueJobWithFallback(w http.ResponseWriter, u, kind, quality,
 			videoStrategy = outputSettings.DefaultVideoStrategy
 		}
 		if !validVideoStrategy(videoStrategy) {
+			s.mu.Unlock()
 			fail(w, 400, "videoStrategy must be best, compatibility, vp9, or av1")
 			return
 		}
 	}
 	category, err := resolveJobCategory(outputSettings, requestedCategory)
 	if err != nil {
+		s.mu.Unlock()
 		fail(w, 400, err.Error())
 		return
 	}
@@ -1579,15 +1744,38 @@ func (s *server) enqueueJobWithFallback(w http.ResponseWriter, u, kind, quality,
 	j.dir = libraryWorkDir(j.Job)
 	folderMode, modeErr := parseOutputMode(j.OutputFolderMode)
 	if modeErr != nil {
+		s.mu.Unlock()
 		fail(w, 500, "Invalid download folder permissions")
 		return
 	}
-	if err := os.MkdirAll(j.DownloadLocation, folderMode); err != nil {
-		fail(w, 500, "Cannot create library folder")
+	// Reserve backlog capacity while directory creation and persistence run
+	// without the global lock. The job is not visible to the scheduler until
+	// both directories exist and its initial state is persisted.
+	s.pendingEnqueues++
+	s.mu.Unlock()
+	mkdirErr := s.mkdirAll(j.DownloadLocation, folderMode)
+	mkdirStage := 1
+	if mkdirErr == nil {
+		mkdirStage = 2
+		mkdirErr = s.mkdirAll(j.dir, 0700)
+	}
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.pendingEnqueues--
+		dir := j.dir
+		s.mu.Unlock()
+		_ = s.removeAll(dir)
+		fail(w, 503, "Downloader service is stopping")
 		return
 	}
-	if err := os.MkdirAll(j.dir, 0700); err != nil {
-		fail(w, 500, "Cannot create download working folder")
+	if mkdirErr != nil {
+		s.pendingEnqueues--
+		s.mu.Unlock()
+		if mkdirStage == 1 {
+			fail(w, 500, "Cannot create library folder")
+		} else {
+			fail(w, 500, "Cannot create download working folder")
+		}
 		return
 	}
 	if kind == "video" {
@@ -1596,16 +1784,22 @@ func (s *server) enqueueJobWithFallback(w http.ResponseWriter, u, kind, quality,
 	}
 	s.refreshAllQueueItemsLocked(j)
 	if err := s.persistJobSnapshotLocked(j, "create job"); err != nil {
-		_ = os.RemoveAll(j.dir)
+		s.pendingEnqueues--
+		dir := j.dir
+		s.mu.Unlock()
+		_ = s.removeAll(dir)
 		fail(w, 500, "Cannot persist download job")
 		return
 	}
 	s.jobs[j.ID], s.order = j, append(s.order, j.ID)
+	s.pendingEnqueues--
 	s.publishJobEventLocked("job-created", j)
 	if !startPaused {
 		s.notifySchedulerLocked()
 	}
-	reply(w, 202, snapshot(j))
+	result := snapshot(j)
+	s.mu.Unlock()
+	reply(w, 202, result)
 }
 
 // issueTicket creates a short-lived random capability for a stopped job's ZIP

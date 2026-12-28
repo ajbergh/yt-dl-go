@@ -514,42 +514,9 @@ func validateSubtitleOutputCopy(j *jobState, subtitle subtitleFile) error {
 	return validateSubtitleManagedName(subtitle.OutputName, subtitle.Format)
 }
 
-func removeOutputCopies(j *jobState) error {
-	for _, file := range j.Files {
-		if file.PublishedAvailable {
-			if err := validateOutputCopy(j, file); err != nil {
-				return err
-			}
-		}
-		if file.Subtitle != nil && file.Subtitle.PublishedAvailable {
-			if err := validateSubtitleOutputCopy(j, *file.Subtitle); err != nil {
-				return err
-			}
-		}
-	}
-	for index := range j.Files {
-		file := &j.Files[index]
-		if file.Subtitle != nil && file.Subtitle.PublishedAvailable {
-			if err := os.Remove(file.Subtitle.OutputPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			file.Subtitle.PublishedAvailable = false
-		}
-		if file.PublishedAvailable {
-			if err := os.Remove(file.OutputPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			file.PublishedAvailable = false
-		}
-		syncStoredFile(j, *file)
-	}
-	return nil
-}
-
-func removeManagedCopies(j *jobState) error {
-	if err := os.RemoveAll(j.dir); err != nil {
-		return err
-	}
+// markManagedCopiesRemoved updates in-memory metadata after the private work
+// directory has been removed. Callers hold s.mu and perform RemoveAll outside it.
+func markManagedCopiesRemoved(j *jobState) {
 	for index := range j.Files {
 		j.Files[index].ManagedAvailable = false
 		j.Files[index].ThumbnailLocalAvailable = false
@@ -577,7 +544,6 @@ func removeManagedCopies(j *jobState) error {
 			}
 		}
 	}
-	return nil
 }
 
 // removeManagedCopyForFile removes one private media item and its managed

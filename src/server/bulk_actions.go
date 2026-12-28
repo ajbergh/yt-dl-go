@@ -107,7 +107,7 @@ func (s *server) handleBulkJobs(w http.ResponseWriter, r *http.Request) {
 		if request.Action == "delete" {
 			job.deleting = true
 			job.jobRemovalPending = true
-			if err := removeManagedCopies(job); err != nil {
+			if err := s.removeManagedCopiesLocked(job); err != nil {
 				s.abortJobRemovalLocked(job)
 				response.Failures = append(response.Failures, bulkJobFailure{id, "Could not remove the job's private managed files: " + err.Error()})
 				continue

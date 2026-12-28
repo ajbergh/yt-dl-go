@@ -198,11 +198,39 @@ export interface ServiceConnection {
   token: string;
 }
 
+export interface JobProgressItem {
+  index: number;
+  status: JobStatus;
+  progress: number | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  etaSeconds: number;
+  error?: string;
+  fileId?: string;
+  fileIds?: string[];
+  waitingToConvert?: boolean;
+}
+
+export interface JobProgressEvent {
+  jobId: string;
+  status?: JobStatus;
+  progress: number | null;
+  currentItem?: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  etaSeconds: number;
+  activeItemCount?: number;
+  item?: JobProgressItem;
+}
+
 export interface ServiceEvent {
   id?: number;
   type: "snapshot" | "job-created" | "job-progress" | "job-status" | "job-file-finalized" | "job-error" | "job-deleted" | "settings-changed" | string;
   job?: DownloadJob;
   jobId?: string;
+  jobProgress?: JobProgressEvent;
   jobs?: DownloadJob[];
   settings?: AppSettings;
   settingsSources?: RuntimeSettingSources;
