@@ -412,13 +412,17 @@ func (s *server) runNativeRangePipeline(ctx context.Context, client *http.Client
 						attemptRead += n
 						liveBytes.Add(n)
 						emitLive(false)
-						if bytesProgressCb != nil {
-							bytesProgressCb(n)
-						}
 					}
 					err = s.readNativeRangeWithAcquired(ctx, client, profile, format(), &chunk, observer.acquired, chunkBytesCb)
-					if err != nil && attemptRead > 0 {
+					if err == nil {
+						if attemptRead > 0 && bytesProgressCb != nil {
+							bytesProgressCb(attemptRead)
+						}
+					} else if attemptRead > 0 {
+						// A failed attempt is not delivered progress; undo its live bytes
+						// and report the corrected total before any retry.
 						liveBytes.Add(-attemptRead)
+						emitLive(true)
 					}
 					if err == nil || ctx.Err() != nil || !isTransientChunkFailure(err) {
 						break

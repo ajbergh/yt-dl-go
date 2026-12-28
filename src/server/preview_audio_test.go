@@ -190,7 +190,12 @@ func TestInlineMP3PreviewServesWAVAndDownloadsPreserveMP3(t *testing.T) {
 		t.Fatal("saved/downloaded MP3 changed")
 	}
 	remaining, _ := filepath.Glob(filepath.Join(s.cfg.root, ".audio-preview-*.wav"))
+	if len(remaining) != 1 {
+		t.Fatalf("expected one reusable cached preview spool: %v", remaining)
+	}
+	cleanupStaleMP3Previews(s.cfg.root, 0)
+	remaining, _ = filepath.Glob(filepath.Join(s.cfg.root, ".audio-preview-*.wav"))
 	if len(remaining) != 0 {
-		t.Fatalf("temporary preview files retained: %v", remaining)
+		t.Fatalf("temporary preview files retained after cleanup: %v", remaining)
 	}
 }

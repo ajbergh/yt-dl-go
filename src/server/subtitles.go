@@ -144,6 +144,14 @@ func captionURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// captionHTTPClient reuses the shared outbound transport so consecutive
+// caption tracks in one job keep their connections warm.
+func captionHTTPClient(timeout time.Duration) *http.Client {
+	client := pooledNativeHTTPClient(timeout)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client
+}
+
 func (s *server) fetchCaptionTrack(ctx context.Context, track youtube.CaptionTrack, format string) ([]byte, error) {
 	u, err := captionURL(track.BaseURL)
 	if err != nil {
@@ -158,8 +166,7 @@ func (s *server) fetchCaptionTrack(ctx context.Context, track youtube.CaptionTra
 	if s.cfg.timeout > 0 {
 		timeout = min(s.cfg.timeout, timeout)
 	}
-	client := nativeHTTPClient(timeout)
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := captionHTTPClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

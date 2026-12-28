@@ -566,13 +566,19 @@ func TestMKVVP9CodecPrivateAndOversizedSTSZRejection(t *testing.T) {
 
 func TestManifestBoundedLookaheadByteRangeEncryptedAndFixedDASH(t *testing.T) {
 	// 1. Encrypted HLS must be marked encrypted.
-	enc := parseHLSMedia("https://cdn.example/list.m3u8", []byte("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:2,\ns1.m4s\n#EXT-X-ENDLIST\n"))
+	enc, err := parseHLSMedia("https://cdn.example/list.m3u8", []byte("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:2,\ns1.m4s\n#EXT-X-ENDLIST\n"))
+	if err != nil {
+		t.Fatalf("parse encrypted HLS: %v", err)
+	}
 	if !enc.encrypted {
 		t.Fatal("expected AES-128 HLS playlist to be flagged encrypted")
 	}
 
 	// 2. Byte-range HLS parsing and download.
-	br := parseHLSMedia("https://cdn.example/list.m3u8", []byte("#EXTM3U\n#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE=\"4@0\"\n#EXT-X-BYTERANGE:4@4\nmedia.mp4\n#EXT-X-BYTERANGE:4\nmedia.mp4\n#EXT-X-ENDLIST\n"))
+	br, err := parseHLSMedia("https://cdn.example/list.m3u8", []byte("#EXTM3U\n#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE=\"4@0\"\n#EXT-X-BYTERANGE:4@4\nmedia.mp4\n#EXT-X-BYTERANGE:4\nmedia.mp4\n#EXT-X-ENDLIST\n"))
+	if err != nil {
+		t.Fatalf("parse byte-range HLS: %v", err)
+	}
 	if br.init == nil || !br.init.hasRange || br.init.rangeStart != 0 || br.init.rangeEnd != 3 || len(br.segments) != 2 || br.segments[0].rangeStart != 4 || br.segments[1].rangeStart != 8 || br.segments[1].rangeEnd != 11 {
 		t.Fatalf("unexpected byte-range parse: init=%+v segs=%+v", br.init, br.segments)
 	}

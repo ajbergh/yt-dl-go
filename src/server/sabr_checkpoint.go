@@ -90,7 +90,13 @@ func (checkpoints *jobSABRCheckpoints) Save(path string, format *youtube.Format,
 		return errStorage
 	}
 	if state.Bytes == 0 {
-		return checkpoints.server.deleteDownloadPart(checkpoints.job, checkpoints.item, key)
+		if err := checkpoints.server.deleteDownloadPart(checkpoints.job, checkpoints.item, key); err != nil {
+			return err
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errStorage
+		}
+		return nil
 	}
 	part := downloadPart{Path: path, CompletedBytes: state.Bytes, ExpectedBytes: format.ContentLength, Itag: format.ItagNo, SourceFingerprint: downloadSourceFingerprint(checkpoints.videoID, format, checkpoints.profile), Method: "browser-sabr"}
 	if err := checkpoints.server.store.saveSABRCheckpoint(checkpoints.job.ID, checkpoints.item, key, part, state); err != nil {
@@ -98,6 +104,22 @@ func (checkpoints *jobSABRCheckpoints) Save(path string, format *youtube.Format,
 		return errStorage
 	}
 	checkpoints.server.recordPersistenceSuccess()
+	return nil
+}
+
+type sabrCheckpointResetter interface {
+	Reset(string) error
+}
+
+// Reset forgets the persisted checkpoint without unlinking the live part file.
+func (checkpoints *jobSABRCheckpoints) Reset(path string) error {
+	key, ok := checkpoints.parts[path]
+	if !ok {
+		return errStorage
+	}
+	if err := checkpoints.server.deleteDownloadPart(checkpoints.job, checkpoints.item, key); err != nil {
+		return errStorage
+	}
 	return nil
 }
 func (checkpoints *jobSABRCheckpoints) Discard(path string) error {
@@ -129,8 +151,10 @@ func (capture *sabrCapture) persistCheckpoint() error {
 		capture.checkpointedBytes = capture.totalWritten
 		return nil
 	}
-	if err := capture.file.Sync(); err != nil {
-		return errStorage
+	if capture.totalWritten > 0 {
+		if err := capture.file.Sync(); err != nil {
+			return errStorage
+		}
 	}
 	if err := capture.saveCheckpoint(capture.checkpointState()); err != nil {
 		return err
@@ -267,6 +291,9 @@ func (p *chromeBrowserProvider) openCaptureFile(path string, format *youtube.For
 func (p *chromeBrowserProvider) configureCaptureCheckpoint(capture *sabrCapture, path string, format *youtube.Format, state *sabrCheckpoint) error {
 	if p.checkpoints != nil {
 		capture.saveCheckpoint = func(state sabrCheckpoint) error { return p.checkpoints.Save(path, format, state) }
+		if resetter, ok := p.checkpoints.(sabrCheckpointResetter); ok {
+			capture.resetCheckpoint = func() error { return resetter.Reset(path) }
+		}
 	}
 	if err := capture.restoreCheckpoint(state); err != nil {
 		if errors.Is(err, errStorage) {
