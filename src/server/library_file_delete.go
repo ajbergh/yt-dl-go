@@ -108,21 +108,52 @@ func removeSinglePublishedFile(j *jobState, file *mediaFile) error {
 		return fmt.Errorf("open library root: %w", err)
 	}
 	defer root.Close()
+	captionRemovable := false
+	if file.Subtitle != nil && file.Subtitle.PublishedAvailable {
+		// Captions are optional. A missing or externally changed caption is
+		// marked unavailable without blocking deletion of the selected media;
+		// only unsafe paths or symlinks still fail the operation.
+		captionPath := filepath.FromSlash(file.Subtitle.OutputRelativePath)
+		info, lstatErr := root.Lstat(captionPath)
+		switch {
+		case errors.Is(lstatErr, os.ErrNotExist):
+			file.Subtitle.PublishedAvailable = false
+		case lstatErr != nil:
+			return fmt.Errorf("validate selected caption: %w", lstatErr)
+		case info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular():
+			return errors.New("validate selected caption: tracked caption is not a regular file")
+		case info.Size() != file.Subtitle.Size:
+			file.Subtitle.PublishedAvailable = false
+		default:
+			caption, openErr := root.Open(captionPath)
+			if openErr != nil {
+				if errors.Is(openErr, os.ErrNotExist) {
+					file.Subtitle.PublishedAvailable = false
+					break
+				}
+				return fmt.Errorf("validate selected caption: %w", openErr)
+			}
+			opened, statErr := caption.Stat()
+			closeErr := caption.Close()
+			if statErr != nil || closeErr != nil || !os.SameFile(info, opened) {
+				file.Subtitle.PublishedAvailable = false
+				break
+			}
+			captionRemovable = true
+		}
+	}
 	if err := verifyTrackedFileForRemoval(root, file.OutputRelativePath, file.Size); err != nil {
 		return fmt.Errorf("validate selected media: %w", err)
-	}
-	if file.Subtitle != nil && file.Subtitle.PublishedAvailable {
-		if err := verifyTrackedFileForRemoval(root, file.Subtitle.OutputRelativePath, file.Subtitle.Size); err != nil {
-			return fmt.Errorf("validate selected caption: %w", err)
-		}
 	}
 	// Caption and media are prevalidated before either removal, minimizing
 	// partial operations. Update flags after each successful removal so failed
 	// later steps cannot claim that a deleted file is still on disk.
-	if file.Subtitle != nil && file.Subtitle.PublishedAvailable {
-		if err := root.Remove(filepath.FromSlash(file.Subtitle.OutputRelativePath)); err != nil {
+	if captionRemovable {
+		if err := root.Remove(filepath.FromSlash(file.Subtitle.OutputRelativePath)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove selected caption: %w", err)
 		}
+	}
+	if file.Subtitle != nil && file.Subtitle.PublishedAvailable {
 		file.Subtitle.PublishedAvailable = false
 	}
 	if err := root.Remove(filepath.FromSlash(file.OutputRelativePath)); err != nil {

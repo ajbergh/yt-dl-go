@@ -120,9 +120,27 @@ func (s *server) createLibraryExport() (string, func(), error) {
 
 	databasePath := filepath.Join(workDir, "state.db")
 	quotedDatabasePath := "'" + strings.ReplaceAll(databasePath, "'", "''") + "'"
-	if _, err := s.store.db.Exec(`VACUUM INTO ` + quotedDatabasePath); err != nil {
+	// Snapshot from a dedicated read-only connection so exporting never holds
+	// the store's sole connection while VACUUM INTO reads the WAL database.
+	sourceDSN, err := sqliteSnapshotSourceDSN(filepath.Join(s.cfg.root, "state.db"))
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	sourceDB, err := sql.Open("sqlite", sourceDSN)
+	if err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("open database for snapshot: %w", err)
+	}
+	sourceDB.SetMaxOpenConns(1)
+	if _, err := sourceDB.Exec(`VACUUM INTO ` + quotedDatabasePath); err != nil {
+		_ = sourceDB.Close()
 		cleanup()
 		return "", nil, fmt.Errorf("create consistent database snapshot: %w", err)
+	}
+	if err := sourceDB.Close(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("close snapshot source connection: %w", err)
 	}
 	if err := os.Chmod(databasePath, 0600); err != nil {
 		cleanup()
@@ -157,7 +175,7 @@ func (s *server) createLibraryExport() (string, func(), error) {
 		cleanup()
 		return "", nil, fmt.Errorf("count quarantined records in export: %w", err)
 	}
-	reader := &jobStore{db: database, root: s.cfg.root}
+	reader := &jobStore{db: database, root: s.cfg.root, readOnly: true}
 	jobs, err := reader.loadLibraryJobs()
 	if err != nil {
 		_ = database.Close()
@@ -231,6 +249,20 @@ func (s *server) createLibraryExport() (string, func(), error) {
 		return "", nil, err
 	}
 	return archivePath, cleanup, nil
+}
+
+func sqliteSnapshotSourceDSN(path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve state database path: %w", err)
+	}
+	query := url.Values{}
+	query.Set("mode", "ro")
+	query.Add("_pragma", "busy_timeout(5000)")
+	if filepath.VolumeName(absPath) != "" {
+		return "file:" + url.PathEscape(absPath) + "?" + query.Encode(), nil
+	}
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(absPath), RawQuery: query.Encode()}).String(), nil
 }
 
 func sqliteReadOnlyDSN(path string) (string, error) {

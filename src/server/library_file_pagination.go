@@ -137,7 +137,7 @@ func libraryFileFilterClause(query libraryFileQuery) (string, []any) {
 	}
 	if query.RecentOnly {
 		clause += " AND j.created_at>=?"
-		args = append(args, query.RecentCutoff)
+		args = append(args, normalizeLibraryTimestamp(query.RecentCutoff))
 	}
 	return clause, args
 }
@@ -225,21 +225,11 @@ func (s *jobStore) loadLibraryFilePage(limit int, cursor libraryFileCursor, quer
 		}
 	}
 	metadata := libraryPage{Categories: []libraryFacet{}, Channels: []libraryFacet{}}
-	if err := s.loadLibraryMetadata(&metadata); err != nil {
+	mediaCounts, err := s.loadLibraryMetadataCounts(&metadata, true)
+	if err != nil {
 		return libraryFilePage{}, err
 	}
-	page.Categories, page.Channels, page.Stats = metadata.Categories, metadata.Channels, metadata.Stats
-	// Keep this query unfiltered: loaded/visible rows cannot supply Browse totals.
-	// EXISTS excludes stale favorite keys; playlists count distinct source jobs.
-	if err := s.db.QueryRow(`SELECT
-		COALESCE(SUM(CASE WHEN COALESCE(NULLIF(json_extract(li.file_json,'$.mediaType'),''),NULLIF(j.media_type,''),'video')='video' THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN COALESCE(NULLIF(json_extract(li.file_json,'$.mediaType'),''),NULLIF(j.media_type,''),'video')='audio' THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM json_each((SELECT favorites_json FROM library_organization WHERE id=1)) fav WHERE fav.value=j.source_job_id || ':' || li.file_id) THEN 1 ELSE 0 END),0),
-		COUNT(DISTINCT CASE WHEN j.kind='playlist' THEN j.source_job_id END)
-		FROM library_items li JOIN library_sources j ON j.source_job_id=li.source_job_id`).Scan(
-		&page.MediaCounts.Video, &page.MediaCounts.Audio, &page.MediaCounts.Favorites, &page.MediaCounts.Playlists); err != nil {
-		return libraryFilePage{}, err
-	}
+	page.Categories, page.Channels, page.Stats, page.MediaCounts = metadata.Categories, metadata.Channels, metadata.Stats, mediaCounts
 	if hasMore && len(selected) > 0 {
 		last := selected[len(selected)-1]
 		page.NextCursor = encodeLibraryFileCursor(libraryFileCursor{

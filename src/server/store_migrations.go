@@ -148,6 +148,60 @@ var transactionalMigrations = []migration{
 	}},
 }
 
+// migrateV34 normalizes stored timestamps to a fixed UTC layout so existing
+// rows sort, page, and filter chronologically alongside new writes.
+func (s *jobStore) migrateV34() error {
+	var version int
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
+		return err
+	}
+	if version >= 34 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, table := range []struct{ name, key string }{
+		{name: "jobs", key: "id"},
+		{name: "library_sources", key: "source_job_id"},
+	} {
+		rows, err := tx.Query(`SELECT ` + table.key + `,created_at FROM ` + table.name)
+		if err != nil {
+			return err
+		}
+		type timestampUpdate struct{ key, value string }
+		var updates []timestampUpdate
+		for rows.Next() {
+			var key, createdAt string
+			if err := rows.Scan(&key, &createdAt); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if normalized := normalizeLibraryTimestamp(createdAt); normalized != createdAt {
+				updates = append(updates, timestampUpdate{key: key, value: normalized})
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, update := range updates {
+			if _, err := tx.Exec(`UPDATE `+table.name+` SET created_at=? WHERE `+table.key+`=?`, update.value, update.key); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version) VALUES (34)`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *jobStore) applyMigration(migration migration) error {
 	var version int
 	if err := s.db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version); err != nil {

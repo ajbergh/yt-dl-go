@@ -4,10 +4,12 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -181,55 +183,125 @@ func libraryFilterClause(filter libraryFilter, itemAlias string) (string, []any)
 // loadLibraryMetadata fills global file-grain facets and storage totals without
 // applying the active view's filters or cursor. Subtitle bytes contribute to size.
 func (s *jobStore) loadLibraryMetadata(page *libraryPage) error {
-	rows, err := s.db.Query(`SELECT COALESCE(NULLIF(j.category,''),NULLIF(json_extract(li.file_json,'$.category'),''),'Uncategorized'),COUNT(*)
-		FROM library_items li JOIN library_sources j ON j.source_job_id=li.source_job_id
-		GROUP BY 1 ORDER BY 1 COLLATE NOCASE`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var facet libraryFacet
-		if err := rows.Scan(&facet.Value, &facet.Count); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		page.Categories = append(page.Categories, facet)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	rows, err = s.db.Query(`SELECT COALESCE(NULLIF(TRIM(json_extract(li.file_json,'$.author')),''),'Unknown channel'),COUNT(*)
-		FROM library_items li JOIN library_sources j ON j.source_job_id=li.source_job_id
-		GROUP BY 1 ORDER BY 1 COLLATE NOCASE`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var facet libraryFacet
-		if err := rows.Scan(&facet.Value, &facet.Count); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		page.Channels = append(page.Channels, facet)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	return s.db.QueryRow(`SELECT COUNT(*),
-		COALESCE(SUM(CAST(json_extract(file_json,'$.size') AS INTEGER)+COALESCE(CAST(json_extract(file_json,'$.subtitle.size') AS INTEGER),0)),0),
-		COALESCE(SUM(CASE WHEN json_extract(file_json,'$.managedAvailable')=1 THEN CAST(json_extract(file_json,'$.size') AS INTEGER) ELSE 0 END + CASE WHEN json_extract(file_json,'$.subtitle.managedAvailable')=1 THEN CAST(json_extract(file_json,'$.subtitle.size') AS INTEGER) ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN json_extract(file_json,'$.publishedAvailable')=1 AND COALESCE(json_extract(file_json,'$.outputRelativePath'),'')<>'' THEN CAST(json_extract(file_json,'$.size') AS INTEGER) ELSE 0 END + CASE WHEN json_extract(file_json,'$.subtitle.publishedAvailable')=1 AND COALESCE(json_extract(file_json,'$.subtitle.outputRelativePath'),'')<>'' THEN CAST(json_extract(file_json,'$.subtitle.size') AS INTEGER) ELSE 0 END),0)
-		FROM library_items li JOIN library_sources j ON j.source_job_id=li.source_job_id`).Scan(&page.Stats.Files, &page.Stats.LogicalBytes, &page.Stats.ManagedBytes, &page.Stats.PublishedBytes)
+	_, err := s.loadLibraryMetadataCounts(page, false)
+	return err
 }
 
+func asciiLowerFold(value string) string {
+	bytes := []byte(value)
+	for i, ch := range bytes {
+		if ch >= 'A' && ch <= 'Z' {
+			bytes[i] = ch + ('a' - 'A')
+		}
+	}
+	return string(bytes)
+}
+
+func libraryFacetsFromCounts(counts map[string]int) []libraryFacet {
+	facets := make([]libraryFacet, 0, len(counts))
+	for value, count := range counts {
+		facets = append(facets, libraryFacet{Value: value, Count: count})
+	}
+	sort.Slice(facets, func(i, j int) bool {
+		left, right := asciiLowerFold(facets[i].Value), asciiLowerFold(facets[j].Value)
+		if left != right {
+			return left < right
+		}
+		return facets[i].Value < facets[j].Value
+	})
+	return facets
+}
+
+// loadLibraryMetadataCounts computes facets, storage totals, and (optionally)
+// whole-Vault navigation counts in one row scan instead of four aggregates.
+func (s *jobStore) loadLibraryMetadataCounts(page *libraryPage, includeCounts bool) (libraryMediaCounts, error) {
+	var counts libraryMediaCounts
+	favorites := make(map[string]struct{})
+	if includeCounts {
+		var raw string
+		err := s.db.QueryRow(`SELECT favorites_json FROM library_organization WHERE id=1`).Scan(&raw)
+		if err != nil && err != sql.ErrNoRows {
+			return counts, err
+		}
+		if raw != "" {
+			var values []string
+			if err := json.Unmarshal([]byte(raw), &values); err != nil {
+				return counts, err
+			}
+			for _, value := range values {
+				favorites[value] = struct{}{}
+			}
+		}
+	}
+	rows, err := s.db.Query(`SELECT
+		COALESCE(NULLIF(j.category,''),NULLIF(json_extract(li.file_json,'$.category'),''),'Uncategorized'),
+		COALESCE(NULLIF(TRIM(json_extract(li.file_json,'$.author')),''),'Unknown channel'),
+		CAST(json_extract(li.file_json,'$.size') AS INTEGER),
+		COALESCE(CAST(json_extract(li.file_json,'$.subtitle.size') AS INTEGER),0),
+		CASE WHEN json_extract(li.file_json,'$.managedAvailable')=1 THEN 1 ELSE 0 END,
+		CASE WHEN json_extract(li.file_json,'$.subtitle.managedAvailable')=1 THEN 1 ELSE 0 END,
+		CASE WHEN json_extract(li.file_json,'$.publishedAvailable')=1 AND COALESCE(json_extract(li.file_json,'$.outputRelativePath'),'')<>'' THEN 1 ELSE 0 END,
+		CASE WHEN json_extract(li.file_json,'$.subtitle.publishedAvailable')=1 AND COALESCE(json_extract(li.file_json,'$.subtitle.outputRelativePath'),'')<>'' THEN 1 ELSE 0 END,
+		COALESCE(NULLIF(json_extract(li.file_json,'$.mediaType'),''),NULLIF(j.media_type,''),'video'),
+		j.kind,j.source_job_id,li.file_id
+		FROM library_items li JOIN library_sources j ON j.source_job_id=li.source_job_id`)
+	if err != nil {
+		return counts, err
+	}
+	defer func() { _ = rows.Close() }()
+	categories := make(map[string]int)
+	channels := make(map[string]int)
+	playlists := make(map[string]struct{})
+	var stats libraryStats
+	for rows.Next() {
+		var category, channel, mediaType, kind, sourceJobID, fileID string
+		var size sql.NullInt64
+		var subtitleSize, managed, subtitleManaged, published, subtitlePublished int64
+		if err := rows.Scan(&category, &channel, &size, &subtitleSize, &managed, &subtitleManaged, &published, &subtitlePublished, &mediaType, &kind, &sourceJobID, &fileID); err != nil {
+			return counts, err
+		}
+		categories[category]++
+		channels[channel]++
+		stats.Files++
+		if size.Valid {
+			stats.LogicalBytes += size.Int64 + subtitleSize
+			if managed != 0 {
+				stats.ManagedBytes += size.Int64
+			}
+			if published != 0 {
+				stats.PublishedBytes += size.Int64
+			}
+		}
+		if subtitleManaged != 0 {
+			stats.ManagedBytes += subtitleSize
+		}
+		if subtitlePublished != 0 {
+			stats.PublishedBytes += subtitleSize
+		}
+		switch mediaType {
+		case "video":
+			counts.Video++
+		case "audio":
+			counts.Audio++
+		}
+		if includeCounts {
+			if _, ok := favorites[sourceJobID+":"+fileID]; ok {
+				counts.Favorites++
+			}
+			if kind == "playlist" {
+				playlists[sourceJobID] = struct{}{}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return counts, err
+	}
+	page.Categories = libraryFacetsFromCounts(categories)
+	page.Channels = libraryFacetsFromCounts(channels)
+	page.Stats = stats
+	counts.Playlists = len(playlists)
+	return counts, nil
+}
 func (s *server) handleLibraryPage(w http.ResponseWriter, r *http.Request) {
 	limit := defaultLibraryPageSize
 	if raw := r.URL.Query().Get("limit"); raw != "" {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 )
 
 // Work files and artwork live inside the selected library, alongside (but
@@ -26,12 +27,7 @@ func restoreSubtitlePath(location string, file *mediaFile) {
 
 var errLibraryRootUnavailable = errors.New("library folder is unavailable")
 
-func openLibraryPath(root, relative string, size int64) (*os.File, error) {
-	r, err := os.OpenRoot(root)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errLibraryRootUnavailable, err)
-	}
-	defer r.Close()
+func openLibraryPathInRoot(r *os.Root, relative string, size int64) (*os.File, error) {
 	before, err := r.Lstat(filepath.FromSlash(relative))
 	if err != nil {
 		return nil, err
@@ -49,6 +45,15 @@ func openLibraryPath(root, relative string, size int64) (*os.File, error) {
 		return nil, errors.New("library file has changed")
 	}
 	return f, nil
+}
+
+func openLibraryPath(root, relative string, size int64) (*os.File, error) {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errLibraryRootUnavailable, err)
+	}
+	defer r.Close()
+	return openLibraryPathInRoot(r, relative, size)
 }
 
 func openLibraryMedia(j *jobState, file mediaFile) (*os.File, error) {
@@ -111,9 +116,53 @@ func (s *server) reconcileLibraryJob(job Job) (resultErr error) {
 		j.NamingPattern, j.SubfolderSorting = s.settings.NamingPattern, s.settings.SubfolderSorting
 		j.OutputFileMode, j.OutputFolderMode = s.settings.OutputFileMode, s.settings.OutputFolderMode
 	}
+	var libraryRoot *os.Root
+	var libraryRootErr error
+	rootOpened := false
+	defer func() {
+		if libraryRoot != nil {
+			_ = libraryRoot.Close()
+		}
+	}()
+	openRoot := func() (*os.Root, error) {
+		if !rootOpened {
+			libraryRoot, libraryRootErr = os.OpenRoot(j.DownloadLocation)
+			rootOpened = true
+			if libraryRootErr != nil {
+				libraryRootErr = fmt.Errorf("%w: %w", errLibraryRootUnavailable, libraryRootErr)
+			}
+		}
+		return libraryRoot, libraryRootErr
+	}
+	openMedia := func(file mediaFile) (*os.File, error) {
+		if err := validateOutputCopy(j, file); err != nil {
+			return nil, err
+		}
+		root, err := openRoot()
+		if err != nil {
+			return nil, err
+		}
+		return openLibraryPathInRoot(root, file.OutputRelativePath, file.Size)
+	}
+	openSubtitle := func(file subtitleFile) (*os.File, error) {
+		if err := validateSubtitleOutputCopy(j, file); err != nil {
+			return nil, err
+		}
+		root, err := openRoot()
+		if err != nil {
+			return nil, err
+		}
+		return openLibraryPathInRoot(root, file.OutputRelativePath, file.Size)
+	}
 	var obsolete []string
 	var updates []mediaFile
+	dirty := false
 	for _, tracked := range job.Files {
+		original := tracked
+		if tracked.Subtitle != nil {
+			caption := *tracked.Subtitle
+			original.Subtitle = &caption
+		}
 		file := tracked
 		migrated := false
 		if file.OutputPath == "" && !file.ManagedAvailable && !file.PublishedAvailable {
@@ -128,6 +177,7 @@ func (s *server) reconcileLibraryJob(job Job) (resultErr error) {
 				if err := s.store.deleteLibraryItem(j, file.ID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
+				dirty = true
 				continue
 			}
 			if err := s.finalizeLibraryOutput(j, &file, false); err != nil {
@@ -136,7 +186,7 @@ func (s *server) reconcileLibraryJob(job Job) (resultErr error) {
 			created = append(created, file.OutputPath)
 			migrated = true
 		}
-		f, openErr := openLibraryMedia(j, file)
+		f, openErr := openMedia(file)
 		if migrated && openErr != nil {
 			return fmt.Errorf("validate migrated library file: %w", openErr)
 		}
@@ -150,13 +200,6 @@ func (s *server) reconcileLibraryJob(job Job) (resultErr error) {
 		}
 		if openErr != nil {
 			file.PublishedAvailable, file.ManagedAvailable = false, false
-			syncStoredFile(j, file)
-			for i := range j.Files {
-				if j.Files[i].ID == file.ID {
-					j.Files[i] = file
-				}
-			}
-			updates = append(updates, file)
 		} else {
 			// Discard an old app copy only after validating the folder file.
 			if file.ManagedAvailable {
@@ -177,18 +220,25 @@ func (s *server) reconcileLibraryJob(job Job) (resultErr error) {
 					}
 				}
 				if file.Subtitle != nil {
-					caption, err := openLibrarySubtitle(j, *file.Subtitle)
+					caption, err := openSubtitle(*file.Subtitle)
 					if err == nil {
 						_ = caption.Close()
 						if file.Subtitle.ManagedAvailable && validateSubtitleManagedName(file.Subtitle.Name, file.Subtitle.Format) == nil {
 							obsolete = append(obsolete, filepath.Join(j.dir, file.Subtitle.Name))
 						}
 						file.Subtitle.ManagedAvailable = false
-					} else if errors.Is(err, os.ErrNotExist) && !errors.Is(err, errLibraryRootUnavailable) {
+						file.Subtitle.PublishedAvailable = true
+					} else if errors.Is(err, errLibraryRootUnavailable) {
+						// Preserve metadata while the volume is unavailable.
+					} else if errors.Is(err, os.ErrNotExist) {
 						file.Subtitle = nil
+					} else {
+						file.Subtitle.PublishedAvailable = false
 					}
 				}
 			}
+		}
+		if !reflect.DeepEqual(original, file) {
 			syncStoredFile(j, file)
 			for i := range j.Files {
 				if j.Files[i].ID == file.ID {
@@ -196,14 +246,15 @@ func (s *server) reconcileLibraryJob(job Job) (resultErr error) {
 				}
 			}
 			updates = append(updates, file)
+			dirty = true
 		}
 	}
-	if loaded != nil {
+	if loaded != nil && dirty {
 		if err := s.store.saveJobPreservingLibrary(j); err != nil {
 			return err
 		}
 	}
-	{
+	if len(updates) > 0 {
 		tx, err := s.store.db.Begin()
 		if err != nil {
 			return err
@@ -236,15 +287,31 @@ func (s *server) reconcileLibraryJob(job Job) (resultErr error) {
 // snapshot reader. Files and volumes can return later; metadata is retained.
 func revalidateLibraryAvailability(jobs []Job) {
 	for i := range jobs {
+		state := &jobState{Job: jobs[i]}
 		for k := range jobs[i].Files {
 			file := &jobs[i].Files[k]
 			if file.OutputPath == "" {
+				if file.Subtitle != nil {
+					file.Subtitle.PublishedAvailable = false
+				}
 				continue
 			}
-			opened, err := openLibraryMedia(&jobState{Job: jobs[i]}, *file)
+			opened, err := openLibraryMedia(state, *file)
 			file.PublishedAvailable = err == nil
 			if opened != nil {
 				_ = opened.Close()
+			}
+			if file.Subtitle == nil {
+				continue
+			}
+			if file.Subtitle.OutputPath == "" {
+				file.Subtitle.PublishedAvailable = false
+				continue
+			}
+			caption, captionErr := openLibrarySubtitle(state, *file.Subtitle)
+			file.Subtitle.PublishedAvailable = captionErr == nil
+			if caption != nil {
+				_ = caption.Close()
 			}
 		}
 	}
