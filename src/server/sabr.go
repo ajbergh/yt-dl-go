@@ -42,6 +42,7 @@ var (
 
 type sabrCapture struct {
 	mu                 sync.Mutex
+	consumeMu          sync.Mutex
 	file               *os.File
 	itag               int
 	selectedItag       int
@@ -74,10 +75,13 @@ type sabrCapture struct {
 	checkpointedSegments int
 	checkpointedBytes    int64
 	saveCheckpoint       func(sabrCheckpoint) error
+	resetCheckpoint      func() error
 	restored             bool
 	repairPending        bool
 	repairThrough        uint64
 	sawRequestedMedia    bool
+	progressPending      int64
+	progressDirty        bool
 }
 
 // A quality switch can start midway through a track, and a completed SABR
@@ -203,8 +207,8 @@ func (set *sabrCaptureSet) consume(body []byte) error {
 	if len(body) == 0 {
 		return errSABR
 	}
-	return set.consumeParsed(func(consume func(uint64, []byte) error) error {
-		return parseUMP(body, consume)
+	return set.consumeParsed(func(consume sabrPartConsumer) error {
+		return parseUMPOwned(body, consume)
 	})
 }
 
@@ -212,12 +216,12 @@ func (set *sabrCaptureSet) consumeReader(reader io.Reader) error {
 	if reader == nil {
 		return errSABR
 	}
-	return set.consumeParsed(func(consume func(uint64, []byte) error) error {
-		return parseUMPReader(reader, consume)
+	return set.consumeParsed(func(consume sabrPartConsumer) error {
+		return parseUMPReaderOwned(reader, consume)
 	})
 }
 
-func (set *sabrCaptureSet) consumeParsed(parse func(func(uint64, []byte) error) error) error {
+func (set *sabrCaptureSet) consumeParsed(parse func(sabrPartConsumer) error) error {
 	set.mu.Lock()
 	defer set.mu.Unlock()
 	defer func() {
@@ -234,15 +238,19 @@ func (set *sabrCaptureSet) consumeParsed(parse func(func(uint64, []byte) error) 
 		}
 		capture.mu.Unlock()
 	}
-	if err := parse(func(partType uint64, payload []byte) error {
+	if err := parse(func(partType uint64, payload []byte, owned bool) error {
 		for _, capture := range set.captures {
 			capture.mu.Lock()
 			if capture.complete {
 				capture.mu.Unlock()
 				continue
 			}
-			err := capture.consumePart(partType, payload)
+			err := capture.consumePart(partType, payload, owned)
+			progress, notify := capture.takeProgressLocked()
 			capture.mu.Unlock()
+			if notify {
+				capture.progress(progress)
+			}
 			if err != nil {
 				return err
 			}
@@ -288,6 +296,7 @@ type sabrSegment struct {
 type sabrCompletedSegment struct {
 	data       []byte
 	durationMs int64
+	digest     [sha256.Size]byte
 }
 
 type sabrMediaHeader struct {
@@ -342,8 +351,8 @@ func (capture *sabrCapture) consume(body []byte) error {
 	if len(body) == 0 {
 		return errSABR
 	}
-	return capture.consumeParsed(func(consume func(uint64, []byte) error) error {
-		return parseUMP(body, consume)
+	return capture.consumeParsed(func(consume sabrPartConsumer) error {
+		return parseUMPOwned(body, consume)
 	})
 }
 
@@ -351,29 +360,56 @@ func (capture *sabrCapture) consumeReader(reader io.Reader) error {
 	if reader == nil {
 		return errSABR
 	}
-	return capture.consumeParsed(func(consume func(uint64, []byte) error) error {
-		return parseUMPReader(reader, consume)
+	return capture.consumeParsed(func(consume sabrPartConsumer) error {
+		return parseUMPReaderOwned(reader, consume)
 	})
 }
 
-func (capture *sabrCapture) consumeParsed(parse func(func(uint64, []byte) error) error) error {
+func (capture *sabrCapture) consumeParsed(parse func(sabrPartConsumer) error) error {
+	capture.consumeMu.Lock()
+	defer capture.consumeMu.Unlock()
 	capture.mu.Lock()
-	defer capture.mu.Unlock()
-	defer capture.discardResponseFragments()
 	if capture.complete {
+		capture.mu.Unlock()
 		return nil
 	}
 	capture.acceptSelected = capture.formatVerified
-	if err := parse(capture.consumePart); err != nil {
+	capture.mu.Unlock()
+	defer func() {
+		capture.mu.Lock()
+		capture.discardResponseFragments()
+		capture.mu.Unlock()
+	}()
+	if err := parse(func(partType uint64, payload []byte, owned bool) error {
+		capture.mu.Lock()
+		err := capture.consumePart(partType, payload, owned)
+		progress, notify := capture.takeProgressLocked()
+		capture.mu.Unlock()
+		if notify {
+			capture.progress(progress)
+		}
+		return err
+	}); err != nil {
 		return err
 	}
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
 	if len(capture.savedSegments) > capture.checkpointedSegments {
 		return capture.persistCheckpoint()
 	}
 	return nil
 }
 
-func (capture *sabrCapture) consumePart(partType uint64, payload []byte) error {
+func (capture *sabrCapture) takeProgressLocked() (int64, bool) {
+	if !capture.progressDirty {
+		return 0, false
+	}
+	value := capture.progressPending
+	capture.progressDirty = false
+	return value, true
+}
+
+func (capture *sabrCapture) consumePart(partType uint64, payload []byte, owned bool) error {
 	switch partType {
 	case umpPartFormatInitializationMetadata:
 		metadata, err := decodeSABRFormatInitialization(payload)
@@ -438,10 +474,17 @@ func (capture *sabrCapture) consumePart(partType uint64, payload []byte) error {
 		}
 		segment := segments[0]
 		if segment.selected {
-			if int64(len(segment.data))+int64(len(payload)-offset) > capture.budget {
+			chunk := payload[offset:]
+			if int64(len(segment.data))+int64(len(chunk)) > capture.budget {
 				return errItemReservation
 			}
-			segment.data = append(segment.data, payload[offset:]...)
+			if len(segment.data) == 0 && owned {
+				// parseUMPReader allocates this payload exclusively for this part;
+				// adopt it instead of copying the whole segment a second time.
+				segment.data = chunk
+			} else {
+				segment.data = append(segment.data, chunk...)
+			}
 		}
 	case umpPartMediaEnd:
 		headerID, offset, err := readUMPVarint(payload)
@@ -523,7 +566,7 @@ func (capture *sabrCapture) commitSegment(segment *sabrSegment) error {
 		return nil
 	}
 	if prior, ok := capture.ready[segment.header.sequence]; ok {
-		if sha256.Sum256(prior.data) != digest {
+		if prior.digest != digest {
 			return errSABR
 		}
 		return nil
@@ -546,7 +589,7 @@ func (capture *sabrCapture) commitSegment(segment *sabrSegment) error {
 	if !immediatelyFlushable && segmentBytes > int64(maxSABRReadyBytes)-capture.readyBytes {
 		return errSABRReadyLimit
 	}
-	capture.ready[segment.header.sequence] = &sabrCompletedSegment{data: segment.data, durationMs: duration}
+	capture.ready[segment.header.sequence] = &sabrCompletedSegment{data: segment.data, durationMs: duration, digest: digest}
 	capture.readyBytes += segmentBytes
 	return capture.flushReady()
 }
@@ -564,7 +607,7 @@ func (capture *sabrCapture) flushReady() error {
 			return err
 		}
 		capture.readyBytes -= int64(len(segment.data))
-		capture.written[capture.nextSequence] = sha256.Sum256(segment.data)
+		capture.written[capture.nextSequence] = segment.digest
 		delete(capture.ready, capture.nextSequence)
 		capture.nextSequence++
 		if capture.repairPending && capture.nextSequence > capture.repairThrough {
@@ -572,7 +615,7 @@ func (capture *sabrCapture) flushReady() error {
 			capture.repairThrough = 0
 		}
 		capture.cumulativeMs += segment.durationMs
-		capture.savedSegments = append(capture.savedSegments, sabrSavedSegment{Sequence: int64(capture.nextSequence - 1), Start: capture.totalWritten - int64(len(segment.data)), End: capture.totalWritten, Duration: segment.durationMs, Hash: sha256.Sum256(segment.data)})
+		capture.savedSegments = append(capture.savedSegments, sabrSavedSegment{Sequence: int64(capture.nextSequence - 1), Start: capture.totalWritten - int64(len(segment.data)), End: capture.totalWritten, Duration: segment.durationMs, Hash: segment.digest})
 		if capture.endSegment > 0 && capture.nextSequence > capture.endSegment &&
 			capture.expectedDurationMs > 0 && capture.cumulativeMs+1500 < capture.expectedDurationMs {
 			return capture.resetShortCandidate()
@@ -625,8 +668,22 @@ func (capture *sabrCapture) resetShortCandidate() error {
 	capture.repairPending = false
 	capture.repairThrough = 0
 	capture.sawRequestedMedia = false
-	capture.progress(0)
-	return capture.persistCheckpoint()
+	capture.progressPending = 0
+	capture.progressDirty = true
+	if capture.resetCheckpoint != nil {
+		// Drop the persisted checkpoint row while keeping the live part file
+		// (which the caller still owns) truncated and ready for replacement.
+		if err := capture.resetCheckpoint(); err != nil {
+			return err
+		}
+	}
+	// Never route a live-handle reset through Save(0), which unlinks the part
+	// file. Without Reset support the stale row is overwritten by the next
+	// nonzero checkpoint (or discarded on restart when the truncated size no
+	// longer matches).
+	capture.checkpointedSegments = 0
+	capture.checkpointedBytes = 0
+	return nil
 }
 
 func (capture *sabrCapture) write(data []byte) error {
@@ -641,13 +698,24 @@ func (capture *sabrCapture) write(data []byte) error {
 		return errStorage
 	}
 	capture.totalWritten += int64(written)
-	capture.progress(capture.totalWritten)
+	capture.progressPending = capture.totalWritten
+	capture.progressDirty = true
 	return nil
 }
+
+// sabrPartConsumer receives one UMP part. owned reports that payload was
+// allocated exclusively for the consumer and may be retained without copying.
+type sabrPartConsumer func(partType uint64, payload []byte, owned bool) error
 
 // parseUMP iterates length-prefixed UMP parts and passes each type and payload
 // to consume; malformed or oversized parts return an error.
 func parseUMP(body []byte, consume func(uint64, []byte) error) error {
+	return parseUMPOwned(body, func(partType uint64, payload []byte, _ bool) error {
+		return consume(partType, payload)
+	})
+}
+
+func parseUMPOwned(body []byte, consume sabrPartConsumer) error {
 	parts := 0
 	for offset := 0; offset < len(body); {
 		partType, used, err := readUMPVarint(body[offset:])
@@ -665,7 +733,7 @@ func parseUMP(body []byte, consume func(uint64, []byte) error) error {
 			return errSABR
 		}
 		end := offset + int(partSize)
-		if err := consume(partType, body[offset:end]); err != nil {
+		if err := consume(partType, body[offset:end], false); err != nil {
 			return err
 		}
 		offset = end
@@ -677,6 +745,12 @@ func parseUMP(body []byte, consume func(uint64, []byte) error) error {
 // bounded UMP part at a time, allowing Chrome Fetch responses larger than RAM
 // or the old whole-response limit to be captured safely.
 func parseUMPReader(reader io.Reader, consume func(uint64, []byte) error) error {
+	return parseUMPReaderOwned(reader, func(partType uint64, payload []byte, _ bool) error {
+		return consume(partType, payload)
+	})
+}
+
+func parseUMPReaderOwned(reader io.Reader, consume sabrPartConsumer) error {
 	parts := 0
 	for {
 		partType, err := readUMPVarintReader(reader)
@@ -701,7 +775,7 @@ func parseUMPReader(reader io.Reader, consume func(uint64, []byte) error) error 
 		if _, err := io.ReadFull(reader, payload); err != nil {
 			return err
 		}
-		if err := consume(partType, payload); err != nil {
+		if err := consume(partType, payload, true); err != nil {
 			return err
 		}
 	}

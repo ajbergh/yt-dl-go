@@ -285,6 +285,7 @@ func newServer(c config) (*server, error) {
 		return nil, fmt.Errorf("DATA_DIR must be private to the current Windows user: %w", err)
 	}
 	c.root = root
+	cleanupStaleMP3Previews(root, 0)
 	store, err := openJobStore(root)
 	if err != nil {
 		return nil, err
@@ -349,6 +350,7 @@ func newServer(c config) (*server, error) {
 			s.persistenceWriter.close()
 		}
 		_ = store.close()
+		cleanupStaleMP3Previews(s.cfg.root, 0)
 	}
 	if err := s.reconcileLibrary(); err != nil {
 		s.stop()

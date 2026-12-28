@@ -979,19 +979,31 @@ func readWebMLayoutDetail(source *os.File, fileSize int64) (webMLayout, error) {
 
 func encodeEBMLSize(value uint64) ([]byte, error) {
 	for length := 1; length <= 8; length++ {
-		maximum := uint64(1<<(length*7)) - 2
-		if value > maximum {
-			continue
+		if encoded, err := encodeEBMLSizeWidth(value, length); err == nil {
+			return encoded, nil
 		}
-		encoded := make([]byte, length)
-		for index := length - 1; index >= 0; index-- {
-			encoded[index] = byte(value)
-			value >>= 8
-		}
-		encoded[0] |= byte(1 << (8 - length))
-		return encoded, nil
 	}
 	return nil, errMux
+}
+
+// encodeEBMLSizeWidth encodes a size using exactly width VINT bytes when the
+// value fits. Preserving the original Segment header width keeps all offsets
+// stable across metadata rewrites.
+func encodeEBMLSizeWidth(value uint64, width int) ([]byte, error) {
+	if width < 1 || width > 8 {
+		return nil, errMux
+	}
+	maximum := uint64(1<<(width*7)) - 2
+	if value > maximum {
+		return nil, errMux
+	}
+	encoded := make([]byte, width)
+	for index := width - 1; index >= 0; index-- {
+		encoded[index] = byte(value)
+		value >>= 8
+	}
+	encoded[0] |= byte(1 << (8 - width))
+	return encoded, nil
 }
 
 func makeEBMLVoid(totalSize int64) ([]byte, error) {
@@ -1113,25 +1125,35 @@ func rewriteWebMContainer(ctx context.Context, source *os.File, destination *os.
 	}
 	regionSize := clusterStart - cuesStart
 	var encodedCues, voidBytes []byte
-	for len(cueEnvelope.Cues.CuePoint) > 0 {
-		encodedCues, err = marshalWebMCues(cueEnvelope.Cues)
-		if err == nil && int64(len(encodedCues)) <= regionSize {
-			voidBytes, err = makeEBMLVoid(regionSize - int64(len(encodedCues)))
-			if err == nil {
-				break
-			}
-		}
-		if len(cueEnvelope.Cues.CuePoint) == 1 {
+	if len(cueEnvelope.Cues.CuePoint) == 0 {
+		// No cue positions need rewriting; preserve the original Cues bytes and
+		// fill the rest of the reserved region with Void padding.
+		encodedCues = append([]byte(nil), cuesBytes...)
+		voidBytes, err = makeEBMLVoid(regionSize - int64(len(encodedCues)))
+		if err != nil {
 			return errMux
 		}
-		downsampled := make([]webm.CuePoint, 0, (len(cueEnvelope.Cues.CuePoint)+1)/2)
-		for index := 0; index < len(cueEnvelope.Cues.CuePoint); index += 2 {
-			downsampled = append(downsampled, cueEnvelope.Cues.CuePoint[index])
+	} else {
+		for len(cueEnvelope.Cues.CuePoint) > 0 {
+			encodedCues, err = marshalWebMCues(cueEnvelope.Cues)
+			if err == nil && int64(len(encodedCues)) <= regionSize {
+				voidBytes, err = makeEBMLVoid(regionSize - int64(len(encodedCues)))
+				if err == nil {
+					break
+				}
+			}
+			if len(cueEnvelope.Cues.CuePoint) == 1 {
+				return errMux
+			}
+			downsampled := make([]webm.CuePoint, 0, (len(cueEnvelope.Cues.CuePoint)+1)/2)
+			for index := 0; index < len(cueEnvelope.Cues.CuePoint); index += 2 {
+				downsampled = append(downsampled, cueEnvelope.Cues.CuePoint[index])
+			}
+			cueEnvelope.Cues.CuePoint = downsampled
 		}
-		cueEnvelope.Cues.CuePoint = downsampled
-	}
-	if err != nil {
-		return errMux
+		if err != nil {
+			return errMux
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1148,9 +1170,14 @@ func rewriteWebMContainer(ctx context.Context, source *os.File, destination *os.
 		if math.MaxUint64-layout.segmentSize < shift {
 			return errMux
 		}
-		updatedSegSize, encErr := encodeEBMLSize(layout.segmentSize + shift)
+		segmentIDLen := int64(len(ebml.ElementSegment.Bytes()))
+		segmentVintWidth := int(layout.segmentDataStart - layout.segmentStart - segmentIDLen)
+		updatedSegSize, encErr := encodeEBMLSizeWidth(layout.segmentSize+shift, segmentVintWidth)
 		if encErr != nil {
-			return errMux
+			updatedSegSize, encErr = encodeEBMLSize(layout.segmentSize + shift)
+			if encErr != nil {
+				return errMux
+			}
 		}
 		if err := writePrefix(0, layout.segmentStart); err != nil {
 			return err

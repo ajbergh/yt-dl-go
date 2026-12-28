@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/kkdai/youtube/v2"
 )
@@ -34,6 +35,51 @@ type manifestSegment struct {
 	rangeStart int64
 	rangeEnd   int64
 	hasRange   bool
+}
+
+// manifestBudget tracks one remaining byte allowance shared by concurrent
+// video/audio track downloads in the same item.
+type manifestBudget struct {
+	mu        sync.Mutex
+	remaining int64
+}
+
+func newManifestBudget(limit int64) *manifestBudget {
+	return &manifestBudget{remaining: limit}
+}
+
+func (b *manifestBudget) remainingBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.remaining
+}
+
+func (b *manifestBudget) consume(n int64) bool {
+	if b == nil {
+		return true
+	}
+	if n <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n > b.remaining {
+		return false
+	}
+	b.remaining -= n
+	return true
+}
+
+func (b *manifestBudget) release(n int64) {
+	if b == nil || n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.remaining += n
+	b.mu.Unlock()
 }
 
 type hlsVariant struct {
@@ -133,7 +179,7 @@ func parseHLSAttributes(line string) map[string]string {
 	return attrs
 }
 
-func parseHLSMaster(baseURL string, data []byte) ([]hlsVariant, map[string]string) {
+func parseHLSMaster(baseURL string, data []byte) ([]hlsVariant, map[string]string, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 64*1024), 1<<20)
 	var variants []hlsVariant
@@ -183,7 +229,10 @@ func parseHLSMaster(baseURL string, data []byte) ([]hlsVariant, map[string]strin
 			}
 		}
 	}
-	return variants, audioGroups
+	if err := scanner.Err(); err != nil {
+		return nil, nil, errManifest
+	}
+	return variants, audioGroups, nil
 }
 
 func parseHLSByteRange(spec string, prevOffset int64) (start, end, nextOffset int64, ok bool) {
@@ -212,7 +261,7 @@ func parseHLSByteRange(spec string, prevOffset int64) (start, end, nextOffset in
 	return start, end, end + 1, true
 }
 
-func parseHLSMedia(baseURL string, data []byte) hlsMediaTrack {
+func parseHLSMedia(baseURL string, data []byte) (hlsMediaTrack, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 64*1024), 1<<20)
 	var track hlsMediaTrack
@@ -266,7 +315,10 @@ func parseHLSMedia(baseURL string, data []byte) hlsMediaTrack {
 			}
 		}
 	}
-	return track
+	if err := scanner.Err(); err != nil {
+		return hlsMediaTrack{}, errManifest
+	}
+	return track, nil
 }
 
 func (s *server) fetchManifestBytes(ctx context.Context, rawURL string) ([]byte, error) {
@@ -298,13 +350,45 @@ func (s *server) fetchManifestBytes(ctx context.Context, rawURL string) ([]byte,
 }
 
 func parseContentRange(header string) (start, end, total int64, ok bool) {
-	if _, err := fmt.Sscanf(header, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+	value := strings.Trim(header, " \t")
+	if len(value) < len("bytes") || !strings.EqualFold(value[:len("bytes")], "bytes") {
 		return 0, 0, 0, false
 	}
-	if start < 0 || end < start || total <= end {
+	if len(value) == len("bytes") || (value[len("bytes")] != ' ' && value[len("bytes")] != '\t') {
 		return 0, 0, 0, false
 	}
-	return start, end, total, true
+	value = strings.Trim(value[len("bytes"):], " \t")
+	rangePart, totalPart, found := strings.Cut(value, "/")
+	if !found || strings.Contains(totalPart, "/") {
+		return 0, 0, 0, false
+	}
+	rangePart = strings.Trim(rangePart, " \t")
+	totalPart = strings.Trim(totalPart, " \t")
+	startPart, endPart, found := strings.Cut(rangePart, "-")
+	if !found || strings.Contains(endPart, "-") {
+		return 0, 0, 0, false
+	}
+	startPart = strings.Trim(startPart, " \t")
+	endPart = strings.Trim(endPart, " \t")
+	if startPart == "" || endPart == "" || totalPart == "" {
+		return 0, 0, 0, false
+	}
+	parsedStart, err := strconv.ParseInt(startPart, 10, 64)
+	if err != nil || parsedStart < 0 {
+		return 0, 0, 0, false
+	}
+	parsedEnd, err := strconv.ParseInt(endPart, 10, 64)
+	if err != nil || parsedEnd < parsedStart {
+		return 0, 0, 0, false
+	}
+	if totalPart == "*" {
+		return parsedStart, parsedEnd, -1, true
+	}
+	parsedTotal, err := strconv.ParseInt(totalPart, 10, 64)
+	if err != nil || parsedTotal < 0 || parsedTotal <= parsedEnd {
+		return 0, 0, 0, false
+	}
+	return parsedStart, parsedEnd, parsedTotal, true
 }
 
 // downloadManifestStreamFile downloads a single un-ranged manifest track (such
@@ -313,6 +397,10 @@ func parseContentRange(header string) (start, end, total int64, ok bool) {
 // chunks in parallel across independent range workers; otherwise it streams
 // sequentially from the initial response with bounded memory.
 func (s *server) downloadManifestStreamFile(ctx context.Context, client *http.Client, seg manifestSegment, outputPath string, budget int64, progress func(int64)) (int64, error) {
+	return s.downloadManifestStreamFileWithBudget(ctx, client, seg, outputPath, newManifestBudget(budget), progress)
+}
+
+func (s *server) downloadManifestStreamFileWithBudget(ctx context.Context, client *http.Client, seg manifestSegment, outputPath string, budget *manifestBudget, progress func(int64)) (int64, error) {
 	parsed, err := url.Parse(seg.url)
 	if err != nil {
 		return 0, errRead
@@ -337,9 +425,14 @@ func (s *server) downloadManifestStreamFile(ctx context.Context, client *http.Cl
 			}
 			req.Header.Set("User-Agent", youtube.WebClient.UserAgent)
 			req.Header.Set("Accept-Encoding", "identity")
-			useRangeProbe := budget > videoRangeMinChunkSize
+			available := budget.remainingBytes()
+			if available <= 0 {
+				release()
+				return 0, errLimit
+			}
+			useRangeProbe := available > videoRangeMinChunkSize
 			if useRangeProbe {
-				req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", min(probeChunkSize, budget)-1))
+				req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", min(probeChunkSize, available)-1))
 			}
 			resp, doErr := client.Do(req)
 			if doErr != nil {
@@ -371,18 +464,19 @@ func (s *server) downloadManifestStreamFile(ctx context.Context, client *http.Cl
 			}
 			if resp.StatusCode == http.StatusPartialContent {
 				rStart, rEnd, total, validRange := parseContentRange(resp.Header.Get("Content-Range"))
-				if !validRange || rStart != 0 {
+				if !validRange || rStart != 0 || total < 0 {
 					_ = resp.Body.Close()
 					release()
 					return 0, errRead
 				}
-				if total > budget {
+				if !budget.consume(total) {
 					_ = resp.Body.Close()
 					release()
 					return 0, errLimit
 				}
 				file, openErr := os.OpenFile(outputPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 				if openErr != nil {
+					budget.release(total)
 					_ = resp.Body.Close()
 					release()
 					return 0, errStorage
@@ -397,6 +491,7 @@ func (s *server) downloadManifestStreamFile(ctx context.Context, client *http.Cl
 				_ = resp.Body.Close()
 				release()
 				if copyErr != nil || n0 != firstLen {
+					budget.release(total)
 					_ = file.Close()
 					_ = os.Remove(outputPath)
 					if copyErr != nil {
@@ -406,17 +501,20 @@ func (s *server) downloadManifestStreamFile(ctx context.Context, client *http.Cl
 				}
 				if firstLen < total {
 					if rangeErr := s.downloadManifestRemainingRanges(ctx, client, seg.url, parsed.Host, file, firstLen, total, progress); rangeErr != nil {
+						budget.release(total)
 						_ = file.Close()
 						_ = os.Remove(outputPath)
 						return n0, rangeErr
 					}
 				}
 				if syncErr := file.Sync(); syncErr != nil {
+					budget.release(total)
 					_ = file.Close()
 					_ = os.Remove(outputPath)
 					return total, errStorage
 				}
 				if closeErr := file.Close(); closeErr != nil {
+					budget.release(total)
 					_ = os.Remove(outputPath)
 					return total, errStorage
 				}
@@ -439,7 +537,7 @@ func (s *server) downloadManifestStreamFile(ctx context.Context, client *http.Cl
 			if expected < 0 {
 				expected = 0
 			}
-			n, copyErr := copyStream(ctx, file, reader, budget, expected, func(total int64) {
+			n, copyErr := copyStreamWithBudget(ctx, file, reader, budget, expected, func(total int64) {
 				if progress != nil {
 					progress(total)
 				}
@@ -450,11 +548,13 @@ func (s *server) downloadManifestStreamFile(ctx context.Context, client *http.Cl
 				return n, copyErr
 			}
 			if syncErr := file.Sync(); syncErr != nil {
+				budget.release(n)
 				_ = file.Close()
 				_ = os.Remove(outputPath)
 				return n, errStorage
 			}
 			if closeErr := file.Close(); closeErr != nil {
+				budget.release(n)
 				_ = os.Remove(outputPath)
 				return n, errStorage
 			}
@@ -469,6 +569,71 @@ func (s *server) downloadManifestStreamFile(ctx context.Context, client *http.Cl
 		}
 	}
 	return 0, lastErr
+}
+
+// copyStreamWithBudget is copyStream with a byte allowance shared across
+// parallel tracks. Bytes are reserved as they are written and released if the
+// copy fails so a failed track does not consume the sibling's budget.
+func copyStreamWithBudget(ctx context.Context, dst io.Writer, src io.Reader, budget *manifestBudget, expected int64, progress func(int64)) (int64, error) {
+	buffered := bufio.NewWriterSize(dst, muxIOBufferSize)
+	buffer := make([]byte, 64*1024)
+	var written int64
+	var reported int64
+	var lastReportAt time.Time
+	emptyReads := 0
+	fail := func(err error) (int64, error) {
+		budget.release(written)
+		return written, err
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
+		n, readErr := src.Read(buffer)
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
+		if n < 0 {
+			return fail(errRead)
+		}
+		if expected > 0 && int64(n) > expected-written {
+			return fail(errLength)
+		}
+		if n > 0 {
+			if !budget.consume(int64(n)) {
+				return fail(errLimit)
+			}
+			count, writeErr := buffered.Write(buffer[:n])
+			if writeErr != nil || count != n {
+				budget.release(int64(n))
+				return fail(errStorage)
+			}
+			written += int64(count)
+			emptyReads = 0
+			if progress != nil && (lastReportAt.IsZero() || written-reported >= 256*1024 || time.Since(lastReportAt) >= 100*time.Millisecond) {
+				progress(written)
+				reported = written
+				lastReportAt = time.Now()
+			}
+		} else {
+			emptyReads++
+		}
+		if readErr == io.EOF {
+			if err := buffered.Flush(); err != nil {
+				return fail(errStorage)
+			}
+			if written == 0 || (expected > 0 && written != expected) {
+				return fail(errLength)
+			}
+			if progress != nil && written != reported {
+				progress(written)
+			}
+			return written, nil
+		}
+		if readErr != nil || emptyReads >= 100 {
+			return fail(errRead)
+		}
+	}
 }
 
 func (s *server) downloadManifestRemainingRanges(ctx context.Context, client *http.Client, rawURL, host string, file *os.File, start, total int64, progress func(int64)) error {
@@ -593,6 +758,10 @@ func (s *server) downloadManifestRemainingRanges(ctx context.Context, client *ht
 // pending-byte backpressure so a slow segment cannot grow in-memory buffers
 // without bound.
 func (s *server) downloadManifestSegments(ctx context.Context, segments []manifestSegment, outputPath string, budget int64, progress func(int64)) (int64, error) {
+	return s.downloadManifestSegmentsWithBudget(ctx, segments, outputPath, newManifestBudget(budget), progress)
+}
+
+func (s *server) downloadManifestSegmentsWithBudget(ctx context.Context, segments []manifestSegment, outputPath string, budget *manifestBudget, progress func(int64)) (int64, error) {
 	if len(segments) == 0 || len(segments) > maxManifestSegments {
 		return 0, errManifest
 	}
@@ -601,7 +770,7 @@ func (s *server) downloadManifestSegments(ctx context.Context, segments []manife
 		client = pooledNativeRangeHTTPClient(0)
 	}
 	if len(segments) == 1 && !segments[0].hasRange {
-		return s.downloadManifestStreamFile(ctx, client, segments[0], outputPath, budget, progress)
+		return s.downloadManifestStreamFileWithBudget(ctx, client, segments[0], outputPath, budget, progress)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -700,7 +869,7 @@ func (s *server) downloadManifestSegments(ctx context.Context, segments []manife
 	buffered := bufio.NewWriterSize(file, muxIOBufferSize)
 	pending := make(map[int][]byte, windowSize)
 	nextWrite := 0
-	var written int64
+	var written, consumed int64
 	var firstErr error
 	for res := range results {
 		if res.err != nil {
@@ -737,11 +906,12 @@ func (s *server) downloadManifestSegments(ctx context.Context, segments []manife
 			default:
 			}
 			<-window
-			if int64(len(chunk)) > budget-written {
+			if !budget.consume(int64(len(chunk))) {
 				firstErr = errLimit
 				cancel()
 				break
 			}
+			consumed += int64(len(chunk))
 			n, writeErr := buffered.Write(chunk)
 			if writeErr != nil || n != len(chunk) {
 				firstErr = errStorage
@@ -755,25 +925,30 @@ func (s *server) downloadManifestSegments(ctx context.Context, segments []manife
 		}
 	}
 	if firstErr != nil {
+		budget.release(consumed)
 		_ = file.Close()
 		_ = os.Remove(outputPath)
 		return written, firstErr
 	}
 	if err := buffered.Flush(); err != nil {
+		budget.release(consumed)
 		_ = file.Close()
 		_ = os.Remove(outputPath)
 		return written, errStorage
 	}
 	if err := file.Sync(); err != nil {
+		budget.release(consumed)
 		_ = file.Close()
 		_ = os.Remove(outputPath)
 		return written, errStorage
 	}
 	if err := file.Close(); err != nil {
+		budget.release(consumed)
 		_ = os.Remove(outputPath)
 		return written, errStorage
 	}
 	if nextWrite != len(segments) || written == 0 {
+		budget.release(consumed)
 		_ = os.Remove(outputPath)
 		return written, errLength
 	}
@@ -810,6 +985,12 @@ func (s *server) fetchManifestSegment(ctx context.Context, client *http.Client, 
 	if seg.hasRange {
 		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 			return nil, errRead
+		}
+		if resp.StatusCode == http.StatusPartialContent {
+			start, end, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
+			if !ok || start != seg.rangeStart || end != seg.rangeEnd || (total >= 0 && total <= end) {
+				return nil, errRead
+			}
 		}
 	} else if resp.StatusCode != http.StatusOK {
 		return nil, errRead
@@ -1064,6 +1245,9 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 		}
 	}
 	if rep.SegmentList != nil && len(rep.SegmentList.SegmentURLs) > 0 {
+		if len(rep.SegmentList.SegmentURLs) > maxManifestSegments {
+			return nil, errManifest
+		}
 		var segs []manifestSegment
 		if rep.SegmentList.Initialization != nil && rep.SegmentList.Initialization.SourceURL != "" {
 			initURL, err := resolveManifestRef(effectiveBase, rep.SegmentList.Initialization.SourceURL)
@@ -1075,6 +1259,9 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 		for _, seg := range rep.SegmentList.SegmentURLs {
 			if seg.Media == "" {
 				continue
+			}
+			if len(segs) >= maxManifestSegments {
+				return nil, errManifest
 			}
 			u, err := resolveManifestRef(effectiveBase, seg.Media)
 			if err != nil {
@@ -1154,6 +1341,9 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 			num = 1
 		}
 		for i := 0; i < count; i++ {
+			if len(segs) >= maxManifestSegments {
+				return nil, errManifest
+			}
 			ref := expandDASHTemplate(tmpl.Media, rep.ID, rep.Bandwidth, num+int64(i), int64(i)*tmpl.Duration)
 			u, err := resolveManifestRef(effectiveBase, ref)
 			if err != nil {
@@ -1381,28 +1571,40 @@ func (s *server) transferManifestAudio(ctx context.Context, j *jobState, video *
 	var audioSegs []manifestSegment
 	var outMime, ext, codecName string
 
+	var dashErr, hlsErr error
 	if video.DASHManifestURL != "" {
-		if data, fetchErr := s.fetchManifestBytes(ctx, video.DASHManifestURL); fetchErr == nil {
-			if track, parseErr := parseDASHManifestAudioOnly(video.DASHManifestURL, data, mp3Target); parseErr == nil {
-				audioSegs = track.segments
-				codecName = codecFamily(track.codecs)
-				if track.mimeType == "audio/webm" {
-					ext, outMime = "webm", "audio/webm"
-				} else {
-					ext, outMime = "m4a", "audio/mp4"
-				}
+		data, fetchErr := s.fetchManifestBytes(ctx, video.DASHManifestURL)
+		if fetchErr != nil {
+			dashErr = fetchErr
+		} else if track, parseErr := parseDASHManifestAudioOnly(video.DASHManifestURL, data, mp3Target); parseErr != nil {
+			dashErr = parseErr
+		} else {
+			audioSegs = track.segments
+			codecName = codecFamily(track.codecs)
+			if track.mimeType == "audio/webm" {
+				ext, outMime = "webm", "audio/webm"
+			} else {
+				ext, outMime = "m4a", "audio/mp4"
 			}
 		}
 	}
-	if len(audioSegs) == 0 && video.HLSManifestURL != "" {
-		if masterBytes, fetchErr := s.fetchManifestBytes(ctx, video.HLSManifestURL); fetchErr == nil {
-			_, audioGroups := parseHLSMaster(video.HLSManifestURL, masterBytes)
+	if len(audioSegs) == 0 && video.HLSManifestURL != "" && (dashErr == nil || manifestFallbackAllowed(ctx, dashErr)) {
+		if masterBytes, fetchErr := s.fetchManifestBytes(ctx, video.HLSManifestURL); fetchErr != nil {
+			hlsErr = fetchErr
+		} else if _, audioGroups, parseErr := parseHLSMaster(video.HLSManifestURL, masterBytes); parseErr != nil {
+			hlsErr = parseErr
+		} else {
 			for _, audioURI := range audioGroups {
 				audioBytes, audioErr := s.fetchManifestBytes(ctx, audioURI)
 				if audioErr != nil {
+					hlsErr = audioErr
 					continue
 				}
-				playlist := parseHLSMedia(audioURI, audioBytes)
+				playlist, playlistErr := parseHLSMedia(audioURI, audioBytes)
+				if playlistErr != nil {
+					hlsErr = playlistErr
+					continue
+				}
 				if !playlist.endList || playlist.encrypted || len(playlist.segments) == 0 || playlist.init == nil {
 					continue
 				}
@@ -1414,6 +1616,15 @@ func (s *server) transferManifestAudio(ctx context.Context, j *jobState, video *
 		}
 	}
 	if len(audioSegs) == 0 {
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		if dashErr != nil {
+			return result, dashErr
+		}
+		if hlsErr != nil {
+			return result, hlsErr
+		}
 		return result, errNoAudio
 	}
 
@@ -1517,6 +1728,21 @@ func (s *server) transferManifestAudio(ctx context.Context, j *jobState, video *
 	return result, nil
 }
 
+// manifestFallbackAllowed reports whether a DASH failure is a format or
+// delivery problem that another manifest protocol may solve. Storage, quota,
+// length, and cancellation failures must be returned without retrying.
+func manifestFallbackAllowed(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errStorage) || errors.Is(err, errLimit) ||
+		errors.Is(err, errLength) || errors.Is(err, errItemReservation) {
+		return false
+	}
+	return true
+}
+
 // transferManifest handles VOD HLS (M3U8) and DASH (MPD) manifest-only videos.
 func (s *server) transferManifest(ctx context.Context, j *jobState, video *youtube.Video, queueIndex, outputIndex int, budget int64) (result mediaFile, err error) {
 	maxHeight := 0
@@ -1524,9 +1750,11 @@ func (s *server) transferManifest(ctx context.Context, j *jobState, video *youtu
 		maxHeight, _ = strconv.Atoi(j.Quality)
 	}
 	if video.DASHManifestURL != "" {
-		if file, dashErr := s.transferDASHManifest(ctx, j, video, maxHeight, queueIndex, outputIndex, budget); dashErr == nil {
+		file, dashErr := s.transferDASHManifest(ctx, j, video, maxHeight, queueIndex, outputIndex, budget)
+		if dashErr == nil {
 			return file, nil
-		} else if video.HLSManifestURL == "" || ctx.Err() != nil {
+		}
+		if video.HLSManifestURL == "" || !manifestFallbackAllowed(ctx, dashErr) {
 			return result, dashErr
 		}
 	}
@@ -1578,13 +1806,14 @@ func (s *server) transferDASHManifest(ctx context.Context, j *jobState, video *y
 
 	pairCtx, cancelPair := context.WithCancel(ctx)
 	defer cancelPair()
+	sharedBudget := newManifestBudget(budget)
 	var vBytes, aBytes atomic.Int64
 	var vErr, aErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, vErr = s.downloadManifestSegments(pairCtx, vTrack.segments, videoPart, budget, func(n int64) {
+		_, vErr = s.downloadManifestSegmentsWithBudget(pairCtx, vTrack.segments, videoPart, sharedBudget, func(n int64) {
 			vBytes.Store(n)
 			s.updateProgress(j, queueIndex, vBytes.Load()+aBytes.Load(), 0)
 		})
@@ -1594,7 +1823,7 @@ func (s *server) transferDASHManifest(ctx context.Context, j *jobState, video *y
 	}()
 	go func() {
 		defer wg.Done()
-		_, aErr = s.downloadManifestSegments(pairCtx, aTrack.segments, audioPart, budget, func(n int64) {
+		_, aErr = s.downloadManifestSegmentsWithBudget(pairCtx, aTrack.segments, audioPart, sharedBudget, func(n int64) {
 			aBytes.Store(n)
 			s.updateProgress(j, queueIndex, vBytes.Load()+aBytes.Load(), 0)
 		})
@@ -1665,7 +1894,10 @@ func (s *server) transferHLSManifest(ctx context.Context, j *jobState, video *yo
 	if err != nil {
 		return result, err
 	}
-	variants, audioGroups := parseHLSMaster(video.HLSManifestURL, masterBytes)
+	variants, audioGroups, err := parseHLSMaster(video.HLSManifestURL, masterBytes)
+	if err != nil {
+		return result, err
+	}
 	var selected hlsVariant
 	mediaURL := video.HLSManifestURL
 	mediaBytes := masterBytes
@@ -1714,7 +1946,10 @@ func (s *server) transferHLSManifest(ctx context.Context, j *jobState, video *yo
 			return result, err
 		}
 	}
-	videoPlaylist := parseHLSMedia(mediaURL, mediaBytes)
+	videoPlaylist, err := parseHLSMedia(mediaURL, mediaBytes)
+	if err != nil {
+		return result, err
+	}
 	if !videoPlaylist.endList || videoPlaylist.encrypted || len(videoPlaylist.segments) == 0 {
 		return result, errManifest
 	}
@@ -1731,7 +1966,10 @@ func (s *server) transferHLSManifest(ctx context.Context, j *jobState, video *yo
 		if audioErr != nil {
 			return result, audioErr
 		}
-		audioPlaylist := parseHLSMedia(audioURI, audioBytes)
+		audioPlaylist, err := parseHLSMedia(audioURI, audioBytes)
+		if err != nil {
+			return result, err
+		}
 		if !audioPlaylist.endList || audioPlaylist.encrypted || len(audioPlaylist.segments) == 0 {
 			return result, errManifest
 		}
@@ -1813,13 +2051,14 @@ func (s *server) transferHLSManifest(ctx context.Context, j *jobState, video *yo
 
 	pairCtx, cancelPair := context.WithCancel(ctx)
 	defer cancelPair()
+	sharedBudget := newManifestBudget(budget)
 	var vBytes, aBytes atomic.Int64
 	var vErr, aErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, vErr = s.downloadManifestSegments(pairCtx, videoSegs, videoPart, budget, func(n int64) {
+		_, vErr = s.downloadManifestSegmentsWithBudget(pairCtx, videoSegs, videoPart, sharedBudget, func(n int64) {
 			vBytes.Store(n)
 			s.updateProgress(j, queueIndex, vBytes.Load()+aBytes.Load(), 0)
 		})
@@ -1829,7 +2068,7 @@ func (s *server) transferHLSManifest(ctx context.Context, j *jobState, video *yo
 	}()
 	go func() {
 		defer wg.Done()
-		_, aErr = s.downloadManifestSegments(pairCtx, audioSegs, audioPart, budget, func(n int64) {
+		_, aErr = s.downloadManifestSegmentsWithBudget(pairCtx, audioSegs, audioPart, sharedBudget, func(n int64) {
 			aBytes.Store(n)
 			s.updateProgress(j, queueIndex, vBytes.Load()+aBytes.Load(), 0)
 		})
