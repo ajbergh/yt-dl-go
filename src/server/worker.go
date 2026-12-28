@@ -1076,7 +1076,7 @@ func (s *server) releaseItemSlot(j *jobState, index int) {
 	}
 	s.refreshQueueItemLocked(j, index)
 	s.refreshProgressLocked(j)
-	s.publishJobEventLocked("job-progress", j)
+	s.publishJobProgressLocked(j, index)
 	s.notifySchedulerLocked()
 	s.mu.Unlock()
 }
@@ -1352,7 +1352,7 @@ func (s *server) updateProgress(j *jobState, index int, downloaded, total int64)
 	if j.progressEventAt.IsZero() || now.Sub(j.progressEventAt) >= 200*time.Millisecond || (total > 0 && downloaded >= total) {
 		item.eventAt = now
 		j.progressEventAt = now
-		s.publishJobEventLocked("job-progress", j)
+		s.publishJobProgressLocked(j, index)
 	}
 }
 
@@ -4223,13 +4223,27 @@ func (s *server) prune(now time.Time) {
 		}
 		// Retention expires app-managed history and private media only.
 		// Published output belongs to the user and must survive pruning.
-		if err := removeManagedCopies(j); err != nil {
+		// Mark the hydrated job busy before releasing s.mu for filesystem I/O.
+		j.deleting = true
+		dir := j.dir
+		s.mu.Unlock()
+		fsErr := s.removeAll(dir)
+		s.mu.Lock()
+		if s.jobs[id] != j || j.removed {
+			j.deleting = false
 			s.evictTerminalJobLocked(j)
 			s.mu.Unlock()
-			log.Printf("retention failure operation=remove managed copies job=%s: %v", id, err)
+			log.Printf("retention failure operation=remove managed copies job=%s: job changed during removal", id)
 			continue
 		}
-		j.deleting = true
+		if fsErr != nil {
+			j.deleting = false
+			s.evictTerminalJobLocked(j)
+			s.mu.Unlock()
+			log.Printf("retention failure operation=remove managed copies job=%s: %v", id, fsErr)
+			continue
+		}
+		markManagedCopiesRemoved(j)
 		s.mu.Unlock()
 
 		librarySnapshot := cloneJobStateForPersistence(j)

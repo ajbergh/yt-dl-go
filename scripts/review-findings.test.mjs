@@ -39,7 +39,7 @@ const { createElement, act } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { QueuePage } = await import("../src/pages/queue.tsx");
 const { LibraryPage } = await import("../src/pages/library.tsx");
-const { mergeSettingsDraft, reconcileQueueJobs } = await import("../src/hooks/use-service.ts");
+const { applyJobProgress, mergeSettingsDraft, reconcileQueueJobs } = await import("../src/hooks/use-service.ts");
 const { useLibraryOrganization } = await import("../src/hooks/use-library-organization.ts");
 const { libraryJobMatchesQuery, clampLibrarySearch, foldLibraryText } = await import("../src/lib/library-search.ts");
 const { isPlaylistCatalogQuery, playlistSourcesFromJobs } = await import("../src/lib/library-catalog.ts");
@@ -56,6 +56,69 @@ test("queue reconciliation keeps completed rows without duplicating incoming IDs
   const done = { id: "done", status: "completed" }, active = { id: "active", status: "queued" };
   assert.deepEqual(reconcileQueueJobs([done, active], [active]), [active, done]);
   assert.deepEqual(reconcileQueueJobs([done], [done]), [done]);
+});
+
+test("compact progress deltas merge into existing job and items without replacing files", () => {
+  const files = [{ id: "keep-file", name: "keep.mp4", size: 1000 }];
+  const sibling = { index: 2, title: "Sibling", status: "completed", progress: 100, downloadedBytes: 10, totalBytes: 10, speedBytesPerSec: 0, etaSeconds: 0, fileId: "sibling-file" };
+  const jobA = {
+    id: "job-a", title: "Job A", status: "queued", progress: null, currentItem: "", files,
+    items: [
+      { index: 1, title: "Item 1", status: "queued", progress: null, downloadedBytes: 0, totalBytes: 1000, speedBytesPerSec: 0, etaSeconds: 0, error: "stale", fileId: "stale", fileIds: ["stale-a", "stale-b"], waitingToConvert: true },
+      sibling,
+    ],
+  };
+  const jobB = { id: "job-b", title: "Job B", status: "queued", progress: null, files: [] };
+  const jobs = [jobA, jobB];
+  const delta = {
+    jobId: "job-a", status: "downloading", progress: 50, currentItem: "Item 1",
+    downloadedBytes: 500, totalBytes: 1000, speedBytesPerSec: 100, etaSeconds: 5, activeItemCount: 1,
+    item: { index: 1, status: "downloading", progress: 50, downloadedBytes: 500, totalBytes: 1000, speedBytesPerSec: 100, etaSeconds: 5 },
+  };
+  const next = applyJobProgress(jobs, delta);
+  assert.equal(next[0].files, files);
+  assert.equal(next[0].status, "downloading");
+  assert.equal(next[0].progress, 50);
+  assert.equal(next[0].speedBytesPerSec, 100);
+  assert.equal(next[0].etaSeconds, 5);
+  assert.equal(next[0].activeItemCount, 1);
+  assert.equal(next[0].currentItem, "Item 1");
+  assert.equal(next[0].items[1], sibling);
+  assert.equal(next[0].items[0].status, "downloading");
+  assert.equal(next[0].items[0].progress, 50);
+  assert.equal(next[0].items[0].downloadedBytes, 500);
+  assert.equal(next[0].items[0].speedBytesPerSec, 100);
+  assert.equal(next[0].items[0].etaSeconds, 5);
+  assert.equal(next[0].items[0].error, undefined);
+  assert.equal(next[0].items[0].fileId, undefined);
+  assert.equal(next[0].items[0].fileIds, undefined);
+  assert.equal(next[0].items[0].waitingToConvert, false);
+  assert.equal(next[1], jobB);
+  assert.equal(jobA.status, "queued");
+  assert.equal(jobA.items[0].status, "queued");
+  const nextDelta = {
+    ...delta,
+    progress: null,
+    activeItemCount: 0,
+    item: {
+      index: 1, status: "processing", progress: null, downloadedBytes: 500, totalBytes: 0,
+      speedBytesPerSec: 0, etaSeconds: 0, error: "caption failed", fileId: "fresh-file",
+      fileIds: ["fresh-file"], waitingToConvert: true,
+    },
+  };
+  const next2 = applyJobProgress(next, nextDelta);
+  assert.equal(next2[0].files, files);
+  assert.equal(next2[0].progress, null);
+  assert.equal(next2[0].activeItemCount, 0);
+  assert.equal(next2[0].items[0].progress, null);
+  assert.equal(next2[0].items[0].status, "processing");
+  assert.equal(next2[0].items[0].error, "caption failed");
+  assert.equal(next2[0].items[0].fileId, "fresh-file");
+  assert.deepEqual(next2[0].items[0].fileIds, ["fresh-file"]);
+  assert.equal(next2[0].items[0].waitingToConvert, true);
+  assert.equal(next2[0].items[1], sibling);
+  const unknown = applyJobProgress(next2, { ...delta, jobId: "unknown-job" });
+  assert.equal(unknown, next2);
 });
 
 function queueProps(rows) {
