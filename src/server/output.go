@@ -546,63 +546,184 @@ func markManagedCopiesRemoved(j *jobState) {
 	}
 }
 
-// removeManagedCopyForFile removes one private media item and its managed
-// sidecars while preserving every sibling and all published output.
-func removeManagedCopyForFile(j *jobState, file *mediaFile) error {
-	if j == nil || file == nil {
-		return errors.New("library file is unavailable")
+// managedCopyRemovalPlan snapshots one private media item and its managed
+// sidecars while the caller holds s.mu. All filesystem work runs from this
+// detached plan after the lock is released.
+type managedCopyRemovalPlan struct {
+	jobDir             string
+	fileID             string
+	mediaAvailable     bool
+	mediaName          string
+	mediaSize          int64
+	mediaPath          string
+	subtitleManaged    bool
+	subtitlePath       string
+	subtitleName       string
+	subtitleFormat     string
+	subtitleSize       int64
+	thumbnailAvailable bool
+	thumbnailPath      string
+	thumbnailPathErr   error
+}
+
+type managedCopyRemovalOutcome struct {
+	mediaCleared     bool
+	subtitleCleared  bool
+	thumbnailCleared bool
+}
+
+func planManagedCopyRemoval(j *jobState, file mediaFile) managedCopyRemovalPlan {
+	plan := managedCopyRemovalPlan{fileID: file.ID}
+	if j == nil {
+		return plan
 	}
+	plan.jobDir = j.dir
 	if file.ManagedAvailable {
-		path := filepath.Join(j.dir, file.Name)
-		managed, err := openFinal(j.dir, file.Name)
+		plan.mediaAvailable = true
+		plan.mediaName = file.Name
+		plan.mediaSize = file.Size
+		plan.mediaPath = filepath.Join(j.dir, file.Name)
+	}
+	if file.Subtitle != nil && file.Subtitle.ManagedAvailable {
+		plan.subtitleManaged = true
+		plan.subtitleName = file.Subtitle.Name
+		plan.subtitleFormat = file.Subtitle.Format
+		plan.subtitleSize = file.Subtitle.Size
+		plan.subtitlePath = filepath.Join(j.dir, file.Subtitle.Name)
+	}
+	if file.ThumbnailLocalAvailable {
+		plan.thumbnailAvailable = true
+		path, err := thumbnailPath(j, file)
 		if err != nil {
-			if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
-				return errors.New("the managed media path is invalid")
+			plan.thumbnailPathErr = err
+		} else {
+			plan.thumbnailPath = path
+		}
+	}
+	return plan
+}
+
+// openFinalForRemoval mirrors openFinal using the server filesystem hooks so
+// cancellation and tests can observe or block the validation I/O.
+func (s *server) openFinalForRemoval(dir, name string) (*os.File, error) {
+	if !outputName.MatchString(name) || filepath.Base(name) != name {
+		return nil, errors.New("invalid media name")
+	}
+	path := filepath.Join(dir, name)
+	before, err := s.lstat(path)
+	if err != nil || !before.Mode().IsRegular() || before.Size() == 0 {
+		return nil, errors.New("media unavailable")
+	}
+	f, err := s.openFile(path)
+	if err != nil {
+		return nil, errors.New("media unavailable")
+	}
+	after, err := f.Stat()
+	if err != nil || !os.SameFile(before, after) {
+		_ = f.Close()
+		return nil, errors.New("media changed")
+	}
+	return f, nil
+}
+
+func (s *server) openSubtitleManagedForRemoval(dir string, subtitle subtitleFile) (*os.File, error) {
+	if err := validateSubtitleManagedName(subtitle.Name, subtitle.Format); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, subtitle.Name)
+	before, err := s.lstat(path)
+	if err != nil || !before.Mode().IsRegular() || before.Size() != subtitle.Size || before.Size() <= 0 {
+		return nil, errors.New("caption sidecar unavailable")
+	}
+	file, err := s.openFile(path)
+	if err != nil {
+		return nil, errors.New("caption sidecar unavailable")
+	}
+	after, err := file.Stat()
+	if err != nil || !os.SameFile(before, after) {
+		_ = file.Close()
+		return nil, errors.New("caption sidecar changed")
+	}
+	return file, nil
+}
+
+func (s *server) performManagedCopyRemoval(plan managedCopyRemovalPlan) (managedCopyRemovalOutcome, error) {
+	var outcome managedCopyRemovalOutcome
+	if plan.mediaAvailable {
+		managed, err := s.openFinalForRemoval(plan.jobDir, plan.mediaName)
+		if err != nil {
+			if _, statErr := s.lstat(plan.mediaPath); !errors.Is(statErr, os.ErrNotExist) {
+				return outcome, errors.New("the managed media path is invalid")
 			}
 		} else {
 			info, statErr := managed.Stat()
 			_ = managed.Close()
-			if statErr != nil || info.Size() != file.Size {
-				return errors.New("the managed media file has changed")
+			if statErr != nil || info.Size() != plan.mediaSize {
+				return outcome, errors.New("the managed media file has changed")
 			}
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+			if err := s.removeFile(plan.mediaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return outcome, err
 			}
 		}
-		file.ManagedAvailable = false
+		outcome.mediaCleared = true
 	}
-	if file.Subtitle != nil && file.Subtitle.ManagedAvailable {
-		managed, err := openSubtitleManaged(j.dir, *file.Subtitle)
+	if plan.subtitleManaged {
+		managed, err := s.openSubtitleManagedForRemoval(plan.jobDir, subtitleFile{
+			Name: plan.subtitleName, Format: plan.subtitleFormat, Size: plan.subtitleSize,
+		})
 		if err != nil {
-			path := filepath.Join(j.dir, file.Subtitle.Name)
-			if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
-				return errors.New("the managed caption path is invalid")
+			if _, statErr := s.lstat(plan.subtitlePath); !errors.Is(statErr, os.ErrNotExist) {
+				return outcome, errors.New("the managed caption path is invalid")
 			}
 		} else {
 			_ = managed.Close()
-			if err := os.Remove(filepath.Join(j.dir, file.Subtitle.Name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+			if err := s.removeFile(plan.subtitlePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return outcome, err
 			}
 		}
-		file.Subtitle.ManagedAvailable = false
+		outcome.subtitleCleared = true
 	}
-	if file.ThumbnailLocalAvailable {
-		path, err := thumbnailPath(j, *file)
-		if err != nil {
-			return err
+	if plan.thumbnailAvailable {
+		if plan.thumbnailPathErr != nil {
+			return outcome, plan.thumbnailPathErr
 		}
-		info, statErr := os.Lstat(path)
+		info, statErr := s.lstat(plan.thumbnailPath)
 		if statErr == nil {
 			if !info.Mode().IsRegular() {
-				return errors.New("the local thumbnail path is invalid")
+				return outcome, errors.New("the local thumbnail path is invalid")
 			}
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+			if err := s.removeFile(plan.thumbnailPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return outcome, err
 			}
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return statErr
+			return outcome, statErr
 		}
-		file.ThumbnailLocalAvailable = false
+		outcome.thumbnailCleared = true
 	}
-	return nil
+	return outcome, nil
+}
+
+// applyManagedCopyRemovalLocked applies only the components that were actually
+// removed (or confirmed absent) while the filesystem work ran unlocked.
+func applyManagedCopyRemovalLocked(j *jobState, fileID string, outcome managedCopyRemovalOutcome) bool {
+	if j == nil || fileID == "" {
+		return false
+	}
+	for index := range j.Files {
+		file := &j.Files[index]
+		if file.ID != fileID {
+			continue
+		}
+		if outcome.mediaCleared {
+			file.ManagedAvailable = false
+		}
+		if outcome.subtitleCleared && file.Subtitle != nil {
+			file.Subtitle.ManagedAvailable = false
+		}
+		if outcome.thumbnailCleared {
+			file.ThumbnailLocalAvailable = false
+		}
+		return true
+	}
+	return false
 }

@@ -210,6 +210,54 @@ type server struct {
 	fileRemove          func(string) error
 	fileReadDir         func(string) ([]os.DirEntry, error)
 	fileMkdirAll        func(string, os.FileMode) error
+	fileOpenRoot        func(string) (*os.Root, error)
+	fileRootLstat       func(*os.Root, string) (os.FileInfo, error)
+	fileRootOpen        func(*os.Root, string) (*os.File, error)
+	fileRootRemove      func(*os.Root, string) error
+	fileLstat           func(string) (os.FileInfo, error)
+	fileOpen            func(string) (*os.File, error)
+}
+
+func (s *server) openRoot(path string) (*os.Root, error) {
+	if s != nil && s.fileOpenRoot != nil {
+		return s.fileOpenRoot(path)
+	}
+	return os.OpenRoot(path)
+}
+
+func (s *server) rootLstat(root *os.Root, path string) (os.FileInfo, error) {
+	if s != nil && s.fileRootLstat != nil {
+		return s.fileRootLstat(root, path)
+	}
+	return root.Lstat(path)
+}
+
+func (s *server) rootOpen(root *os.Root, path string) (*os.File, error) {
+	if s != nil && s.fileRootOpen != nil {
+		return s.fileRootOpen(root, path)
+	}
+	return root.Open(path)
+}
+
+func (s *server) rootRemove(root *os.Root, path string) error {
+	if s != nil && s.fileRootRemove != nil {
+		return s.fileRootRemove(root, path)
+	}
+	return root.Remove(path)
+}
+
+func (s *server) lstat(path string) (os.FileInfo, error) {
+	if s != nil && s.fileLstat != nil {
+		return s.fileLstat(path)
+	}
+	return os.Lstat(path)
+}
+
+func (s *server) openFile(path string) (*os.File, error) {
+	if s != nil && s.fileOpen != nil {
+		return s.fileOpen(path)
+	}
+	return os.Open(path)
 }
 
 func (s *server) removeAll(path string) error {
@@ -1219,9 +1267,50 @@ func (s *server) handleLibraryItemDelete(w http.ResponseWriter, jobID, fileID st
 		return
 	}
 	j.deleting = true
-	file := &j.Files[fileIndex]
-	if err := removeManagedCopyForFile(j, file); err != nil {
-		syncStoredFile(j, *file)
+	file := j.Files[fileIndex]
+	managedPlan := planManagedCopyRemoval(j, file)
+	s.mu.Unlock()
+	managedOutcome, removeErr := s.performManagedCopyRemoval(managedPlan)
+	s.mu.Lock()
+	liveJob := s.jobs[j.ID]
+	if liveJob != j {
+		// The job was replaced or removed while I/O ran. Never mutate a stale
+		// job's file flags or the replacement job's state.
+		j.deleting = false
+		log.Printf("Library item removal job=%s file=%s: job replaced during filesystem removal", jobID, fileID)
+		fail(w, http.StatusInternalServerError, "Could not remove the Library item")
+		return
+	}
+	if j.removed {
+		j.deleting = false
+		log.Printf("Library item removal job=%s file=%s: job removed during filesystem removal", jobID, fileID)
+		fail(w, http.StatusInternalServerError, "Could not remove the Library item")
+		return
+	}
+	if fileIndex >= len(j.Files) || j.Files[fileIndex].ID != fileID {
+		// Same job pointer, but its file identity/index changed. Apply only
+		// partial outcomes to an existing matching file without re-adding it,
+		// then persist that state defensively.
+		if applyManagedCopyRemovalLocked(j, fileID, managedOutcome) {
+			for i := range j.Files {
+				if j.Files[i].ID == fileID {
+					syncStoredFile(j, j.Files[i])
+					break
+				}
+			}
+			s.invalidateJobTicketsLocked(j.ID)
+			if saveErr := s.persistJobLocked(j); saveErr != nil {
+				log.Printf("Library item removal identity mismatch recovery failure job=%s: %v", j.ID, saveErr)
+			}
+		}
+		j.deleting = false
+		log.Printf("Library item removal job=%s file=%s: file changed during filesystem removal", jobID, fileID)
+		fail(w, http.StatusInternalServerError, "Could not remove the Library item")
+		return
+	}
+	applyManagedCopyRemovalLocked(j, fileID, managedOutcome)
+	if removeErr != nil {
+		syncStoredFile(j, j.Files[fileIndex])
 		s.invalidateJobTicketsLocked(j.ID)
 		if saveErr := s.persistJobLocked(j); saveErr != nil {
 			log.Printf("Library item removal recovery failure job=%s: %v", j.ID, saveErr)
@@ -1230,7 +1319,7 @@ func (s *server) handleLibraryItemDelete(w http.ResponseWriter, jobID, fileID st
 		fail(w, http.StatusConflict, "Could not safely remove the working files")
 		return
 	}
-	syncStoredFile(j, *file)
+	syncStoredFile(j, j.Files[fileIndex])
 	s.invalidateJobTicketsLocked(j.ID)
 	snapshot := cloneJobStateForPersistence(j)
 	if err := s.persistOperationLocked("remove Library item", j.ID, func(store *jobStore) error {
