@@ -35,6 +35,7 @@ type jobStore struct {
 	jobFilesCache     map[string]map[int][]byte
 	jobFailuresCache  map[string]map[int]string
 	libraryItemsCache map[string]map[string][32]byte
+	readOnly          bool
 }
 
 type CorruptionDiagnostic struct {
@@ -116,6 +117,21 @@ func stateDatabaseDSN(root string) (string, error) {
 		return "", err
 	}
 	return sqliteDatabaseDSN(databasePath), nil
+}
+
+const libraryTimestampLayout = "2006-01-02T15:04:05.000000000Z"
+
+// normalizeLibraryTimestamp stores timestamps in one fixed-width UTC layout so
+// text ordering, cursors, and range filters match chronological ordering.
+func normalizeLibraryTimestamp(value string) string {
+	if value == "" {
+		return value
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return value
+	}
+	return parsed.UTC().Format(libraryTimestampLayout)
 }
 
 func sqliteDatabaseDSN(databasePath string) string {
@@ -244,7 +260,7 @@ func recordCorruptJSON(exec sqlExecer, issue corruptJSONIssue) error {
 }
 
 func (s *jobStore) quarantineJSONIssues(issues []corruptJSONIssue) error {
-	if len(issues) == 0 {
+	if len(issues) == 0 || s.readOnly {
 		return nil
 	}
 	s.corruptionMu.Lock()
@@ -307,8 +323,7 @@ func (s *jobStore) loadCorruptionDiagnostics() (CorruptionDiagnostics, error) {
 // openJobStore opens DATA_DIR/state.db, applies SQLite runtime pragmas, creates
 // missing tables, and runs schema migrations before any jobs are loaded.
 func openJobStore(root string) (*jobStore, error) {
-	freshDatabase, err := stateDatabaseIsNew(root)
-	if err != nil {
+	if _, err := stateDatabaseIsNew(root); err != nil {
 		return nil, fmt.Errorf("inspect state database before open: %w", err)
 	}
 	dsn, err := stateDatabaseDSN(root)
@@ -340,7 +355,8 @@ func openJobStore(root string) (*jobStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("record state database migration: %w", err)
 	}
-	freshSnapshotMade := false
+	// A single snapshot covers every pending upgrade run, including fresh installs.
+	snapshotTaken := false
 	runMigration := func(target int, migration func() error) error {
 		var version int
 		if err := db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
@@ -354,15 +370,13 @@ func openJobStore(root string) (*jobStore, error) {
 			}
 			pending = libraryItemsTableCount == 0
 		}
-		snapshotCreated := false
-		if pending && (!freshDatabase || !freshSnapshotMade) {
+		if pending && !snapshotTaken {
 			if _, err := store.snapshotBeforeMigration(root, version, target); err != nil {
 				return err
 			}
-			freshSnapshotMade = freshSnapshotMade || freshDatabase
-			snapshotCreated = true
+			snapshotTaken = true
 		}
-		store.migrationBackup = snapshotCreated
+		store.migrationBackup = snapshotTaken
 		err := migration()
 		store.migrationBackup = false
 		return err
@@ -443,6 +457,10 @@ func openJobStore(root string) (*jobStore, error) {
 		return nil, fmt.Errorf("migrate state database: %w", err)
 	}
 	if err := runMigration(33, store.migrateV33); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate state database: %w", err)
+	}
+	if err := runMigration(34, store.migrateV34); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate state database: %w", err)
 	}
@@ -1502,7 +1520,7 @@ func (s *jobStore) saveJobWithLibrary(j *jobState, preserveLibrary bool) error {
 		done_at=excluded.done_at,updated_at=excluded.updated_at,queue_items=excluded.queue_items,
 		output_location=excluded.output_location,naming_pattern=excluded.naming_pattern,subfolder_sorting=excluded.subfolder_sorting,category=excluded.category,storage_mode=excluded.storage_mode,queue_position=excluded.queue_position,output_file_mode=excluded.output_file_mode,output_folder_mode=excluded.output_folder_mode`,
 		j.ID, j.URL, j.Kind, j.Quality, j.VideoStrategy, j.Allow360pFallback, j.MediaType, j.AudioFormat, j.AudioBitrate, j.SubtitleLanguage, j.SubtitleFormat, j.SplitByChapter, j.Status, j.Title, progress, j.CurrentItem, j.CompletedCount, total,
-		j.Error, j.CreatedAt, j.Note, j.dir, cancelRequested, done, time.Now().UnixNano(), legacyQueueItems,
+		j.Error, normalizeLibraryTimestamp(j.CreatedAt), j.Note, j.dir, cancelRequested, done, time.Now().UnixNano(), legacyQueueItems,
 		j.DownloadLocation, j.NamingPattern, j.SubfolderSorting, j.Category, j.StorageMode, j.QueuePosition, j.OutputFileMode, j.OutputFolderMode)
 	if err != nil {
 		return err
@@ -1990,8 +2008,8 @@ func (s *jobStore) deleteLibraryItem(j *jobState, fileID string) error {
 			}
 			additionalJSON = string(encoded)
 		}
-		result, err := tx.Exec(`UPDATE job_files SET managed_available=?,thumbnail_local_available=?,subtitle_json=?,additional_files_json=? WHERE job_id=? AND item_index=?`,
-			primary.ManagedAvailable, primary.ThumbnailLocalAvailable, subtitleJSON, additionalJSON, j.ID, itemIndex)
+		result, err := tx.Exec(`UPDATE job_files SET managed_available=?,published_available=?,thumbnail_local_available=?,subtitle_json=?,additional_files_json=? WHERE job_id=? AND item_index=?`,
+			primary.ManagedAvailable, primary.PublishedAvailable, primary.ThumbnailLocalAvailable, subtitleJSON, additionalJSON, j.ID, itemIndex)
 		if err != nil {
 			return err
 		}
@@ -2217,6 +2235,7 @@ func (s *jobStore) loadJobsFiltered(root, jobID, selection string) ([]*storedJob
 		} else if j.VideoStrategy == "" {
 			j.VideoStrategy = "best"
 		}
+		j.CreatedAt = normalizeLibraryTimestamp(j.CreatedAt)
 		if progress.Valid {
 			value := progress.Float64
 			j.Progress = &value
@@ -2233,6 +2252,71 @@ func (s *jobStore) loadJobsFiltered(root, jobID, selection string) ([]*storedJob
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
+	}
+	type storedFileRow struct {
+		jobID                                                         string
+		index                                                         int
+		file                                                          mediaFile
+		managedAvailable, publishedAvailable, thumbnailLocalAvailable int
+		subtitleJSON, chaptersJSON, additionalFilesJSON               string
+	}
+	fileRowsByJob := make(map[string][]storedFileRow)
+	failureRowsByJob := make(map[string][]itemFailure)
+	if len(savedRows) > 0 {
+		ids := make([]string, 0, len(savedRows))
+		for _, saved := range savedRows {
+			ids = append(ids, saved.job.ID)
+		}
+		const batchSize = 500
+		for start := 0; start < len(ids); start += batchSize {
+			end := min(start+batchSize, len(ids))
+			placeholders := strings.TrimSuffix(strings.Repeat("?,", end-start), ",")
+			args := make([]any, 0, end-start)
+			for _, id := range ids[start:end] {
+				args = append(args, id)
+			}
+			fileRows, err := s.db.Query(`SELECT job_id,item_index,file_id,name,size,height,mime_type,title,author,duration_seconds,thumbnail_url,thumbnail_mime_type,thumbnail_local_available,publish_date,category,output_name,output_path,output_relative_path,managed_available,published_available,subtitle_json,subtitle_error,chapters_json,additional_files_json FROM job_files WHERE job_id IN (`+placeholders+`) ORDER BY job_id,item_index`, args...)
+			if err != nil {
+				return nil, err
+			}
+			for fileRows.Next() {
+				var row storedFileRow
+				if err := fileRows.Scan(&row.jobID, &row.index, &row.file.ID, &row.file.Name, &row.file.Size, &row.file.Height, &row.file.MimeType, &row.file.Title, &row.file.Author,
+					&row.file.DurationSeconds, &row.file.ThumbnailURL, &row.file.ThumbnailMimeType, &row.thumbnailLocalAvailable, &row.file.PublishDate, &row.file.Category, &row.file.OutputName, &row.file.OutputPath, &row.file.OutputRelativePath, &row.managedAvailable, &row.publishedAvailable, &row.subtitleJSON, &row.file.SubtitleError, &row.chaptersJSON, &row.additionalFilesJSON); err != nil {
+					_ = fileRows.Close()
+					return nil, err
+				}
+				fileRowsByJob[row.jobID] = append(fileRowsByJob[row.jobID], row)
+			}
+			if err := fileRows.Err(); err != nil {
+				_ = fileRows.Close()
+				return nil, err
+			}
+			if err := fileRows.Close(); err != nil {
+				return nil, err
+			}
+
+			failureRows, err := s.db.Query(`SELECT job_id,item_index,error FROM job_failures WHERE job_id IN (`+placeholders+`) ORDER BY job_id,item_index`, args...)
+			if err != nil {
+				return nil, err
+			}
+			for failureRows.Next() {
+				var jobID string
+				var failure itemFailure
+				if err := failureRows.Scan(&jobID, &failure.Index, &failure.Error); err != nil {
+					_ = failureRows.Close()
+					return nil, err
+				}
+				failureRowsByJob[jobID] = append(failureRowsByJob[jobID], failure)
+			}
+			if err := failureRows.Err(); err != nil {
+				_ = failureRows.Close()
+				return nil, err
+			}
+			if err := failureRows.Close(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	var result []*storedJob
 	for _, saved := range savedRows {
@@ -2261,31 +2345,20 @@ func (s *jobStore) loadJobsFiltered(root, jobID, selection string) ([]*storedJob
 				return nil, err
 			}
 		}
-		files, err := s.db.Query(`SELECT item_index,file_id,name,size,height,mime_type,title,author,duration_seconds,thumbnail_url,thumbnail_mime_type,thumbnail_local_available,publish_date,category,output_name,output_path,output_relative_path,managed_available,published_available,subtitle_json,subtitle_error,chapters_json,additional_files_json FROM job_files WHERE job_id=? ORDER BY item_index`, j.ID)
-		if err != nil {
-			return nil, err
-		}
 		var corruptions []corruptJSONIssue
-		for files.Next() {
-			var index int
-			var file mediaFile
-			var managedAvailable, publishedAvailable, thumbnailLocalAvailable int
-			var subtitleJSON, chaptersJSON, additionalFilesJSON string
-			if err := files.Scan(&index, &file.ID, &file.Name, &file.Size, &file.Height, &file.MimeType, &file.Title, &file.Author,
-				&file.DurationSeconds, &file.ThumbnailURL, &file.ThumbnailMimeType, &thumbnailLocalAvailable, &file.PublishDate, &file.Category, &file.OutputName, &file.OutputPath, &file.OutputRelativePath, &managedAvailable, &publishedAvailable, &subtitleJSON, &file.SubtitleError, &chaptersJSON, &additionalFilesJSON); err != nil {
-				_ = files.Close()
-				return nil, err
-			}
+		for _, row := range fileRowsByJob[j.ID] {
+			index := row.index
+			file := row.file
 			restoreStoredFileMediaType(&file, j.MediaType)
-			file.ManagedAvailable = managedAvailable != 0
-			file.PublishedAvailable = publishedAvailable != 0
-			file.ThumbnailLocalAvailable = thumbnailLocalAvailable != 0
-			if subtitleJSON != "" {
+			file.ManagedAvailable = row.managedAvailable != 0
+			file.PublishedAvailable = row.publishedAvailable != 0
+			file.ThumbnailLocalAvailable = row.thumbnailLocalAvailable != 0
+			if row.subtitleJSON != "" {
 				var subtitle subtitleFile
-				if err := json.Unmarshal([]byte(subtitleJSON), &subtitle); err != nil {
+				if err := json.Unmarshal([]byte(row.subtitleJSON), &subtitle); err != nil {
 					corruptions = append(corruptions, corruptJSONIssue{
 						sourceTable: "job_files", sourceColumn: "subtitle_json", recordKey: fmt.Sprintf("%s/%d", j.ID, index),
-						rawValue: subtitleJSON, err: err,
+						rawValue: row.subtitleJSON, err: err,
 						action:    "Removed the malformed caption sidecar; the media file and remaining metadata were preserved.",
 						updateSQL: `UPDATE job_files SET subtitle_json='' WHERE job_id=? AND item_index=?`, updateArgs: []any{j.ID, index},
 					})
@@ -2294,11 +2367,11 @@ func (s *jobStore) loadJobsFiltered(root, jobID, selection string) ([]*storedJob
 					restoreSubtitlePath(j.DownloadLocation, &file)
 				}
 			}
-			if chaptersJSON != "" {
-				if err := json.Unmarshal([]byte(chaptersJSON), &file.Chapters); err != nil {
+			if row.chaptersJSON != "" {
+				if err := json.Unmarshal([]byte(row.chaptersJSON), &file.Chapters); err != nil {
 					corruptions = append(corruptions, corruptJSONIssue{
 						sourceTable: "job_files", sourceColumn: "chapters_json", recordKey: fmt.Sprintf("%s/%d", j.ID, index),
-						rawValue: chaptersJSON, err: err,
+						rawValue: row.chaptersJSON, err: err,
 						action:    "Removed the malformed chapter metadata; the media file and remaining metadata were preserved.",
 						updateSQL: `UPDATE job_files SET chapters_json='' WHERE job_id=? AND item_index=?`, updateArgs: []any{j.ID, index},
 					})
@@ -2306,12 +2379,12 @@ func (s *jobStore) loadJobsFiltered(root, jobID, selection string) ([]*storedJob
 			}
 			loaded.items[index] = []mediaFile{file}
 			loaded.job.Files = append(loaded.job.Files, file)
-			if additionalFilesJSON != "" {
+			if row.additionalFilesJSON != "" {
 				var additional []additionalStoredFile
-				if err := json.Unmarshal([]byte(additionalFilesJSON), &additional); err != nil {
+				if err := json.Unmarshal([]byte(row.additionalFilesJSON), &additional); err != nil {
 					corruptions = append(corruptions, corruptJSONIssue{
 						sourceTable: "job_files", sourceColumn: "additional_files_json", recordKey: fmt.Sprintf("%s/%d", j.ID, index),
-						rawValue: additionalFilesJSON, err: err,
+						rawValue: row.additionalFilesJSON, err: err,
 						action:    "Removed the malformed additional-file metadata; the primary media file was preserved.",
 						updateSQL: `UPDATE job_files SET additional_files_json='' WHERE job_id=? AND item_index=?`, updateArgs: []any{j.ID, index},
 					})
@@ -2326,31 +2399,10 @@ func (s *jobStore) loadJobsFiltered(root, jobID, selection string) ([]*storedJob
 				}
 			}
 		}
-		if err := files.Err(); err != nil {
-			_ = files.Close()
-			return nil, err
-		}
-		_ = files.Close()
 		if err := s.quarantineJSONIssues(corruptions); err != nil {
 			return nil, err
 		}
-		failures, err := s.db.Query(`SELECT item_index,error FROM job_failures WHERE job_id=? ORDER BY item_index`, j.ID)
-		if err != nil {
-			return nil, err
-		}
-		for failures.Next() {
-			var failure itemFailure
-			if err := failures.Scan(&failure.Index, &failure.Error); err != nil {
-				_ = failures.Close()
-				return nil, err
-			}
-			loaded.job.Failures = append(loaded.job.Failures, failure)
-		}
-		if err := failures.Err(); err != nil {
-			_ = failures.Close()
-			return nil, err
-		}
-		_ = failures.Close()
+		loaded.job.Failures = append(loaded.job.Failures, failureRowsByJob[j.ID]...)
 		if loaded.resuming {
 			if err := s.normalizeResumingJob(loaded); err != nil {
 				return nil, err
@@ -2360,7 +2412,6 @@ func (s *jobStore) loadJobsFiltered(root, jobID, selection string) ([]*storedJob
 	}
 	return result, nil
 }
-
 func restoreStoredFileMediaType(file *mediaFile, jobMediaType string) {
 	if file != nil && file.MediaType == "" && jobMediaType == "audio" {
 		file.MediaType = "audio"
@@ -2428,6 +2479,7 @@ func (s *jobStore) loadLibraryDiskJobs(jobIDs []string, includeActive bool, sele
 			_ = rows.Close()
 			return nil, err
 		}
+		j.CreatedAt = normalizeLibraryTimestamp(j.CreatedAt)
 		if progress.Valid {
 			value := progress.Float64
 			j.Progress = &value
@@ -2512,9 +2564,19 @@ func (s *jobStore) loadLibraryJob(root, jobID string) (*storedJob, error) {
 			}
 		}
 	}
-	workDir := libraryWorkDir(job)
-	if _, err := os.Stat(filepath.Join(root, jobID)); err == nil {
+	// Never derive a destructive working directory from a relative or empty
+	// library location. Metadata-only imports use a safe path under DATA_DIR.
+	workDir := filepath.Join(root, jobID)
+	if filepath.IsAbs(job.DownloadLocation) {
+		workDir = libraryWorkDir(job)
+		if _, err := os.Stat(filepath.Join(root, jobID)); err == nil {
+			workDir = filepath.Join(root, jobID)
+		}
+	} else if _, err := os.Stat(filepath.Join(root, jobID)); err == nil {
 		workDir = filepath.Join(root, jobID)
+	}
+	if !filepath.IsAbs(workDir) || filepath.Clean(workDir) != workDir {
+		return nil, errors.New("state database contains an unsafe Library working directory")
 	}
 	loaded := &storedJob{
 		job:   job,

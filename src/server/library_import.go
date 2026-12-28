@@ -199,6 +199,9 @@ func validatePortableRecords(records []libraryExportRecord) error {
 		if record.MediaType != "video" && record.MediaType != "audio" {
 			return badLibraryImport("Library metadata contains an unsupported media type")
 		}
+		if !validLibraryImportStatus(record.Status) {
+			return badLibraryImport("Library metadata contains an unsupported status")
+		}
 		if file.Size < 0 || file.DurationSeconds < 0 || file.Height < 0 || file.SourceItemIndex < 0 || file.ChapterIndex < 0 {
 			return badLibraryImport("Library metadata contains invalid numeric file metadata")
 		}
@@ -213,12 +216,15 @@ func validatePortableRecords(records []libraryExportRecord) error {
 				return badLibraryImport("Library metadata contains an unsafe subtitle output path")
 			}
 		}
+		createdAt := ""
 		if record.CreatedAt != "" {
-			if _, err := time.Parse(time.RFC3339Nano, record.CreatedAt); err != nil {
+			parsed, err := time.Parse(time.RFC3339Nano, record.CreatedAt)
+			if err != nil {
 				return badLibraryImport("Library metadata contains an invalid creation time")
 			}
+			createdAt = parsed.UTC().Format(libraryTimestampLayout)
 		}
-		shape := sourceShape{record.URL, record.Kind, record.MediaType, record.Title, record.Category, record.CreatedAt}
+		shape := sourceShape{record.URL, record.Kind, record.MediaType, record.Title, record.Category, createdAt}
 		if previous, ok := sources[record.JobID]; ok && previous != shape {
 			return badLibraryImport("Library metadata has inconsistent source details for one job")
 		}
@@ -246,6 +252,23 @@ func portableRelativePath(value string) (string, error) {
 	return clean, nil
 }
 
+func validLibraryImportStatus(status string) bool {
+	switch status {
+	case "queued", "downloading", "processing", "paused", "completed", "partial", "failed", "cancelled":
+		return true
+	}
+	return false
+}
+
+// Metadata-only imports cannot represent a running transfer. Preserve terminal
+// job outcomes and normalize active source states to finalized metadata.
+func importedLibraryStatus(status string) string {
+	if terminal(status) {
+		return status
+	}
+	return "completed"
+}
+
 func (s *jobStore) importLibraryRecords(manifest libraryExportManifest, records []libraryExportRecord) (int, error) {
 	count, _, err := s.importLibraryDocument(manifest, libraryExportDocument{Records: records})
 	return count, err
@@ -266,9 +289,12 @@ func (s *jobStore) importLibraryRecordsTx(tx *sql.Tx, manifest libraryExportMani
 	createdItems := 0
 	for _, record := range stableRecords {
 		jobID := importedSourceID(record.JobID)
-		createdAt := record.CreatedAt
+		if !validLibraryImportStatus(record.Status) {
+			return 0, badLibraryImport("Library metadata contains an unsupported status")
+		}
+		createdAt := normalizeLibraryTimestamp(record.CreatedAt)
 		if createdAt == "" {
-			createdAt = manifest.ExportedAt.UTC().Format(time.RFC3339Nano)
+			createdAt = manifest.ExportedAt.UTC().Format(libraryTimestampLayout)
 		}
 		if _, exists := createdSources[jobID]; !exists {
 			created, err := insertImportedLibrarySource(tx, jobID, record, createdAt)
@@ -350,7 +376,7 @@ func insertImportedLibrarySource(tx *sql.Tx, jobID string, record libraryExportR
 		source_job_id,url,kind,quality,video_strategy,allow_360p_fallback,media_type,audio_format,audio_bitrate,subtitle_language,subtitle_format,split_by_chapter,status,title,progress,current_item,completed_count,total_count,error,created_at,note,category,storage_mode,queue_position,search_text,download_location
 	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		jobID, record.URL, record.Kind, "best", "best", false, record.MediaType, "", 0, "", "", false,
-		"completed", record.Title, nil, "", 0, nil, "", createdAt, "Imported Library metadata; media files are not available on this device.", record.Category, "managed-only", 0, searchText, "")
+		importedLibraryStatus(record.Status), record.Title, nil, "", 0, nil, "", createdAt, "Imported Library metadata; media files are not available on this device.", record.Category, "managed-only", 0, searchText, "")
 	if err != nil {
 		return false, err
 	}
@@ -367,7 +393,7 @@ func insertImportedLibrarySource(tx *sql.Tx, jobID string, record libraryExportR
 		Scan(&existingURL, &existingKind, &existingMediaType, &existingTitle, &existingCategory, &existingStatus, &existingCreatedAt, &existingLocation); err != nil {
 		return false, err
 	}
-	if existingURL != record.URL || existingKind != record.Kind || existingMediaType != record.MediaType || existingTitle != record.Title || existingCategory != record.Category || existingStatus != "completed" || existingCreatedAt != createdAt || existingLocation != "" {
+	if existingURL != record.URL || existingKind != record.Kind || existingMediaType != record.MediaType || existingTitle != record.Title || existingCategory != record.Category || existingStatus != importedLibraryStatus(record.Status) || normalizeLibraryTimestamp(existingCreatedAt) != createdAt || existingLocation != "" {
 		return false, &libraryImportConflictError{detail: fmt.Sprintf("deterministic imported source id %q conflicts with existing Library data", jobID)}
 	}
 	return false, nil

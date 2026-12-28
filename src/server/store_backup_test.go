@@ -132,58 +132,21 @@ func TestOpenJobStoreSnapshotsEachPendingMigration(t *testing.T) {
 	}
 
 	snapshots := migrationSnapshots(t, root)
-	if len(snapshots) != 9 { // initial v1 plus upgrades before v26 through v33.
-		t.Fatalf("migration snapshot count = %d, want 9: %v", len(snapshots), snapshots)
+	if len(snapshots) != 2 { // initial v1 plus one pre-upgrade backup before v26.
+		t.Fatalf("migration snapshot count = %d, want 2: %v", len(snapshots), snapshots)
 	}
-	foundV26, foundV27, foundV28, foundV29, foundV30 := false, false, false, false, false
-	foundV31, foundV32, foundV33 := false, false, false
+	foundPreUpgrade := false
 	for _, path := range snapshots {
 		name := filepath.Base(path)
-		switch {
-		case strings.Contains(name, "v33-from-v32-"):
-			foundV33 = true
-			if version := snapshotMigrationVersion(t, path); version != 32 {
-				t.Errorf("v33 snapshot version = %d", version)
-			}
-		case strings.Contains(name, "v32-from-v31-"):
-			foundV32 = true
-			if version := snapshotMigrationVersion(t, path); version != 31 {
-				t.Errorf("v32 snapshot records schema version %d, want 31", version)
-			}
-		case strings.Contains(name, "v31-from-v30-"):
-			foundV31 = true
-			if version := snapshotMigrationVersion(t, path); version != 30 {
-				t.Errorf("v31 snapshot records schema version %d, want 30", version)
-			}
-		case strings.Contains(name, "v26-from-v25-"):
-			foundV26 = true
+		if strings.Contains(name, "v26-from-v25-") {
+			foundPreUpgrade = true
 			if version := snapshotMigrationVersion(t, path); version != 25 {
-				t.Errorf("v26 snapshot records schema version %d, want 25", version)
-			}
-		case strings.Contains(name, "v27-from-v26-"):
-			foundV27 = true
-			if version := snapshotMigrationVersion(t, path); version != 26 {
-				t.Errorf("v27 snapshot records schema version %d, want 26", version)
-			}
-		case strings.Contains(name, "v28-from-v27-"):
-			foundV28 = true
-			if version := snapshotMigrationVersion(t, path); version != 27 {
-				t.Errorf("v28 snapshot records schema version %d, want 27", version)
-			}
-		case strings.Contains(name, "v29-from-v28-"):
-			foundV29 = true
-			if version := snapshotMigrationVersion(t, path); version != 28 {
-				t.Errorf("v29 snapshot records schema version %d, want 28", version)
-			}
-		case strings.Contains(name, "v30-from-v29-"):
-			foundV30 = true
-			if version := snapshotMigrationVersion(t, path); version != 29 {
-				t.Errorf("v30 snapshot records schema version %d, want 29", version)
+				t.Errorf("pre-upgrade snapshot records schema version %d, want 25", version)
 			}
 		}
 	}
-	if !foundV26 || !foundV27 || !foundV28 || !foundV29 || !foundV30 || !foundV31 || !foundV32 || !foundV33 {
-		t.Fatalf("missing per-migration snapshots: v26=%v v27=%v v28=%v v29=%v v30=%v v31=%v v32=%v; paths=%v", foundV26, foundV27, foundV28, foundV29, foundV30, foundV31, foundV32, snapshots)
+	if !foundPreUpgrade {
+		t.Fatalf("missing single pre-upgrade snapshot: %v", snapshots)
 	}
 }
 
@@ -260,7 +223,7 @@ func TestOpenJobStoreSnapshotsV20RepairBeforeRecreatingLibraryTable(t *testing.T
 	}
 	foundRepairSnapshot := false
 	for _, path := range snapshots {
-		if !strings.Contains(filepath.Base(path), "v20-from-v33-") {
+		if !strings.Contains(filepath.Base(path), "v20-from-v34-") {
 			continue
 		}
 		foundRepairSnapshot = true

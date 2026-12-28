@@ -48,8 +48,8 @@ func TestHistoricalMigrationFixturesReachHead(t *testing.T) {
 			if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 				t.Fatal(err)
 			}
-			if version != 33 {
-				t.Fatalf("fixture migrated to version %d, want 33", version)
+			if version != 34 {
+				t.Fatalf("fixture migrated to version %d, want 34", version)
 			}
 			var title, mediaType, audioFormat string
 			if err := store.db.QueryRow(`SELECT title,media_type,audio_format FROM jobs WHERE id=?`, "fixture-"+fixture.name).Scan(&title, &mediaType, &audioFormat); err != nil {

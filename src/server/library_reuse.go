@@ -18,32 +18,56 @@ func (s *jobStore) findPublishedAudio(job *jobState, id string) (mediaFile, bool
 	}
 	extPattern := regexp.QuoteMeta(job.AudioFormat)
 	likeSuffix := "%-" + likeEscaper.Replace(id) + "." + job.AudioFormat
-	var rows *sql.Rows
-	var err error
+	baseFilter := `SELECT li.file_json,li.output_path,li.created_at,li.file_id FROM library_items li
+		JOIN library_sources j ON j.source_job_id=li.source_job_id
+		WHERE json_extract(li.file_json,'$.mediaType')='audio'
+		AND json_extract(li.file_json,'$.publishedAvailable')=1
+		AND CAST(COALESCE(json_extract(li.file_json,'$.size'),0) AS INTEGER)>0
+		AND li.output_path<>''
+		AND `
+	var args []any
 	if job.AudioFormat == "m4a" {
 		// Original audio jobs may save Opus passthrough as .webm when no AAC track exists.
 		extPattern = "(?:m4a|webm)"
-		rows, err = s.db.Query(`SELECT li.file_json,li.output_path FROM library_items li
-			JOIN library_sources j ON j.source_job_id=li.source_job_id
-			WHERE (json_extract(li.file_json,'$.name') LIKE ? ESCAPE '\' OR json_extract(li.file_json,'$.name') LIKE ? ESCAPE '\') AND json_extract(li.file_json,'$.mediaType')='audio' AND j.audio_bitrate=? AND j.download_location=?
-			ORDER BY li.created_at DESC`, likeSuffix, "%-"+likeEscaper.Replace(id)+".webm", job.AudioBitrate, job.DownloadLocation)
+		baseFilter += `(json_extract(li.file_json,'$.name') LIKE ? ESCAPE '\' OR json_extract(li.file_json,'$.name') LIKE ? ESCAPE '\')`
+		args = append(args, likeSuffix, "%-"+likeEscaper.Replace(id)+".webm")
 	} else {
-		rows, err = s.db.Query(`SELECT li.file_json,li.output_path FROM library_items li
-			JOIN library_sources j ON j.source_job_id=li.source_job_id
-			WHERE json_extract(li.file_json,'$.name') LIKE ? ESCAPE '\' AND json_extract(li.file_json,'$.mediaType')='audio' AND j.audio_bitrate=? AND j.download_location=?
-			ORDER BY li.created_at DESC`, likeSuffix, job.AudioBitrate, job.DownloadLocation)
-	}
-	if err != nil {
-		return mediaFile{}, false
+		baseFilter += `json_extract(li.file_json,'$.name') LIKE ? ESCAPE '\'`
+		args = append(args, likeSuffix)
 	}
 	pattern := regexp.MustCompile(`^[0-9]{6,}-` + regexp.QuoteMeta(id) + `\.` + extPattern + `$`)
-	defer rows.Close()
-	for rows.Next() {
+	baseFilter += ` AND j.audio_bitrate=? AND j.download_location=?`
+	args = append(args, job.AudioBitrate, job.DownloadLocation)
+
+	haveCursor := false
+	var cursorCreatedAt int64
+	var cursorFileID string
+	for {
+		query := baseFilter
+		queryArgs := append([]any(nil), args...)
+		if haveCursor {
+			query += ` AND (li.created_at < ? OR (li.created_at = ? AND li.file_id < ?))`
+			queryArgs = append(queryArgs, cursorCreatedAt, cursorCreatedAt, cursorFileID)
+		}
+		query += ` ORDER BY li.created_at DESC,li.file_id DESC LIMIT 1`
+		rows, err := s.db.Query(query, queryArgs...)
+		if err != nil {
+			return mediaFile{}, false
+		}
+		if !rows.Next() {
+			_ = rows.Close()
+			return mediaFile{}, false
+		}
 		var data string
 		var path sql.NullString
-		if rows.Scan(&data, &path) != nil {
-			continue
+		var createdAt int64
+		var fileID string
+		scanErr := rows.Scan(&data, &path, &createdAt, &fileID)
+		_ = rows.Close()
+		if scanErr != nil {
+			return mediaFile{}, false
 		}
+		haveCursor, cursorCreatedAt, cursorFileID = true, createdAt, fileID
 		var file mediaFile
 		if json.Unmarshal([]byte(data), &file) != nil || !pattern.MatchString(file.Name) || !file.PublishedAvailable {
 			continue
@@ -63,5 +87,4 @@ func (s *jobStore) findPublishedAudio(job *jobState, id string) (mediaFile, bool
 		}
 		return file, true
 	}
-	return mediaFile{}, false
 }
