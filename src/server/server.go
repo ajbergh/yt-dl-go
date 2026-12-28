@@ -150,6 +150,8 @@ type jobState struct {
 	persistencePending  int
 	activeRequests      int
 	deleting            bool
+	jobRemovalPending   bool
+	removed             bool
 	libraryOnly         bool
 	holdsJobSlot        bool
 }
@@ -167,6 +169,8 @@ type server struct {
 	settings            AppSettings
 	settingsRevision    uint64
 	queueOrderRevision  uint64
+	queueOrderPending   int
+	queueEpoch          uint64
 	queuePositionSerial int64
 	mu                  sync.Mutex
 	persistenceMu       sync.Mutex
@@ -263,7 +267,7 @@ func (s *server) notifySchedulerLocked() {
 
 func snapshot(j *jobState) Job {
 	copy := j.Job
-	copy.Files = append([]mediaFile{}, j.Files...)
+	copy.Files = cloneMediaFiles(j.Files)
 	copy.Failures = append([]itemFailure{}, j.Failures...)
 	copy.Items = cloneQueueItems(j.Items)
 	if copy.Items == nil {
@@ -276,17 +280,23 @@ func snapshot(j *jobState) Job {
 // been evicted. Polling and SSE reconnects must not erase failed downloads.
 // Successful history stays in the paginated Library rather than being retained
 // in the scheduler's resident job map.
-func (s *server) queueSnapshotLocked() ([]Job, error) {
+func (s *server) loadRetryableQueueJobs() ([]*storedJob, error) {
+	if s.store == nil {
+		return nil, nil
+	}
+	return s.store.loadJobsFiltered(s.cfg.root, "", "retryable")
+}
+
+// queueSnapshotLocked merges retryable history loaded outside the global lock
+// with resident job snapshots. Callers must hold s.mu.
+func (s *server) queueSnapshotLocked(stored []*storedJob, epoch uint64) ([]Job, bool) {
+	if s.queueEpoch != epoch {
+		return nil, false
+	}
 	jobs := []Job{}
-	if s.store != nil {
-		stored, err := s.store.loadJobsFiltered(s.cfg.root, "", "retryable")
-		if err != nil {
-			return nil, err
-		}
-		for _, saved := range stored {
-			if s.jobs[saved.job.ID] == nil {
-				jobs = append(jobs, saved.job)
-			}
+	for _, saved := range stored {
+		if s.jobs[saved.job.ID] == nil {
+			jobs = append(jobs, saved.job)
 		}
 	}
 	for _, id := range s.order {
@@ -300,7 +310,29 @@ func (s *server) queueSnapshotLocked() ([]Job, error) {
 		}
 		return jobs[i].CreatedAt > jobs[j].CreatedAt
 	})
-	return jobs, nil
+	return jobs, true
+}
+
+// queueSnapshot loads retryable history without holding the scheduler lock,
+// then captures resident jobs under the lock so SQLite never stalls workers.
+// If a deletion occurs between the load and the re-lock, the epoch changes and
+// the snapshot is rebuilt so deleted history is never returned transiently.
+func (s *server) queueSnapshot() ([]Job, error) {
+	for {
+		s.mu.Lock()
+		epoch := s.queueEpoch
+		s.mu.Unlock()
+		stored, err := s.loadRetryableQueueJobs()
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		jobs, ok := s.queueSnapshotLocked(stored, epoch)
+		s.mu.Unlock()
+		if ok {
+			return jobs, nil
+		}
+	}
 }
 
 func (s *server) invalidateJobTicketsLocked(jobID string) {
@@ -312,6 +344,8 @@ func (s *server) invalidateJobTicketsLocked(jobID string) {
 }
 
 func (s *server) forgetJobLocked(j *jobState) {
+	j.removed = true
+	s.queueEpoch++
 	delete(s.jobs, j.ID)
 	for index, id := range s.order {
 		if id == j.ID {
@@ -330,6 +364,8 @@ func (s *server) forgetJobHistoryLocked(j *jobState) {
 	if j == nil {
 		return
 	}
+	j.removed = true
+	s.queueEpoch++
 	delete(s.jobs, j.ID)
 	for index, id := range s.order {
 		if id == j.ID {
@@ -383,6 +419,21 @@ func (s *server) hydrateLibraryJobLocked(jobID string) (*jobState, bool, error) 
 
 // evictTerminalJobLocked drops a finished job's working state without sending
 // job-deleted: the durable Library record and history still exist.
+// abortJobRemovalLocked coordinates a failed delete with a concurrent finish()
+// that observed jobRemovalPending and skipped its final persistence.
+func (s *server) abortJobRemovalLocked(job *jobState) {
+	if job == nil || job.removed {
+		return
+	}
+	job.deleting = false
+	job.jobRemovalPending = false
+	s.refreshAllQueueItemsLocked(job)
+	if err := s.persistJobLocked(job); err != nil {
+		log.Printf("job removal failure recovery job=%s: %v", job.ID, err)
+	}
+	s.evictTerminalJobLocked(job)
+}
+
 func (s *server) evictTerminalJobLocked(job *jobState) {
 	if job == nil || !terminal(job.Status) || job.persistenceFailed || job.persistencePending > 0 || job.activeRequests > 0 || job.readers > 0 || job.deleting || s.jobs[job.ID] != job {
 		return
@@ -808,9 +859,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case http.MethodPost:
 			s.create(w, r)
 		case http.MethodGet:
-			s.mu.Lock()
-			jobs, err := s.queueSnapshotLocked()
-			s.mu.Unlock()
+			jobs, err := s.queueSnapshot()
 			if err != nil {
 				fail(w, http.StatusInternalServerError, "Could not load download queue")
 				return
@@ -880,11 +929,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		j.deleting = true
+		j.jobRemovalPending = true
 		if err := s.persistOperationLocked("delete job history", j.ID, func(store *jobStore) error {
 			return store.deleteJobHistory(j.ID)
 		}); err != nil {
-			j.deleting = false
 			s.recordPersistenceFailure("delete job history", j.ID, err)
+			s.abortJobRemovalLocked(j)
 			fail(w, http.StatusInternalServerError, "Could not remove job history")
 			return
 		}
@@ -968,11 +1018,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		j.deleting = true
+		j.jobRemovalPending = true
 		if err := s.persistOperationLocked("delete job", j.ID, func(store *jobStore) error {
 			return store.deleteJob(j.ID)
 		}); err != nil {
-			j.deleting = false
 			s.recordPersistenceFailure("delete job", j.ID, err)
+			s.abortJobRemovalLocked(j)
 			fail(w, 500, "Could not remove the job from history")
 			return
 		}
@@ -1021,11 +1072,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		j.deleting = true
+		j.jobRemovalPending = true
 		if err := s.persistOperationLocked("delete job", j.ID, func(store *jobStore) error {
 			return store.deleteJob(j.ID)
 		}); err != nil {
-			j.deleting = false
 			s.recordPersistenceFailure("delete job", j.ID, err)
+			s.abortJobRemovalLocked(j)
 			fail(w, 500, "Media copies were removed, but job history could not be deleted")
 			return
 		}

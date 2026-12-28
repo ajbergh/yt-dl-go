@@ -150,17 +150,32 @@ func (s *server) serveEvents(w http.ResponseWriter, r *http.Request) {
 	ch := s.events.subscribe()
 	defer s.events.unsubscribe(ch)
 
-	s.mu.Lock()
-	jobs, err := s.queueSnapshotLocked()
-	if err != nil {
+	var jobs []Job
+	var settings AppSettings
+	var settingsSources map[string]string
+	var settingsEffective map[string]any
+	for {
+		s.mu.Lock()
+		epoch := s.queueEpoch
 		s.mu.Unlock()
-		fail(w, http.StatusInternalServerError, "Could not load download queue")
-		return
+		stored, err := s.loadRetryableQueueJobs()
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "Could not load download queue")
+			return
+		}
+		s.mu.Lock()
+		var ok bool
+		jobs, ok = s.queueSnapshotLocked(stored, epoch)
+		if !ok {
+			s.mu.Unlock()
+			continue
+		}
+		settings = mergeAppSettings(defaultAppSettings(), s.settings)
+		settingsSources = runtimeSettingSources(settings, s.cfg)
+		settingsEffective = runtimeSettingEffectiveValues(s.cfg)
+		s.mu.Unlock()
+		break
 	}
-	settings := mergeAppSettings(defaultAppSettings(), s.settings)
-	settingsSources := runtimeSettingSources(settings, s.cfg)
-	settingsEffective := runtimeSettingEffectiveValues(s.cfg)
-	s.mu.Unlock()
 	initial := serviceEvent{
 		Type: "snapshot", Jobs: &jobs, Settings: &settings, SettingsSources: settingsSources,
 		SettingsEffective: settingsEffective,

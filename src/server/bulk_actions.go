@@ -106,19 +106,19 @@ func (s *server) handleBulkJobs(w http.ResponseWriter, r *http.Request) {
 		}
 		if request.Action == "delete" {
 			job.deleting = true
+			job.jobRemovalPending = true
 			if err := removeManagedCopies(job); err != nil {
-				job.deleting = false
+				s.abortJobRemovalLocked(job)
 				response.Failures = append(response.Failures, bulkJobFailure{id, "Could not remove the job's private managed files: " + err.Error()})
 				continue
 			}
 			if err := s.persistOperationLocked("delete job", job.ID, func(store *jobStore) error {
 				return store.deleteJob(job.ID)
 			}); err != nil {
-				job.deleting = false
 				s.recordPersistenceFailure("delete job", job.ID, err)
 				// Preserve the fact that managed files were removed even when
 				// deleting the history row fails.
-				_ = s.persistJobLocked(job)
+				s.abortJobRemovalLocked(job)
 				response.Failures = append(response.Failures, bulkJobFailure{id, "Managed files were removed, but job history could not be deleted: " + err.Error()})
 				continue
 			}
@@ -161,6 +161,7 @@ func (s *server) applyBulkJobActionLocked(job *jobState, action string) error {
 		}
 	case "resume":
 		job.pauseRequested, job.cancelRequested = false, false
+		job.persistenceFailed = false
 		job.Status, job.Error, job.done = "queued", "", time.Time{}
 		job.QueuePosition = s.nextQueuePositionLocked()
 		s.refreshAllQueueItemsLocked(job)

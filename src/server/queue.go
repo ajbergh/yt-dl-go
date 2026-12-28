@@ -34,6 +34,9 @@ func (s *server) orderedQueuedJobsLocked() []*jobState {
 }
 
 func (s *server) nextQueuedJobLocked() *jobState {
+	if s.queueOrderPending > 0 {
+		return nil
+	}
 	queued := s.orderedQueuedJobsLocked()
 	for _, job := range queued {
 		if job.persistencePending == 0 && !job.deleting {
@@ -96,15 +99,19 @@ func (s *server) applyQueueOrderLocked(jobIDs []string) error {
 	}
 	s.queueOrderRevision++
 	revision := s.queueOrderRevision
+	s.queueOrderPending++
 	for index, id := range ids {
 		if job := s.jobs[id]; job != nil {
 			job.QueuePosition = int64(index + 1)
 		}
 	}
-	s.notifySchedulerLocked()
-	if err := s.persistOperationLocked("save queue order", "", func(store *jobStore) error {
+	err := s.persistOperationLocked("save queue order", "", func(store *jobStore) error {
 		return store.saveQueueOrder(ids)
-	}); err != nil {
+	})
+	if s.queueOrderPending > 0 {
+		s.queueOrderPending--
+	}
+	if err != nil {
 		s.recordPersistenceFailure("save queue order", "", err)
 		if s.queueOrderRevision == revision {
 			current := s.orderedQueuedJobsLocked()
@@ -121,12 +128,13 @@ func (s *server) applyQueueOrderLocked(jobIDs []string) error {
 						job.QueuePosition = position
 					}
 				}
-				s.notifySchedulerLocked()
 			}
 		}
+		s.notifySchedulerLocked()
 		return err
 	}
 	s.recordPersistenceSuccess()
+	s.notifySchedulerLocked()
 	for _, id := range ids {
 		if job := s.jobs[id]; job != nil {
 			s.publishJobEventLocked("job-status", job)
@@ -206,6 +214,7 @@ func (s *server) handleItemOrder(w http.ResponseWriter, r *http.Request, jobID s
 		return
 	}
 	byOriginalIndex := make(map[int]queueItem, len(job.Items))
+	seenQueueIndexes := make(map[int]struct{}, len(job.Items))
 	for _, item := range job.Items {
 		if item.PlaylistIndex < 1 {
 			fail(w, http.StatusConflict, "This playlist job does not have durable original item indexes")
@@ -215,10 +224,20 @@ func (s *server) handleItemOrder(w http.ResponseWriter, r *http.Request, jobID s
 			fail(w, http.StatusConflict, "Queued playlist metadata contains duplicate original indexes")
 			return
 		}
+		if item.Index < 1 {
+			fail(w, http.StatusConflict, "Queued playlist metadata contains an invalid queue index")
+			return
+		}
+		if _, duplicate := seenQueueIndexes[item.Index]; duplicate {
+			fail(w, http.StatusConflict, "Queued playlist metadata contains duplicate queue indexes")
+			return
+		}
+		seenQueueIndexes[item.Index] = struct{}{}
 		byOriginalIndex[item.PlaylistIndex] = item
 	}
 	reordered := make([]queueItem, 0, len(job.Items))
 	seen := make(map[int]struct{}, len(request.PlaylistIndexes))
+	oldToNew := make(map[int]int, len(job.Items))
 	for _, playlistIndex := range request.PlaylistIndexes {
 		item, ok := byOriginalIndex[playlistIndex]
 		if !ok {
@@ -230,15 +249,76 @@ func (s *server) handleItemOrder(w http.ResponseWriter, r *http.Request, jobID s
 			return
 		}
 		seen[playlistIndex] = struct{}{}
-		item.Index = len(reordered) + 1
+		newIndex := len(reordered) + 1
+		oldToNew[item.Index] = newIndex
+		item.Index = newIndex
 		reordered = append(reordered, item)
 	}
 	previous := job.Items
+	previousFiles := job.Files
+	previousCompletedCount := job.CompletedCount
+	previousFileItems := job.fileItems
+	previousFileGroups := job.fileGroups
+	previousFailures := job.Failures
+	previousItemProgress := job.itemProgress
 	job.Items = reordered
+	if job.fileItems != nil {
+		remapped := make(map[int]mediaFile, len(job.fileItems))
+		for oldIndex, file := range job.fileItems {
+			if newIndex, ok := oldToNew[oldIndex]; ok {
+				file.SourceItemIndex = newIndex
+				remapped[newIndex] = file
+			}
+		}
+		job.fileItems = remapped
+	}
+	if job.fileGroups != nil {
+		remapped := make(map[int][]mediaFile, len(job.fileGroups))
+		for oldIndex, files := range job.fileGroups {
+			if newIndex, ok := oldToNew[oldIndex]; ok {
+				updated := make([]mediaFile, len(files))
+				copy(updated, files)
+				for index := range updated {
+					updated[index].SourceItemIndex = newIndex
+				}
+				remapped[newIndex] = updated
+			}
+		}
+		job.fileGroups = remapped
+	}
+	if len(job.fileItems) > 0 || len(job.fileGroups) > 0 {
+		s.rebuildFilesLocked(job)
+	}
+	if len(job.Failures) > 0 {
+		failures := make([]itemFailure, 0, len(job.Failures))
+		for _, failure := range job.Failures {
+			if newIndex, ok := oldToNew[failure.Index]; ok {
+				failure.Index = newIndex
+				failures = append(failures, failure)
+			}
+		}
+		sort.SliceStable(failures, func(i, j int) bool { return failures[i].Index < failures[j].Index })
+		job.Failures = failures
+	}
+	if job.itemProgress != nil {
+		remapped := make(map[int]*itemProgress, len(job.itemProgress))
+		for oldIndex, progress := range job.itemProgress {
+			if newIndex, ok := oldToNew[oldIndex]; ok {
+				remapped[newIndex] = progress
+			}
+		}
+		job.itemProgress = remapped
+	}
 	revision := job.persistenceRevision + 1
 	if err := s.persistJobSnapshotLocked(job, "save playlist item order"); err != nil {
 		if job.persistenceRevision == revision {
 			job.Items = previous
+			job.Files = previousFiles
+			job.CompletedCount = previousCompletedCount
+			job.fileItems = previousFileItems
+			job.fileGroups = previousFileGroups
+			job.Failures = previousFailures
+			job.itemProgress = previousItemProgress
 		}
 		fail(w, http.StatusInternalServerError, "Could not persist playlist item order")
 		return

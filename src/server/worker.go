@@ -1171,12 +1171,30 @@ func (s *server) setQueueItems(j *jobState, work []playlistWorkItem, retryTarget
 }
 
 func (s *server) refreshAllQueueItemsLocked(j *jobState) {
+	failures := make(map[int]string, len(j.Failures))
+	for _, failure := range j.Failures {
+		if _, exists := failures[failure.Index]; !exists {
+			failures[failure.Index] = failure.Error
+		}
+	}
 	for index := range j.Items {
-		s.refreshQueueItemLocked(j, index+1)
+		message, failed := failures[index+1]
+		s.refreshQueueItemWithFailureLocked(j, index+1, message, failed)
 	}
 }
 
 func (s *server) refreshQueueItemLocked(j *jobState, index int) {
+	message, failed := "", false
+	for _, failure := range j.Failures {
+		if failure.Index == index {
+			message, failed = failure.Error, true
+			break
+		}
+	}
+	s.refreshQueueItemWithFailureLocked(j, index, message, failed)
+}
+
+func (s *server) refreshQueueItemWithFailureLocked(j *jobState, index int, failureMessage string, failed bool) {
 	if index < 1 || index > len(j.Items) {
 		return
 	}
@@ -1210,13 +1228,11 @@ func (s *server) refreshQueueItemLocked(j *jobState, index int) {
 		}
 		return
 	}
-	for _, failure := range j.Failures {
-		if failure.Index == index {
-			item.Status, item.Error = "failed", failure.Error
-			item.SpeedBytesPerSec, item.ETASeconds = 0, 0
-			item.FileID, item.FileIDs = "", nil
-			return
-		}
+	if failed {
+		item.Status, item.Error = "failed", failureMessage
+		item.SpeedBytesPerSec, item.ETASeconds = 0, 0
+		item.FileID, item.FileIDs = "", nil
+		return
 	}
 	if progress := j.itemProgress[index]; progress != nil {
 		item.Status = "downloading"
@@ -2044,6 +2060,12 @@ func (s *server) finish(ctx context.Context, j *jobState, fatal error) {
 			s.recordPersistenceFailure("delete resumable download state", j.ID, err)
 		} else {
 			s.recordPersistenceSuccess()
+		}
+		// A concurrent delete may have claimed this terminal job while the
+		// mutex was released above. Eviction alone does not delete the durable
+		// row, so only skip persistence for a genuine removal or pending delete.
+		if j.removed || j.jobRemovalPending {
+			return
 		}
 	case ctx.Err() != nil:
 		j.Error = "Job timeout reached; remaining entries were not downloaded"
@@ -3314,9 +3336,94 @@ func downloadSourceFingerprint(videoID string, format *youtube.Format, profileID
 	return hex.EncodeToString(digest[:])
 }
 
+const nativeCheckpointDigestPrefix = "native-sha256:"
+
+// Native checkpoints reuse the existing download_parts metadata column to keep
+// the database schema and older checkpoint rows compatible.
+func (s *jobStore) saveNativePart(jobID string, itemIndex int, partKey string, part downloadPart, metadata string) error {
+	if s == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`INSERT INTO download_parts(job_id,item_index,part_key,path,completed_bytes,expected_bytes,itag,source_fingerprint,method,updated_at,sabr_snapshot)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id,item_index,part_key) DO UPDATE SET path=excluded.path,
+		completed_bytes=excluded.completed_bytes,expected_bytes=excluded.expected_bytes,itag=excluded.itag,
+		source_fingerprint=excluded.source_fingerprint,method=excluded.method,updated_at=excluded.updated_at,sabr_snapshot=excluded.sabr_snapshot`,
+		jobID, itemIndex, partKey, part.Path, part.CompletedBytes, part.ExpectedBytes, part.Itag, part.SourceFingerprint, part.Method, time.Now().UnixNano(), metadata)
+	return err
+}
+
+func (s *jobStore) loadNativePart(jobID string, itemIndex int, partKey string) (downloadPart, string, error) {
+	var part downloadPart
+	var metadata string
+	err := s.db.QueryRow(`SELECT path,completed_bytes,expected_bytes,itag,source_fingerprint,method,sabr_snapshot
+		FROM download_parts WHERE job_id=? AND item_index=? AND part_key=?`, jobID, itemIndex, partKey).Scan(
+		&part.Path, &part.CompletedBytes, &part.ExpectedBytes, &part.Itag, &part.SourceFingerprint, &part.Method, &metadata)
+	return part, metadata, err
+}
+
+func hashFilePrefix(path string, length int64) ([sha256.Size]byte, error) {
+	digest := sha256.Sum256(nil)
+	if length == 0 {
+		return digest, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.CopyN(hash, file, length); err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	var result [sha256.Size]byte
+	copy(result[:], hash.Sum(nil))
+	return result, nil
+}
+
+func verifyNativePrefixDigest(path string, checkpoint downloadPart, metadata string) bool {
+	if checkpoint.CompletedBytes == 0 {
+		return true
+	}
+	encoded, ok := strings.CutPrefix(metadata, nativeCheckpointDigestPrefix)
+	if !ok || len(encoded) != sha256.Size*2 {
+		return false
+	}
+	decoded, err := hex.DecodeString(encoded)
+	if err != nil || len(decoded) != sha256.Size {
+		return false
+	}
+	var expected [sha256.Size]byte
+	copy(expected[:], decoded)
+	actual, err := hashFilePrefix(path, checkpoint.CompletedBytes)
+	return err == nil && actual == expected
+}
+
+func (s *server) saveNativeDownloadPart(j *jobState, videoID string, itemIndex int, partKey, path string, format *youtube.Format, completed int64, digest [sha256.Size]byte, profileIDs ...string) error {
+	if s.store == nil {
+		return nil
+	}
+	part := downloadPart{
+		Path: path, CompletedBytes: completed, ExpectedBytes: format.ContentLength,
+		Itag: format.ItagNo, SourceFingerprint: downloadSourceFingerprint(videoID, format, profileIDs...), Method: "native-range",
+	}
+	metadata := nativeCheckpointDigestPrefix + hex.EncodeToString(digest[:])
+	err := s.store.saveNativePart(j.ID, itemIndex, partKey, part, metadata)
+	if err == nil {
+		s.recordPersistenceSuccess()
+	}
+	return err
+}
+
 func (s *server) saveDownloadPart(j *jobState, videoID string, itemIndex int, partKey, path, method string, format *youtube.Format, completed int64, profileIDs ...string) error {
 	if s.store == nil {
 		return nil
+	}
+	if method == "native-range" {
+		digest, err := hashFilePrefix(path, completed)
+		if err != nil {
+			return errStorage
+		}
+		return s.saveNativeDownloadPart(j, videoID, itemIndex, partKey, path, format, completed, digest, profileIDs...)
 	}
 	err := s.store.savePart(j.ID, itemIndex, partKey, downloadPart{
 		Path: path, CompletedBytes: completed, ExpectedBytes: format.ContentLength,
@@ -3370,12 +3477,13 @@ func (s *server) downloadAdaptiveRanges(ctx context.Context, j *jobState, engine
 	if statErr == nil {
 		valid := false
 		if s.store != nil {
-			checkpoint, checkpointErr := s.store.loadPart(j.ID, itemIndex, partKey)
+			checkpoint, metadata, checkpointErr := s.store.loadNativePart(j.ID, itemIndex, partKey)
 			if checkpointErr == nil && checkpoint.Method == "native-range" && checkpoint.Path == path &&
 				checkpoint.Itag == format.ItagNo && checkpoint.ExpectedBytes == format.ContentLength &&
 				checkpoint.SourceFingerprint == fingerprint && checkpoint.CompletedBytes >= 0 &&
 				checkpoint.CompletedBytes <= format.ContentLength && info.Mode().IsRegular() &&
-				info.Size() >= checkpoint.CompletedBytes && info.Size() <= format.ContentLength {
+				info.Size() >= checkpoint.CompletedBytes && info.Size() <= format.ContentLength &&
+				verifyNativePrefixDigest(path, checkpoint, metadata) {
 				file, openErr := os.OpenFile(path, os.O_WRONLY, 0600)
 				if openErr == nil {
 					truncateErr := file.Truncate(checkpoint.CompletedBytes)
@@ -3469,7 +3577,7 @@ func (s *server) downloadAdaptiveRanges(ctx context.Context, j *jobState, engine
 	if len(policies) > 0 && policies[0].nativeFailure != nil {
 		return 0, false, policies[0].nativeFailure
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0600)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return 0, false, errStorage
 	}
@@ -3496,10 +3604,35 @@ func (s *server) downloadAdaptiveRanges(ctx context.Context, j *jobState, engine
 			}
 		}
 	}()
+	hasher := sha256.New()
+	hashedOffset := int64(0)
 	if start > 0 {
+		if _, err := io.CopyN(hasher, io.NewSectionReader(f, 0, start), start); err != nil {
+			return result, browserUsed, errStorage
+		}
+		hashedOffset = start
 		progress(start)
 	}
-	if err := s.saveDownloadPart(j, video.ID, itemIndex, partKey, path, "native-range", format, start, profileID); err != nil {
+	prefixDigest := func(offset int64) ([sha256.Size]byte, error) {
+		var digest [sha256.Size]byte
+		if offset < hashedOffset {
+			hasher.Reset()
+			hashedOffset = 0
+		}
+		if offset > hashedOffset {
+			if _, err := io.CopyN(hasher, io.NewSectionReader(f, hashedOffset, offset-hashedOffset), offset-hashedOffset); err != nil {
+				return digest, err
+			}
+			hashedOffset = offset
+		}
+		copy(digest[:], hasher.Sum(nil))
+		return digest, nil
+	}
+	startDigest, err := prefixDigest(start)
+	if err != nil {
+		return result, browserUsed, errStorage
+	}
+	if err := s.saveNativeDownloadPart(j, video.ID, itemIndex, partKey, path, format, start, startDigest, profileID); err != nil {
 		return result, browserUsed, errStorage
 	}
 	var observer nativeRangeObserver
@@ -3508,7 +3641,11 @@ func (s *server) downloadAdaptiveRanges(ctx context.Context, j *jobState, engine
 	}
 	observer.liveProgress = progress
 	result, err = s.downloadNativeRangeWindows(ctx, engine, video.ID, format, f, start, profileID, func(offset int64) error {
-		if checkpointErr := s.saveDownloadPart(j, video.ID, itemIndex, partKey, path, "native-range", format, offset, profileID); checkpointErr != nil {
+		digest, digestErr := prefixDigest(offset)
+		if digestErr != nil {
+			return errStorage
+		}
+		if checkpointErr := s.saveNativeDownloadPart(j, video.ID, itemIndex, partKey, path, format, offset, digest, profileID); checkpointErr != nil {
 			return errStorage
 		}
 		progress(offset)
