@@ -258,6 +258,7 @@ func TestFinishDoesNotResurrectConcurrentlyDeletedJob(t *testing.T) {
 	job.cancelRequested = true
 
 	release := make(chan struct{})
+	started := make(chan struct{})
 	var releaseOnce bool
 	closeRelease := func() {
 		if !releaseOnce {
@@ -267,9 +268,15 @@ func TestFinishDoesNotResurrectConcurrentlyDeletedJob(t *testing.T) {
 	}
 	defer closeRelease()
 	s.persistenceWriter.enqueue(func(*jobStore) error {
+		close(started)
 		<-release
 		return nil
 	})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("persistence writer did not start the blocking request")
+	}
 	finishDone := make(chan struct{})
 	go func() {
 		s.finish(context.Background(), job, nil)
