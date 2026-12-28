@@ -3,11 +3,13 @@ package main
 
 import (
 	"embed"
+	"io"
 	"io/fs"
 	"mime"
 	"net/http"
 	"path"
 	"strings"
+	"time"
 )
 
 //go:embed all:dist
@@ -54,6 +56,21 @@ func (s *server) serveStatic(w http.ResponseWriter, r *http.Request) bool {
 	return serveStaticFS(w, r, embeddedAssets)
 }
 
+func serveStaticContent(w http.ResponseWriter, r *http.Request, name string, file fs.File) {
+	if seeker, ok := file.(io.ReadSeeker); ok {
+		var modTime = time.Time{}
+		if info, err := file.Stat(); err == nil {
+			modTime = info.ModTime()
+		}
+		http.ServeContent(w, r, name, modTime, seeker)
+		return
+	}
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.Copy(w, file)
+}
+
 func serveStaticFS(w http.ResponseWriter, r *http.Request, assets fs.FS) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
@@ -71,27 +88,36 @@ func serveStaticFS(w http.ResponseWriter, r *http.Request, assets fs.FS) bool {
 		reqPath = strings.TrimPrefix(reqPath, "/")
 	}
 
-	// Try serving the exact file if it exists and is not a directory.
+	// Try serving the exact file if it exists and is not a directory. Serve the
+	// already-open file to avoid reopening it through http.FileServer.
 	file, err := distFS.Open(reqPath)
 	if err == nil {
-		defer file.Close()
-		stat, err := file.Stat()
-		if err == nil && !stat.IsDir() {
+		stat, statErr := file.Stat()
+		if statErr == nil && !stat.IsDir() {
+			defer file.Close()
 			w.Header().Set("Content-Type", getMimeType(reqPath))
 			if strings.HasPrefix(reqPath, "assets/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			}
-			http.FileServer(http.FS(distFS)).ServeHTTP(w, r)
+			serveStaticContent(w, r, reqPath, file)
 			return true
 		}
+		_ = file.Close()
+	}
+	if strings.HasPrefix(reqPath, "assets/") || reqPath == "assets" {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusNotFound)
+		} else {
+			http.NotFound(w, r)
+		}
+		return true
 	}
 
 	// Fall back to the SPA entry point for any unresolved path.
 	if indexFile, err := distFS.Open("index.html"); err == nil {
-		_ = indexFile.Close()
+		defer indexFile.Close()
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		r.URL.Path = "/"
-		http.FileServer(http.FS(distFS)).ServeHTTP(w, r)
+		serveStaticContent(w, r, "index.html", indexFile)
 		return true
 	}
 

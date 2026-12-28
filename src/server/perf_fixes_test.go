@@ -1262,8 +1262,7 @@ func TestRound3OutputNameTrailingSlashNamingAndSequentialAcquired(t *testing.T) 
 }
 
 func TestRound3RangeHTTPClientAndHappyEyeballs(t *testing.T) {
-	t.Setenv("HTTPS_PROXY", "")
-	t.Setenv("https_proxy", "")
+	clearProxyEnvironment(t)
 	client := nativeRangeHTTPClient(0)
 	tr := client.Transport.(*guardedTransport).base.(*http.Transport)
 	if tr.ForceAttemptHTTP2 || tr.MaxConnsPerHost != maxNativeHostRequests || tr.TLSNextProto == nil {

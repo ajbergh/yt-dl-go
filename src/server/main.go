@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -55,9 +56,39 @@ func runtimeUsage() string {
 		"  -h, --help    Show this help text.\n"
 }
 
+func recognizedRuntimeFlag(arg string) bool {
+	switch arg {
+	case "--background", "--no-browser", "-h", "--help", "--version", "--migrate-legacy-data":
+		return true
+	default:
+		return false
+	}
+}
+
+// desktopApplicationArgs filters launcher system arguments (such as macOS
+// -psn_* process serial numbers and document paths) while preserving flags so
+// unknown --* options still reach parseRuntimeOptions and report an error.
+func desktopApplicationArgs(args []string) []string {
+	var filtered []string
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-psn_") {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			filtered = append(filtered, arg)
+			continue
+		}
+		// Non-flag launcher arguments are document paths or platform URLs.
+	}
+	return filtered
+}
+
 func parseRuntimeOptions(args []string) (runtimeOptions, error) {
 	var options runtimeOptions
 	for _, arg := range args {
+		if !recognizedRuntimeFlag(arg) {
+			return runtimeOptions{}, fmt.Errorf("unknown argument %q", arg)
+		}
 		switch arg {
 		case "--background", "--no-browser":
 			options.noBrowser = true
@@ -67,8 +98,6 @@ func parseRuntimeOptions(args []string) (runtimeOptions, error) {
 			options.version = true
 		case "--migrate-legacy-data":
 			options.migrateLegacyData = true
-		default:
-			return runtimeOptions{}, fmt.Errorf("unknown argument %q", arg)
 		}
 	}
 	return options, nil
@@ -296,11 +325,11 @@ func newServer(c config) (*server, error) {
 	s := &server{
 		cfg: c, settings: settings, jobs: map[string]*jobState{}, tickets: map[string]ticket{},
 		slots: make(chan struct{}, c.downloadSlots), scheduleChanged: make(chan struct{}),
-		ctx: ctx, stop: cancel,
+		ctx: ctx, stop: cancel, cancelService: cancel,
 		store:           store,
 		bandwidth:       newBandwidthLimiter(settings.BandwidthLimitBytesPerSec),
 		events:          newEventBroker(),
-		engine:          newNativeClient(0),
+		engine:          newNativePlaceholderClient(),
 		rangeHTTPClient: nativeRangeHTTPClient(0),
 		browserFactory:  browserPool.Acquire,
 	}
@@ -314,6 +343,7 @@ func newServer(c config) (*server, error) {
 		if s.rangeHTTPClient != nil {
 			s.rangeHTTPClient.CloseIdleConnections()
 		}
+		closeSharedProfileTransports()
 		_ = browserPool.Close()
 		if s.persistenceWriter != nil {
 			s.persistenceWriter.close()
@@ -350,10 +380,117 @@ func fatalStartup(err error) {
 	os.Exit(1)
 }
 
+type requestTracker struct {
+	mu      sync.Mutex
+	active  int
+	closing bool
+	idle    chan struct{}
+}
+
+func newRequestTracker() *requestTracker { return &requestTracker{} }
+
+func (t *requestTracker) begin() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closing {
+		return false
+	}
+	t.active++
+	return true
+}
+
+func (t *requestTracker) end() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active > 0 {
+		t.active--
+	}
+	if t.closing && t.active == 0 && t.idle != nil {
+		close(t.idle)
+		t.idle = nil
+	}
+}
+
+func (t *requestTracker) stop() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closing = true
+	if t.active == 0 && t.idle != nil {
+		close(t.idle)
+		t.idle = nil
+	}
+}
+
+func (t *requestTracker) activeCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active
+}
+
+func (t *requestTracker) wait(ctx context.Context) error {
+	t.mu.Lock()
+	if t.active == 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	if t.idle == nil {
+		t.idle = make(chan struct{})
+	}
+	idle := t.idle
+	t.mu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// shutdownHTTPServer stops accepting requests, cancels the service/worker
+// context so request-scoped handlers can exit, and drains active handlers
+// before the caller closes storage. The graceful phase and the post-force
+// drain phase are both bounded.
+func shutdownHTTPServer(h *http.Server, tracker *requestTracker, cancelService func(), timeout, drainTimeout time.Duration) error {
+	if tracker != nil {
+		tracker.stop()
+	}
+	if cancelService != nil {
+		cancelService()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	shutdownErr := h.Shutdown(ctx)
+	cancel()
+	var errs []error
+	if shutdownErr != nil {
+		errs = append(errs, fmt.Errorf("graceful shutdown: %w", shutdownErr))
+		if err := h.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs = append(errs, fmt.Errorf("force close: %w", err))
+		}
+	}
+	if tracker != nil {
+		if drainTimeout <= 0 {
+			drainTimeout = timeout
+		}
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
+		drainErr := tracker.wait(drainCtx)
+		drainCancel()
+		if drainErr != nil {
+			active := tracker.activeCount()
+			log.Printf("HTTP shutdown abandoned %d active handler(s) after %s: %v", active, drainTimeout, drainErr)
+			errs = append(errs, fmt.Errorf("wait for active handlers: %w", drainErr))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // main owns listener lifetime and shutdown. The UI is opened only after the
 // configured listener is bound; `ADDR` determines the browser URL.
 func runBrowserApplication() {
-	options, err := parseRuntimeOptions(os.Args[1:])
+	runBrowserApplicationArgs(os.Args[1:])
+}
+
+func runBrowserApplicationArgs(args []string) {
+	options, err := parseRuntimeOptions(args)
 	if err != nil {
 		log.Printf("%v\n%s", err, runtimeUsage())
 		showStartupError(err.Error() + "\n\n" + runtimeUsage())
@@ -387,15 +524,23 @@ func runBrowserApplication() {
 	if err != nil {
 		fatalStartup(err)
 	}
-	s.start()
-	h := &http.Server{Addr: c.addr, Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}
-	h.RegisterOnShutdown(s.events.close)
 	listener, err := net.Listen("tcp", c.addr)
 	if err != nil {
 		s.stop()
-		s.wg.Wait()
 		fatalStartup(err)
 	}
+	tracker := newRequestTracker()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !tracker.begin() {
+			http.Error(w, "Downloader service is stopping", http.StatusServiceUnavailable)
+			return
+		}
+		defer tracker.end()
+		s.ServeHTTP(w, r)
+	})
+	h := &http.Server{Addr: c.addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}
+	h.RegisterOnShutdown(s.events.close)
+	s.start()
 	stopping, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	result := make(chan error, 1)
@@ -411,12 +556,16 @@ func runBrowserApplication() {
 	}
 	select {
 	case <-stopping.Done():
-	case <-result:
-		log.Print("HTTP listener stopped")
+	case serveErr := <-result:
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			log.Printf("HTTP listener stopped: %v", serveErr)
+		} else {
+			log.Print("HTTP listener stopped")
+		}
 	}
-	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
-	defer done()
-	_ = h.Shutdown(ctx)
+	if err := shutdownHTTPServer(h, tracker, s.cancelService, 10*time.Second, 5*time.Second); err != nil {
+		log.Printf("HTTP shutdown: %v", err)
+	}
 	s.stop()
 	s.wg.Wait()
 }

@@ -2,6 +2,7 @@ package youtube
 
 import (
 	"encoding/base64"
+	"strings"
 
 	sjson "github.com/bitly/go-simplejson"
 )
@@ -53,33 +54,75 @@ func isValidJSON(j *sjson.Json) bool {
 	return true
 }
 
+func sjsonIsNull(j *sjson.Json) bool {
+	if j == nil {
+		return true
+	}
+	data, err := j.MarshalJSON()
+	if err != nil {
+		return true
+	}
+	text := strings.TrimSpace(string(data))
+	return text == "" || text == "null"
+}
+
 func sjsonGetText(j *sjson.Json, paths ...string) string {
+	if sjsonIsNull(j) {
+		return ""
+	}
+	if len(paths) == 0 {
+		return sjsonText(j)
+	}
 	for _, path := range paths {
-		if isValidJSON(j.Get(path)) {
-			j = j.Get(path)
+		node, ok := j.CheckGet(path)
+		if !ok || sjsonIsNull(node) {
+			continue
+		}
+		if text := sjsonText(node); text != "" {
+			return text
 		}
 	}
+	return ""
+}
 
+func sjsonText(j *sjson.Json) string {
+	if sjsonIsNull(j) {
+		return ""
+	}
 	if text, err := j.String(); err == nil {
 		return text
 	}
-
-	if isValidJSON(j.Get("text")) {
-		return j.Get("text").MustString()
-	}
-
-	if p := j.Get("runs"); isValidJSON(p) {
-		var text string
-
-		for i := 0; i < len(p.MustArray()); i++ {
-			if textNode := p.GetIndex(i).Get("text"); isValidJSON(textNode) {
-				text += textNode.MustString()
-			}
+	if node, ok := j.CheckGet("simpleText"); ok && !sjsonIsNull(node) {
+		if text := sjsonText(node); text != "" {
+			return text
 		}
-
-		return text
 	}
-
+	if node, ok := j.CheckGet("text"); ok && !sjsonIsNull(node) {
+		if text := sjsonText(node); text != "" {
+			return text
+		}
+	}
+	if p, ok := j.CheckGet("runs"); ok && !sjsonIsNull(p) {
+		if items, err := p.Array(); err == nil {
+			var text strings.Builder
+			for i := range items {
+				run := p.GetIndex(i)
+				if sjsonIsNull(run) {
+					continue
+				}
+				if textNode, ok := run.CheckGet("text"); ok && !sjsonIsNull(textNode) {
+					if value, err := textNode.String(); err == nil {
+						text.WriteString(value)
+						continue
+					}
+				}
+				if value := sjsonText(run); value != "" {
+					text.WriteString(value)
+				}
+			}
+			return text.String()
+		}
+	}
 	return ""
 }
 

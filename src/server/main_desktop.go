@@ -94,8 +94,8 @@ func (a *DesktopApp) startup(ctx context.Context, c config) {
 func main() {
 	// The desktop binary retains the existing version, migration and explicit
 	// background modes for diagnostics, automation and package smoke testing.
-	if len(os.Args) > 1 {
-		runBrowserApplication()
+	if args := desktopApplicationArgs(os.Args[1:]); len(args) > 0 {
+		runBrowserApplicationArgs(args)
 		return
 	}
 	// GUI executables may have no usable stderr. An explicit diagnostic file

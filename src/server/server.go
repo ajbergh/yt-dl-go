@@ -187,6 +187,7 @@ type server struct {
 	engineMu            sync.Mutex
 	ctx                 context.Context
 	stop                context.CancelFunc
+	cancelService       context.CancelFunc
 	wg                  sync.WaitGroup
 	engine              nativeClient
 	browserFactory      browserProviderFactory

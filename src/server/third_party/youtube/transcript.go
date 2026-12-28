@@ -35,12 +35,13 @@ func (tr TranscriptSegment) String() string {
 type VideoTranscript []TranscriptSegment
 
 func (vt VideoTranscript) String() string {
-	var str string
+	var str strings.Builder
 	for _, tr := range vt {
-		str += tr.String() + "\n"
+		str.WriteString(tr.String())
+		str.WriteByte('\n')
 	}
 
-	return str
+	return str.String()
 }
 
 // GetTranscript fetches the video transcript if available.
@@ -197,6 +198,9 @@ func (s *webData) ParseSegments() []TranscriptSegment {
 	segments := make([]TranscriptSegment, 0, len(cues))
 
 	for _, s := range cues {
+		if len(s.Transcript.Cues) == 0 {
+			continue
+		}
 		formatted := s.Transcript.FormattedStartOffset.SimpleText
 		segment := s.Transcript.Cues[0].TranscriptCueRenderer
 		start, _ := strconv.Atoi(segment.StartOffsetMs)
