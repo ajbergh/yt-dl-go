@@ -55,6 +55,7 @@ type networkSABRResponse struct {
 	expectedEncodedBytes int64
 	encodedBytes         int64
 	decodedBytes         int64
+	sealed               bool
 }
 
 func (r *networkSABRResponse) notifyLocked() {
@@ -67,7 +68,7 @@ func (r *networkSABRResponse) notifyLocked() {
 func (r *networkSABRResponse) appendData(data []byte, counts ...int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.err != nil {
+	if r.err != nil || r.sealed {
 		return
 	}
 	if len(counts) == 2 {
@@ -95,7 +96,10 @@ func (r *networkSABRResponse) appendData(data []byte, counts ...int64) {
 func (r *networkSABRResponse) setBuffered(data []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if int64(len(data))+r.pendingBytes > maxNetworkSABRBytes {
+	if r.sealed {
+		return
+	}
+	if int64(r.body.Len())+int64(len(data))+r.pendingBytes > maxNetworkSABRBytes {
 		r.err = errBrowserResponseLimit
 		if !r.closed {
 			r.closed = true
@@ -155,11 +159,13 @@ func (r *networkSABRResponse) streamedBody(ctx context.Context) ([]byte, error) 
 			return nil, errBrowserUnavailable
 		}
 		if expected >= 0 && r.ready && r.closed && int64(r.body.Len()) >= expected {
-			body := bytes.Clone(r.body.Bytes())
-			r.mu.Unlock()
-			if int64(len(body)) != expected {
+			if int64(r.body.Len()) != expected {
+				r.mu.Unlock()
 				return nil, errLength
 			}
+			body := r.body.Bytes()
+			r.sealed = true
+			r.mu.Unlock()
 			return body, nil
 		}
 		if r.updated == nil {
@@ -244,6 +250,7 @@ func (p *chromeBrowserProvider) registerNetworkResponse(id network.RequestID, ex
 	if p.networkSABR == nil {
 		p.networkSABR = make(map[network.RequestID]*networkSABRResponse)
 	}
+	delete(p.networkNonMedia, id)
 	response := &networkSABRResponse{done: make(chan struct{}), expectedBytes: -1, headerBytes: -1, expectedEncodedBytes: -1}
 	if len(expected) > 0 {
 		response.expectedBytes = expected[0]
@@ -272,6 +279,12 @@ func (p *chromeBrowserProvider) finishNetworkResponse(id network.RequestID, err 
 		response.finish(err, encoded...)
 		return
 	}
+	if _, ignored := p.networkNonMedia[id]; ignored {
+		delete(p.networkNonMedia, id)
+		delete(p.networkDone, id)
+		delete(p.networkEarlyData, id)
+		return
+	}
 	// Separate typed subscriptions may deliver completion before the response
 	// consumer has registered the request. Keep a bounded replay cache.
 	if p.networkDone == nil {
@@ -290,12 +303,38 @@ func (p *chromeBrowserProvider) finishNetworkResponse(id network.RequestID, err 
 	p.networkDone[id] = completion
 }
 
+func (p *chromeBrowserProvider) markNonMediaRequest(id network.RequestID) {
+	p.networkMu.Lock()
+	defer p.networkMu.Unlock()
+	if p.networkNonMedia == nil {
+		p.networkNonMedia = make(map[network.RequestID]struct{})
+	}
+	if len(p.networkNonMedia) >= 1024 {
+		for old := range p.networkNonMedia {
+			if old != id {
+				delete(p.networkNonMedia, old)
+				break
+			}
+		}
+	}
+	p.networkNonMedia[id] = struct{}{}
+	delete(p.networkDone, id)
+	delete(p.networkEarlyData, id)
+}
+
 func (p *chromeBrowserProvider) handleNetworkCaptureEvent(event interface{}) {
 	switch event := event.(type) {
 	case *network.EventResponseReceived:
-		if event.Response == nil || !isSABRMediaURL(event.Response.URL) {
+		if event.Response == nil {
 			return
 		}
+		if !isSABRMediaURL(event.Response.URL) {
+			p.markNonMediaRequest(event.RequestID)
+			return
+		}
+		p.networkMu.Lock()
+		delete(p.networkNonMedia, event.RequestID)
+		p.networkMu.Unlock()
 		p.captureMu.Lock()
 		capture, captureCtx, metrics := p.capture, p.captureCtx, p.metrics
 		if capture != nil && captureCtx != nil {
@@ -320,6 +359,10 @@ func (p *chromeBrowserProvider) handleNetworkCaptureEvent(event interface{}) {
 		go p.streamNetworkSABR(event.RequestID, response, capture, captureCtx, metrics)
 	case *network.EventDataReceived:
 		p.networkMu.Lock()
+		if _, ignored := p.networkNonMedia[event.RequestID]; ignored {
+			p.networkMu.Unlock()
+			return
+		}
 		response := p.networkSABR[event.RequestID]
 		if response == nil {
 			// ResponseReceived has an independent queue too. Preserve the tiny
@@ -424,7 +467,9 @@ func (r *networkSABRResponse) tryStreamedBody() ([]byte, bool) {
 	if expected < 0 || int64(r.body.Len()) != expected {
 		return nil, false
 	}
-	return bytes.Clone(r.body.Bytes()), true
+	body := r.body.Bytes()
+	r.sealed = true
+	return body, true
 }
 
 // Prefer a length-verified streamed copy already in memory to avoid transferring

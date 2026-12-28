@@ -15,14 +15,24 @@ import (
 )
 
 func (c *Client) decipherURL(ctx context.Context, videoID string, cipher string) (string, error) {
+	if cipher == "" {
+		return "", ErrCipherNotFound
+	}
 	params, err := url.ParseQuery(cipher)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %v", ErrCipherNotFound, err)
 	}
 
-	uri, err := url.Parse(params.Get("url"))
-	if err != nil {
-		return "", err
+	rawURL := params.Get("url")
+	sParam := params.Get("s")
+	spParam := params.Get("sp")
+	if rawURL == "" || sParam == "" || spParam == "" {
+		return "", fmt.Errorf("%w: incomplete signature cipher", ErrCipherNotFound)
+	}
+
+	uri, err := url.Parse(rawURL)
+	if err != nil || uri.Scheme == "" || uri.Host == "" {
+		return "", fmt.Errorf("%w: invalid cipher URL", ErrCipherNotFound)
 	}
 	query := uri.Query()
 
@@ -32,11 +42,11 @@ func (c *Client) decipherURL(ctx context.Context, videoID string, cipher string)
 	}
 
 	// decrypt s-parameter
-	bs, err := config.decrypt([]byte(params.Get("s")))
+	bs, err := config.decrypt([]byte(sParam))
 	if err != nil {
 		return "", err
 	}
-	query.Add(params.Get("sp"), string(bs))
+	query.Add(spParam, string(bs))
 
 	query, err = c.decryptNParam(config, query)
 	if err != nil {
@@ -50,22 +60,29 @@ func (c *Client) decipherURL(ctx context.Context, videoID string, cipher string)
 
 // see https://github.com/kkdai/youtube/pull/244
 func (c *Client) unThrottle(ctx context.Context, videoID string, urlString string) (string, error) {
-	config, err := c.getPlayerConfig(ctx, videoID)
-	if err != nil {
-		return "", err
-	}
-
 	uri, err := url.Parse(urlString)
 	if err != nil {
 		return "", err
 	}
+	query := uri.Query()
 
 	// for debugging
 	if artifactsFolder != "" {
 		writeArtifact("video-"+videoID+".url", []byte(uri.String()))
 	}
 
-	query, err := c.decryptNParam(config, uri.Query())
+	// Most direct formats do not need n-parameter unthrottling. Avoid fetching
+	// the embed page and player JavaScript when there is nothing to decode.
+	if query.Get("n") == "" {
+		return urlString, nil
+	}
+
+	config, err := c.getPlayerConfig(ctx, videoID)
+	if err != nil {
+		return "", err
+	}
+
+	query, err = c.decryptNParam(config, query)
 	if err != nil {
 		return "", err
 	}

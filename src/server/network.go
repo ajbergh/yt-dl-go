@@ -357,12 +357,24 @@ func parseHTTPSProxy(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func httpsProxyFromEnvironment() (*url.URL, error) {
-	raw := os.Getenv("HTTPS_PROXY")
-	if strings.TrimSpace(raw) == "" {
-		raw = os.Getenv("https_proxy")
+// httpsProxyEnvironmentValue returns the selected proxy environment value.
+// HTTPS proxy variables take precedence over HTTP_PROXY and ALL_PROXY.
+// NO_PROXY is intentionally not applied: all guarded outbound traffic uses
+// the selected proxy, matching the native and browser capture paths.
+func httpsProxyEnvironmentValue() string {
+	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			return value
+		}
 	}
-	return parseHTTPSProxy(raw)
+	return ""
+}
+
+// httpsProxyFromEnvironment validates the selected proxy URL. Only HTTP and
+// HTTPS CONNECT proxies are supported; malformed values or unsupported schemes
+// (including socks://) fail closed with errProxyConfig.
+func httpsProxyFromEnvironment() (*url.URL, error) {
+	return parseHTTPSProxy(httpsProxyEnvironmentValue())
 }
 
 func (d proxyTunnelDialer) connectTarget(ctx context.Context, network string, targetIP netip.Addr) (net.Conn, error) {
@@ -489,6 +501,14 @@ func (t *guardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	return t.base.RoundTrip(r)
 }
+
+func (t *guardedTransport) CloseIdleConnections() {
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+func (t *guardedTransport) Unwrap() http.RoundTripper { return t.base }
 
 // nativeHTTPClient builds a bounded client whose dialer, redirects, and
 // transport all enforce the outbound URL and address checks above.

@@ -44,10 +44,30 @@ func releaseHTTPClient() *http.Client {
 
 func validGitHubReleaseURL(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host != "github.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Scheme != "https" || u.Host != "github.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
 		return false
 	}
-	return strings.HasPrefix(u.EscapedPath(), "/ajbergh/yt-dl-go/releases/")
+	const prefix = "/ajbergh/yt-dl-go/releases/"
+	escaped := u.EscapedPath()
+	decoded, err := url.PathUnescape(escaped)
+	if err != nil || decoded != u.Path {
+		return false
+	}
+	if !strings.HasPrefix(escaped, prefix) || !strings.HasPrefix(decoded, prefix) {
+		return false
+	}
+	lowerEscaped := strings.ToLower(escaped)
+	for _, encoded := range []string{"%2e", "%2f", "%5c"} {
+		if strings.Contains(lowerEscaped, encoded) {
+			return false
+		}
+	}
+	for _, segment := range strings.Split(strings.TrimPrefix(decoded, "/"), "/") {
+		if segment == "" || segment == "." || segment == ".." || strings.Contains(segment, "\\") {
+			return false
+		}
+	}
+	return true
 }
 
 func checkLatestRelease(ctx context.Context, client *http.Client, endpoint string, info buildInfo) (updateStatus, error) {

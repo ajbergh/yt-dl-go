@@ -5,8 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -57,6 +55,14 @@ func newNativeClient(timeout time.Duration) *youtube.Client {
 	return client
 }
 
+// newNativePlaceholderClient provides the production server's engine marker
+// without allocating a transport that operationEngine does not use.
+func newNativePlaceholderClient() *youtube.Client {
+	client := &youtube.Client{}
+	client.SetClientProfile(youtube.AndroidClient)
+	return client
+}
+
 func initializeYouTubeProfileProbe() {
 	youtubeProfileProbeOnce.Do(func() {
 		result := profileProbeResult{Ready: len(supportedYouTubeProfiles) > 0, Probe: "local-profile-config"}
@@ -96,10 +102,7 @@ var sharedProfileTransports = struct {
 }{}
 
 func pooledNativeHTTPClient(timeout time.Duration) *http.Client {
-	proxyKey := strings.TrimSpace(os.Getenv("HTTPS_PROXY"))
-	if proxyKey == "" {
-		proxyKey = strings.TrimSpace(os.Getenv("https_proxy"))
-	}
+	proxyKey := httpsProxyEnvironmentValue()
 	sharedProfileTransports.mu.Lock()
 	if sharedProfileTransports.base == nil || sharedProfileTransports.proxyKey != proxyKey {
 		if sharedProfileTransports.base != nil {
@@ -122,10 +125,7 @@ func pooledNativeHTTPClient(timeout time.Duration) *http.Client {
 }
 
 func pooledNativeRangeHTTPClient(timeout time.Duration) *http.Client {
-	proxyKey := strings.TrimSpace(os.Getenv("HTTPS_PROXY"))
-	if proxyKey == "" {
-		proxyKey = strings.TrimSpace(os.Getenv("https_proxy"))
-	}
+	proxyKey := httpsProxyEnvironmentValue()
 	sharedProfileTransports.mu.Lock()
 	if sharedProfileTransports.rangeCLI == nil || sharedProfileTransports.proxyKey != proxyKey {
 		if sharedProfileTransports.rangeCLI != nil {
@@ -145,6 +145,20 @@ func pooledNativeRangeHTTPClient(timeout time.Duration) *http.Client {
 		CheckRedirect: base.CheckRedirect,
 		Timeout:       timeout,
 	}
+}
+
+func closeSharedProfileTransports() {
+	sharedProfileTransports.mu.Lock()
+	defer sharedProfileTransports.mu.Unlock()
+	if sharedProfileTransports.base != nil {
+		sharedProfileTransports.base.CloseIdleConnections()
+		sharedProfileTransports.base = nil
+	}
+	if sharedProfileTransports.rangeCLI != nil {
+		sharedProfileTransports.rangeCLI.CloseIdleConnections()
+		sharedProfileTransports.rangeCLI = nil
+	}
+	sharedProfileTransports.proxyKey = ""
 }
 
 func withYouTubeProfile[T any](profile youtubeClientProfile, timeout time.Duration, call func(*youtube.Client) (T, error)) (value T, err error) {

@@ -43,8 +43,19 @@ func openBrowser(target string) error {
 	if !supported {
 		return nil
 	}
-	if err := exec.Command(command, args...).Start(); err != nil {
+	cmd := exec.Command(command, args...)
+	if err := startAndReapProcess(cmd.Start, cmd.Wait); err != nil {
 		return fmt.Errorf("launch browser: %w", err)
 	}
+	return nil
+}
+
+// startAndReapProcess starts a detached helper and waits for it in a
+// background goroutine so finished browser launchers do not remain zombies.
+func startAndReapProcess(start, wait func() error) error {
+	if err := start(); err != nil {
+		return err
+	}
+	go func() { _ = wait() }()
 	return nil
 }

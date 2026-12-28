@@ -19,8 +19,7 @@ import (
 )
 
 func TestOutboundAddressAndRedirectGuards(t *testing.T) {
-	t.Setenv("HTTPS_PROXY", "")
-	t.Setenv("https_proxy", "")
+	clearProxyEnvironment(t)
 	for _, raw := range []string{
 		"127.0.0.1", "10.1.2.3", "172.16.2.3", "192.168.1.1", "169.254.169.254", "100.100.100.200",
 		"0.0.0.0", "192.0.2.1", "198.18.0.1", "224.0.0.1", "255.255.255.255",

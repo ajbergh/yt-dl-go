@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	sjson "github.com/bitly/go-simplejson"
@@ -82,26 +83,63 @@ func (p *Playlist) parsePlaylistInfo(ctx context.Context, client *Client, body [
 		return ErrPlaylistStatus{Reason: message}
 	}
 
-	// Metadata can be located in multiple places depending on client type
-	var metadata *sjson.Json
+	// Metadata can be located in multiple places depending on client type.
+	// playlistMetadataRenderer is the documented metadata shape; header and
+	// playlistHeaderRenderer are legacy/client-specific fallbacks.
+	var metadata, header *sjson.Json
 	if node, ok := j.CheckGet("metadata"); ok {
 		metadata = node
-	} else if node, ok := j.CheckGet("header"); ok {
-		metadata = node
-	} else {
+	}
+	if node, ok := j.CheckGet("header"); ok {
+		header = node
+	}
+	if metadata == nil && header == nil {
 		return fmt.Errorf("no playlist header / metadata found")
 	}
 
-	metadata = metadata.Get("playlistHeaderRenderer")
+	var renderers []*sjson.Json
+	addRenderer := func(node *sjson.Json, key string) {
+		if node == nil {
+			return
+		}
+		if renderer, ok := node.CheckGet(key); ok && isValidJSON(renderer) {
+			renderers = append(renderers, renderer)
+		}
+	}
+	addRenderer(metadata, "playlistMetadataRenderer")
+	addRenderer(metadata, "playlistHeaderRenderer")
+	addRenderer(header, "playlistHeaderRenderer")
+	addRenderer(header, "playlistMetadataRenderer")
+	if len(renderers) == 0 {
+		if metadata != nil {
+			renderers = append(renderers, metadata)
+		}
+		if header != nil {
+			renderers = append(renderers, header)
+		}
+	}
 
-	p.Title = sjsonGetText(metadata, "title")
-	p.Description = sjsonGetText(metadata, "description", "descriptionText")
+	var title, description, owner string
+	for _, renderer := range renderers {
+		if title == "" {
+			title = sjsonGetText(renderer, "title")
+		}
+		if description == "" {
+			description = sjsonGetText(renderer, "description", "descriptionText")
+		}
+		if owner == "" {
+			owner = sjsonGetText(renderer, "owner", "ownerText")
+		}
+	}
+
+	p.Title = title
+	p.Description = description
 	p.Author = j.GetPath("sidebar", "playlistSidebarRenderer", "items").GetIndex(1).
 		GetPath("playlistSidebarSecondaryInfoRenderer", "videoOwner", "videoOwnerRenderer", "title", "runs").
 		GetIndex(0).Get("text").MustString()
 
 	if len(p.Author) == 0 {
-		p.Author = sjsonGetText(metadata, "owner", "ownerText")
+		p.Author = owner
 	}
 
 	contents, ok := j.CheckGet("contents")
@@ -251,11 +289,16 @@ type withRuns struct {
 	Runs []struct {
 		Text string `json:"text"`
 	} `json:"runs"`
+	SimpleText string `json:"simpleText"`
 }
 
 func (wr withRuns) String() string {
 	if len(wr.Runs) > 0 {
-		return wr.Runs[0].Text
+		var b strings.Builder
+		for _, run := range wr.Runs {
+			b.WriteString(run.Text)
+		}
+		return b.String()
 	}
-	return ""
+	return wr.SimpleText
 }

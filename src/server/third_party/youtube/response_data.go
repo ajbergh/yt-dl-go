@@ -1,5 +1,12 @@
 package youtube
 
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strconv"
+)
+
 type playerResponseData struct {
 	Captions struct {
 		PlayerCaptionsTracklistRenderer struct {
@@ -153,4 +160,67 @@ type CaptionTrack struct {
 	LanguageCode   string `json:"languageCode"`
 	Kind           string `json:"kind,omitempty"`
 	IsTranslatable bool   `json:"isTranslatable"`
+}
+
+func parseFlexibleContentLength(raw json.RawMessage) (int64, error) {
+	value := bytes.TrimSpace(raw)
+	if len(value) == 0 || bytes.Equal(value, []byte("null")) {
+		return 0, nil
+	}
+	if value[0] == '"' {
+		var text string
+		if err := json.Unmarshal(value, &text); err != nil {
+			return 0, err
+		}
+		if text == "" {
+			return 0, nil
+		}
+		length, err := strconv.ParseInt(text, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid contentLength %q: %w", text, err)
+		}
+		return length, nil
+	}
+	length, err := strconv.ParseInt(string(value), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid contentLength %s: %w", string(value), err)
+	}
+	return length, nil
+}
+
+// UnmarshalJSON accepts contentLength as either a JSON string or number and
+// legacy signature cipher payloads that use the "cipher" key.
+func (f *Format) UnmarshalJSON(data []byte) error {
+	type formatAlias Format
+	aux := struct {
+		*formatAlias
+		ContentLength   json.RawMessage `json:"contentLength"`
+		SignatureCipher json.RawMessage `json:"signatureCipher"`
+		LegacyCipher    json.RawMessage `json:"cipher"`
+	}{formatAlias: (*formatAlias)(f)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if len(aux.ContentLength) > 0 {
+		length, err := parseFlexibleContentLength(aux.ContentLength)
+		if err != nil {
+			return err
+		}
+		f.ContentLength = length
+	}
+	cipher := ""
+	if len(aux.SignatureCipher) > 0 {
+		if err := json.Unmarshal(aux.SignatureCipher, &cipher); err != nil {
+			return err
+		}
+	}
+	if cipher == "" && len(aux.LegacyCipher) > 0 {
+		if err := json.Unmarshal(aux.LegacyCipher, &cipher); err != nil {
+			return err
+		}
+	}
+	if cipher != "" {
+		f.Cipher = cipher
+	}
+	return nil
 }

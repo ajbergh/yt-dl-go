@@ -128,7 +128,9 @@ func (p *browserPool) Acquire(ctx context.Context) (browserMediaProvider, error)
 				})
 			}
 			slotReleased = true
-			return &chromeBrowserProvider{ctx: leaseCtx, cancel: leaseCancel, release: release, reopen: p.Acquire}, nil
+			provider := &chromeBrowserProvider{ctx: leaseCtx, cancel: leaseCancel, release: release, reopen: p.Acquire}
+			provider.tabClean.Store(true)
+			return provider, nil
 		}
 		if p.launching != nil {
 			wait := p.launching

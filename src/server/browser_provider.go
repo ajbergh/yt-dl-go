@@ -58,7 +58,8 @@ type chromeBrowserProvider struct {
 	closeOnce           sync.Once
 	fetchOnce           sync.Once
 	fetchErr            error
-	uaOnce              sync.Once
+	uaMu                sync.Mutex
+	uaApplied           bool
 	uaErr               error
 	adFilterOnce        sync.Once
 	adFilterErr         error
@@ -69,6 +70,8 @@ type chromeBrowserProvider struct {
 	networkSABR         map[network.RequestID]*networkSABRResponse
 	networkDone         map[network.RequestID]networkCompletion
 	networkEarlyData    map[network.RequestID]networkByteCounts
+	networkNonMedia     map[network.RequestID]struct{}
+	tabClean            atomic.Bool
 	pendingMu           sync.Mutex
 	pending             *browserRangeCapture
 	captureMu           sync.Mutex
@@ -152,6 +155,26 @@ func findMacOSBrowser(home string, lookPath func(string) (string, error)) string
 	return ""
 }
 
+// ErrBrowserProxyAuth reports that the selected proxy URL embeds credentials,
+// which Chromium cannot receive through --proxy-server without silently
+// bypassing proxy authentication.
+var errBrowserProxyAuth = errors.New("browser capture requires an unauthenticated HTTP or HTTPS proxy")
+
+func browserProxyFromEnvironment() (*url.URL, error) {
+	return httpsProxyFromEnvironment()
+}
+
+func browserProxyServerValue() (string, error) {
+	proxy, err := browserProxyFromEnvironment()
+	if err != nil || proxy == nil {
+		return "", err
+	}
+	if proxy.User != nil {
+		return "", errBrowserProxyAuth
+	}
+	return proxy.Scheme + "://" + proxy.Host, nil
+}
+
 func chromeBrowserOptions(executable string) []chromedp.ExecAllocatorOption {
 	options := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
 	if executable == "" && runtime.GOOS == "darwin" {
@@ -160,6 +183,9 @@ func chromeBrowserOptions(executable string) []chromedp.ExecAllocatorOption {
 	}
 	if executable != "" {
 		options = append(options, chromedp.ExecPath(executable))
+	}
+	if proxy, err := browserProxyServerValue(); err == nil && proxy != "" {
+		options = append(options, chromedp.ProxyServer(proxy))
 	}
 	options = append(options, chromedp.Flag("autoplay-policy", "no-user-gesture-required"))
 	options = append(options,
@@ -172,6 +198,9 @@ func chromeBrowserOptions(executable string) []chromedp.ExecAllocatorOption {
 
 func launchChromeBrowser(parent context.Context, executable string) (context.Context, context.CancelFunc, context.CancelFunc, error) {
 	started := time.Now()
+	if _, err := browserProxyServerValue(); err != nil {
+		return nil, nil, nil, err
+	}
 	allocCtx, allocCancel := chromedp.NewExecAllocator(parent, chromeBrowserOptions(executable)...)
 	browserCtx, cancel := chromedp.NewContext(allocCtx)
 	// ChromeDP 0.19 ties the first Do call's context lifetime to Chrome itself.
@@ -311,6 +340,7 @@ func (p *chromeBrowserProvider) Prepare(ctx context.Context, id string, format *
 	if _, err := chromedp.Call(prepareCtx, network.Enable, browserNetworkParams()); err != nil {
 		return failPrepare("network", err)
 	}
+	p.tabClean.Store(false)
 	if err := p.preparePlayback(prepareCtx, videoURL, configureQualityScript, playScript, playingScript); err != nil {
 		return failPrepare("playback", err)
 	}
@@ -381,9 +411,13 @@ func (p *chromeBrowserProvider) prepareCapture(id string, format *youtube.Format
 		return errBrowserUnavailable
 	}
 	// A retry must not inherit buffered media or in-flight responses from the
-	// previous playback. Every new capture requires its own initialization.
-	if err := chromedp.Do(p.ctx, chromedp.Navigate("about:blank")); err != nil {
-		return errBrowserUnavailable
+	// previous playback. Pristine pool tabs are already clean and only need a
+	// reset when a previous preparation navigated them away.
+	if !p.tabClean.Load() {
+		if err := chromedp.Do(p.ctx, chromedp.Navigate("about:blank")); err != nil {
+			return errBrowserUnavailable
+		}
+		p.tabClean.Store(true)
 	}
 	if _, err := chromedp.Call(p.ctx, network.SetCacheDisabled, network.SetCacheDisabledParams{CacheDisabled: true}); err != nil {
 		return errBrowserUnavailable
@@ -973,69 +1007,166 @@ type browserUAMetadata struct {
 	} `json:"hints"`
 }
 
-func (p *chromeBrowserProvider) normalizeHeadlessIdentity() error {
-	p.uaOnce.Do(func() {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			p.uaErr = err
-			return
-		}
-		server := &http.Server{
-			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = io.WriteString(w, "<!doctype html><title>browser setup</title>")
-			}),
-			ReadHeaderTimeout: 5 * time.Second,
-		}
-		go func() { _ = server.Serve(listener) }()
-		defer func() { _ = server.Close() }()
+type browserIdentityEntry struct {
+	done   chan struct{}
+	params emulation.SetUserAgentOverrideParams
+	err    error
+}
 
-		const metadataScript = `(async () => {
+type browserIdentityCache struct {
+	mu      sync.Mutex
+	entries map[*chromedp.Browser]*browserIdentityEntry
+}
+
+func newBrowserIdentityCache() *browserIdentityCache {
+	return &browserIdentityCache{entries: make(map[*chromedp.Browser]*browserIdentityEntry)}
+}
+
+const browserIdentityProbeTimeout = 15 * time.Second
+
+func (c *browserIdentityCache) get(ctx context.Context, browser *chromedp.Browser, compute func(context.Context) (emulation.SetUserAgentOverrideParams, error)) (emulation.SetUserAgentOverrideParams, error) {
+	var zero emulation.SetUserAgentOverrideParams
+	attempted := false
+	for {
+		if browser == nil {
+			probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), browserIdentityProbeTimeout)
+			params, err := compute(probeCtx)
+			cancel()
+			return params, err
+		}
+		c.mu.Lock()
+		if entry, ok := c.entries[browser]; ok {
+			c.mu.Unlock()
+			select {
+			case <-entry.done:
+				if entry.err == nil {
+					return entry.params, nil
+				}
+				if ctx.Err() != nil {
+					return zero, ctx.Err()
+				}
+				if attempted {
+					return zero, entry.err
+				}
+				// The shared probe failed (for example, its tab was closed).
+				// Retry once with this caller's own probe context.
+				attempted = true
+				continue
+			case <-ctx.Done():
+				return zero, ctx.Err()
+			}
+		}
+		entry := &browserIdentityEntry{done: make(chan struct{})}
+		if len(c.entries) >= 16 {
+			for key := range c.entries {
+				if key != browser {
+					delete(c.entries, key)
+					break
+				}
+			}
+		}
+		c.entries[browser] = entry
+		c.mu.Unlock()
+
+		// Detach the probe from the first caller's lease cancellation so a
+		// canceled tab cannot poison concurrent waiters or the cache.
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), browserIdentityProbeTimeout)
+		params, err := compute(probeCtx)
+		cancel()
+		c.mu.Lock()
+		entry.params, entry.err = params, err
+		if err != nil && c.entries[browser] == entry {
+			delete(c.entries, browser)
+		}
+		close(entry.done)
+		c.mu.Unlock()
+		return params, err
+	}
+}
+
+var sharedBrowserIdentities = newBrowserIdentityCache()
+
+func (p *chromeBrowserProvider) probeHeadlessIdentity(ctx context.Context) (emulation.SetUserAgentOverrideParams, error) {
+	var zero emulation.SetUserAgentOverrideParams
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return zero, err
+	}
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "<!doctype html><title>browser setup</title>")
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = server.Serve(listener) }()
+	defer func() { _ = server.Close() }()
+
+	const metadataScript = `(async () => {
   const data = navigator.userAgentData;
   if (!data) return '';
   const hints = await data.getHighEntropyValues(['architecture','bitness','fullVersionList','model','platformVersion','uaFullVersion','wow64']);
   return JSON.stringify({ua:navigator.userAgent,brands:data.brands,mobile:data.mobile,platform:data.platform,hints});
 })()`
 
-		if err := chromedp.Do(p.ctx, chromedp.Navigate("http://"+listener.Addr().String()+"/")); err != nil {
-			p.uaErr = err
-			return
-		}
-		raw, err := chromedp.Run(p.ctx, chromedp.Evaluate[string](metadataScript, chromedp.EvalAwaitPromise))
-		if err != nil {
-			p.uaErr = err
-			return
-		}
-		var metadata browserUAMetadata
-		if raw == "" || json.Unmarshal([]byte(raw), &metadata) != nil || metadata.UA == "" || len(metadata.Brands) == 0 {
-			p.uaErr = errBrowserUnavailable
-			return
-		}
-		brands := make([]*emulation.UserAgentBrandVersion, 0, len(metadata.Brands))
-		for _, brand := range metadata.Brands {
-			brands = append(brands, &emulation.UserAgentBrandVersion{Brand: strings.ReplaceAll(brand.Brand, "HeadlessChrome", "Chrome"), Version: brand.Version})
-		}
-		fullVersions := make([]*emulation.UserAgentBrandVersion, 0, len(metadata.Hints.FullVersionList))
-		for _, brand := range metadata.Hints.FullVersionList {
-			fullVersions = append(fullVersions, &emulation.UserAgentBrandVersion{Brand: strings.ReplaceAll(brand.Brand, "HeadlessChrome", "Chrome"), Version: brand.Version})
-		}
-		userAgent := strings.ReplaceAll(metadata.UA, "HeadlessChrome", "Chrome")
-		execCtx, err := p.targetContext()
-		if err != nil {
-			p.uaErr = err
-			return
-		}
+	if err := chromedp.Do(ctx, chromedp.Navigate("http://"+listener.Addr().String()+"/")); err != nil {
+		return zero, err
+	}
+	p.tabClean.Store(false)
+	raw, err := chromedp.Run(ctx, chromedp.Evaluate[string](metadataScript, chromedp.EvalAwaitPromise))
+	if err != nil {
+		return zero, err
+	}
+	var metadata browserUAMetadata
+	if raw == "" || json.Unmarshal([]byte(raw), &metadata) != nil || metadata.UA == "" || len(metadata.Brands) == 0 {
+		return zero, errBrowserUnavailable
+	}
+	brands := make([]*emulation.UserAgentBrandVersion, 0, len(metadata.Brands))
+	for _, brand := range metadata.Brands {
+		brands = append(brands, &emulation.UserAgentBrandVersion{Brand: strings.ReplaceAll(brand.Brand, "HeadlessChrome", "Chrome"), Version: brand.Version})
+	}
+	fullVersions := make([]*emulation.UserAgentBrandVersion, 0, len(metadata.Hints.FullVersionList))
+	for _, brand := range metadata.Hints.FullVersionList {
+		fullVersions = append(fullVersions, &emulation.UserAgentBrandVersion{Brand: strings.ReplaceAll(brand.Brand, "HeadlessChrome", "Chrome"), Version: brand.Version})
+	}
+	userAgent := strings.ReplaceAll(metadata.UA, "HeadlessChrome", "Chrome")
+	return emulation.SetUserAgentOverrideParams{
+		UserAgent: userAgent, AcceptLanguage: "en-US,en;q=0.9",
+		UserAgentMetadata: &emulation.UserAgentMetadata{
+			Brands: brands, FullVersionList: fullVersions,
+			Platform: metadata.Platform, PlatformVersion: metadata.Hints.PlatformVersion,
+			Architecture: metadata.Hints.Architecture, Model: metadata.Hints.Model,
+			Mobile: metadata.Mobile, Bitness: metadata.Hints.Bitness, Wow64: metadata.Hints.Wow64,
+		},
+	}, nil
+}
 
-		_, p.uaErr = chromedp.Call(execCtx, emulation.SetUserAgentOverride, emulation.SetUserAgentOverrideParams{
-			UserAgent: userAgent, AcceptLanguage: "en-US,en;q=0.9",
-			UserAgentMetadata: &emulation.UserAgentMetadata{
-				Brands: brands, FullVersionList: fullVersions,
-				Platform: metadata.Platform, PlatformVersion: metadata.Hints.PlatformVersion,
-				Architecture: metadata.Hints.Architecture, Model: metadata.Hints.Model,
-				Mobile: metadata.Mobile, Bitness: metadata.Hints.Bitness, Wow64: metadata.Hints.Wow64,
-			},
-		})
-	})
-	return p.uaErr
+func (p *chromeBrowserProvider) normalizeHeadlessIdentity() error {
+	p.uaMu.Lock()
+	defer p.uaMu.Unlock()
+	if p.uaApplied {
+		return nil
+	}
+	var browser *chromedp.Browser
+	if c := chromedp.FromContext(p.ctx); c != nil {
+		browser = c.Browser
+	}
+	params, err := sharedBrowserIdentities.get(p.ctx, browser, p.probeHeadlessIdentity)
+	if err != nil {
+		p.uaErr = err
+		return err
+	}
+	execCtx, err := p.targetContext()
+	if err != nil {
+		p.uaErr = err
+		return err
+	}
+	if _, err = chromedp.Call(execCtx, emulation.SetUserAgentOverride, params); err != nil {
+		p.uaErr = err
+		return err
+	}
+	p.uaApplied = true
+	p.uaErr = nil
+	return nil
 }
 
 type playbackCodecPolicy struct {
