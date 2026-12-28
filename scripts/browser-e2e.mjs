@@ -485,7 +485,7 @@ async function main() {
       await writeFile(path.join(process.env.E2E_SCREENSHOT_DIR, "library-context-menu.png"), Buffer.from(data, "base64"));
     }
     await clickButton(cdp, "Add favorite");
-    await waitFor(cdp, `Boolean(document.querySelector('[data-media-card] button[aria-label^="Remove favorite:"]'))`, "favorite from context menu");
+    await waitFor(cdp, `Boolean(document.querySelector('[data-media-card]')?.parentElement?.querySelector('button[aria-label^="Remove favorite:"]'))`, "favorite from context menu");
 
     const beforeRestart = await getJSON(`${baseURL}/api/library`);
     assert.equal(beforeRestart.jobs.length, 1, "completed Vault item was not persisted");

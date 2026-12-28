@@ -22,6 +22,7 @@ registerHooks({
     if (url.startsWith("file:") && /\.tsx?$/.test(url) && !url.includes("node_modules")) {
       let source = readFileSync(fileURLToPath(url), "utf8");
       if (url.endsWith("/pages/queue.tsx")) source = source.replace("  const itemActive =", "  globalThis.__reviewRows.push(job.id + ':' + item.index); const itemActive =");
+      if (url.endsWith("/pages/library.tsx")) source = source.replace("}: LibraryPageProps) {", "}: LibraryPageProps) {\n  globalThis.__reviewLibraryRenders = (globalThis.__reviewLibraryRenders || 0) + 1;");
       return { format: "module", shortCircuit: true, source: ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText };
     }
     return next(url, context);
@@ -37,7 +38,11 @@ globalThis.__reviewRows = [];
 const { createElement, act } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { QueuePage } = await import("../src/pages/queue.tsx");
+const { LibraryPage } = await import("../src/pages/library.tsx");
 const { mergeSettingsDraft, reconcileQueueJobs } = await import("../src/hooks/use-service.ts");
+const { useLibraryOrganization } = await import("../src/hooks/use-library-organization.ts");
+const { libraryJobMatchesQuery, clampLibrarySearch, foldLibraryText } = await import("../src/lib/library-search.ts");
+const { isPlaylistCatalogQuery, playlistSourcesFromJobs } = await import("../src/lib/library-catalog.ts");
 
 test("reconnection preserves dirty fields and adopts unrelated server settings", () => {
   const baseline = { defaultQuality: "720", downloadSlots: 4, userCategories: ["General"] };
@@ -119,5 +124,203 @@ test("playlist progress does not render unchanged sibling rows", async () => {
     const nextRows = [{ job: updatedJob, item: changed }, { job: updatedJob, item: second.item }];
     await act(async () => root.render(createElement(QueuePage, { ...props, filteredQueue: nextRows, visibleQueueRows: nextRows })));
     assert.deepEqual(globalThis.__reviewRows, ["playlist:1"]);
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+
+
+test("Vault search prefilter covers chapter titles and NFKC/case folding", () => {
+  const job = {
+    id: "search-job", title: "Ｃａｆｅ lecture", url: "https://www.youtube.com/watch?v=abcdefghijk",
+    kind: "video", quality: "best", mediaType: "video", status: "completed", progress: 100,
+    currentItem: "", completedCount: 1, totalCount: 1, error: "", createdAt: "2026-01-01T00:00:00Z",
+    downloadedBytes: 0, totalBytes: 0, speedBytesPerSec: 0, etaSeconds: 0,
+    files: [{
+      id: "search-file", name: "chapter.mp4", size: 10, chapterTitle: "Intro Straße",
+      chapters: [{ startMs: 0, endMs: 1000, title: "Deep Ｔｕｎｅ" }],
+    }],
+  };
+  assert.equal(libraryJobMatchesQuery(job, "deep tune"), true);
+  assert.equal(libraryJobMatchesQuery(job, "cafe"), true);
+  assert.equal(libraryJobMatchesQuery(job, "STRASSE"), true);
+  assert.equal(clampLibrarySearch("x".repeat(250)).length, 200);
+  assert.equal(foldLibraryText("Λόγος"), foldLibraryText("λόγοσ"));
+  assert.equal(foldLibraryText("ΛΌΓΟΣ"), "λόγοσ");
+  const emojiQuery = clampLibrarySearch("😀".repeat(80));
+  assert.equal(emojiQuery, "😀".repeat(50));
+  assert.equal(new TextEncoder().encode(emojiQuery).length, 200);
+  const cjkQuery = clampLibrarySearch("漢".repeat(100));
+  assert.equal(cjkQuery, "漢".repeat(66));
+  assert.equal(new TextEncoder().encode(cjkQuery).length, 198);
+});
+
+test("switching link entry modes preserves inspected drafts", async () => {
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  const draft = {
+    url: "https://www.youtube.com/watch?v=abcdefghijk", kind: "video", title: "Draft clip", author: "Channel",
+    durationSeconds: 60, availableQualities: [{ value: "best", label: "Best available", height: 0 }],
+    audioOnlyAvailable: true, selectedQuality: "best", selectedVideoStrategy: "best", mediaType: "video",
+    audioFormat: "mp3", splitByChapter: false, audioBitrate: "192k", subtitleLanguage: "", subtitleFormat: "vtt",
+    category: "General", selectedPlaylistIndexes: [], playlistExpanded: false, captionTracks: [],
+  };
+  try {
+    let draftUpdates = 0;
+    const props = { ...queueProps([]), drafts: [draft], setDrafts: () => { draftUpdates++; } };
+    await act(async () => root.render(createElement(QueuePage, props)));
+    const modeButton = [...container.querySelectorAll("button")].find(button => button.textContent.trim() === "Multiple links");
+    assert.ok(modeButton);
+    await act(async () => modeButton.click());
+    assert.equal(draftUpdates, 0);
+    assert.ok(container.textContent.includes("Draft clip"));
+    const singleButton = [...container.querySelectorAll("button")].find(button => button.textContent.trim() === "Single link");
+    await act(async () => singleButton.click());
+    assert.equal(draftUpdates, 0);
+    assert.ok(container.textContent.includes("Draft clip"));
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+
+test("queue bulk header actions disable while another bulk operation is in flight", async () => {
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  try {
+    const queued = row("queued");
+    const pausedBase = row("paused");
+    const paused = { job: { ...pausedBase.job, status: "paused" }, item: { ...pausedBase.item, status: "paused" } };
+    const completedBase = row("completed");
+    const completed = { job: { ...completedBase.job, status: "completed" }, item: { ...completedBase.item, status: "completed" } };
+    const rows = [queued, paused, completed];
+    const props = { ...queueProps(rows), busyAction: "bulk", completedQueueCount: 1 };
+    await act(async () => root.render(createElement(QueuePage, props)));
+    for (const label of ["Pause all", "Resume all", "Clear completed"]) {
+      const target = [...container.querySelectorAll("button")].find(button => button.textContent.trim().startsWith(label));
+      assert.ok(target, label);
+      assert.equal(target.disabled, true, label);
+    }
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+
+test("LibraryPage skips renders when props stay shallow-equal and reflects data changes", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ revision: 1, favorites: [], collections: [] });
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  const baseJob = {
+    id: "library-job", title: "Library job", url: "https://www.youtube.com/watch?v=abcdefghijk", kind: "video",
+    quality: "best", mediaType: "video", status: "completed", progress: 100, currentItem: "", completedCount: 1,
+    totalCount: 1, error: "", createdAt: "2026-01-01T00:00:00Z", downloadedBytes: 0, totalBytes: 0,
+    speedBytesPerSec: 0, etaSeconds: 0,
+    files: [{ id: "file-a", name: "a.mp4", title: "Clip A", size: 100, publishedAvailable: true }],
+  };
+  const jobs = [baseJob];
+  const noop = () => {};
+  const stable = {
+    serviceReady: true, previewOpen: false, libraryJobs: jobs, visibleLibraryJobs: jobs, libraryTotalJobs: 1,
+    libraryTotalFiles: 1, view: { sort: "recent" }, onViewChange: noop, librarySearch: "", setLibrarySearch: noop,
+    libraryFilter: "all", setLibraryFilter: noop, libraryCategory: "all", setLibraryCategory: noop,
+    libraryChannel: "all", setLibraryChannel: noop, libraryCategories: [], libraryChannels: [],
+    libraryLayout: "grid", setLibraryLayout: noop,
+    libraryStats: { files: 1, logicalBytes: 100, managedBytes: 0, publishedBytes: 0 },
+    mediaCounts: { video: 1, audio: 0, favorites: 0, playlists: 0 }, playlistSources: [], onOrganizationSaved: noop,
+    organizationRefreshKey: 0, hasMoreLibrary: false, loadingLibraryMore: false, loadMoreLibrary: noop,
+    connection: { base: "http://127.0.0.1:8080", token: "" }, busyAction: "", previewFile: noop,
+    filesystemAction: noop, jobAction: noop, bulkForgetLibraryItems: async () => null,
+  };
+  try {
+    globalThis.__reviewLibraryRenders = 0;
+    await act(async () => {
+      root.render(createElement(LibraryPage, { ...stable }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    const initial = globalThis.__reviewLibraryRenders;
+    assert.ok(initial >= 1);
+    await act(async () => { root.render(createElement(LibraryPage, { ...stable })); });
+    assert.equal(globalThis.__reviewLibraryRenders, initial);
+    const changedJobs = [{ ...baseJob, files: [...baseJob.files, { id: "file-b", name: "b.mp4", title: "Clip B", size: 100, publishedAvailable: true }] }];
+    await act(async () => {
+      root.render(createElement(LibraryPage, { ...stable, libraryJobs: changedJobs, visibleLibraryJobs: changedJobs, libraryTotalFiles: 2 }));
+    });
+    assert.ok(globalThis.__reviewLibraryRenders > initial);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("library organization loads when the service becomes ready and clears prior errors", async () => {
+  const originalFetch = globalThis.fetch;
+  let fail = true;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return fail
+      ? Response.json({ error: "Organization unavailable" }, { status: 503 })
+      : Response.json({ revision: 2, favorites: ["job:file"], collections: [] });
+  };
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  const connection = { base: "http://127.0.0.1:8080", token: "" };
+  function Harness({ serviceReady }) {
+    const organization = useLibraryOrganization(connection, undefined, serviceReady);
+    return createElement("div", { "data-ready": String(organization.ready), "data-writable": String(organization.writable) }, organization.error || "ok");
+  }
+  try {
+    await act(async () => {
+      root.render(createElement(Harness, { serviceReady: true }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.ok(calls >= 1);
+    assert.equal(container.firstElementChild.getAttribute("data-ready"), "false");
+    assert.match(container.textContent, /Organization unavailable/);
+    fail = false;
+    await act(async () => { root.render(createElement(Harness, { serviceReady: false })); });
+    await act(async () => {
+      root.render(createElement(Harness, { serviceReady: true }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.ok(calls >= 2);
+    assert.equal(container.firstElementChild.getAttribute("data-ready"), "true");
+    assert.equal(container.firstElementChild.getAttribute("data-writable"), "true");
+    assert.equal(container.textContent, "ok");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test("playlist catalog ignores scoped/filtered queries and keeps all playlist sources", () => {
+  assert.equal(isPlaylistCatalogQuery({ sort: "recent" }), true);
+  assert.equal(isPlaylistCatalogQuery({ sort: "recent", playlists: true }), true);
+  assert.equal(isPlaylistCatalogQuery({ source: "pl-a" }), false);
+  assert.equal(isPlaylistCatalogQuery({ q: "clip" }), false);
+  assert.equal(isPlaylistCatalogQuery({ category: "Music" }), false);
+  assert.equal(isPlaylistCatalogQuery({ favorites: true }), false);
+  const jobs = [
+    { id: "pl-a", kind: "playlist", title: "Alpha", files: [{ id: "a1" }, { id: "a2" }] },
+    { id: "video", kind: "video", title: "Video", files: [{ id: "v1" }] },
+    { id: "pl-b", kind: "playlist", title: "Beta", files: [{ id: "b1" }] },
+  ];
+  assert.deepEqual(playlistSourcesFromJobs(jobs), [
+    { id: "pl-a", title: "Alpha", loaded: 2 },
+    { id: "pl-b", title: "Beta", loaded: 1 },
+  ]);
+});
+
+test("selected-job bulk buttons disable during any in-flight busy action", async () => {
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  try {
+    const rows = [row("first"), row("second")];
+    const props = queueProps(rows);
+    await act(async () => root.render(createElement(QueuePage, props)));
+    await act(async () => { container.querySelector('[aria-label="Select first"]').click(); });
+    await act(async () => root.render(createElement(QueuePage, { ...props, busyAction: "first:pause" })));
+    for (const label of ["Pause selected jobs", "Resume selected jobs", "Cancel selected jobs", "Delete selected jobs"]) {
+      const target = container.querySelector('[aria-label="' + label + '"]');
+      assert.ok(target, label);
+      assert.equal(target.disabled, true, label);
+    }
   } finally { await act(async () => root.unmount()); container.remove(); }
 });

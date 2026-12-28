@@ -69,6 +69,7 @@ export function useJobs({
   });
 
   const confirmationPending = useRef(false);
+  const bulkPending = useRef(false);
 
   async function confirmJobAction(message: string): Promise<boolean> {
     if (confirmationPending.current) return false;
@@ -246,12 +247,15 @@ export function useJobs({
   // or the outer operation failed. "delete" preserves downloaded files.
   async function bulkJobAction(action: "pause" | "resume" | "cancel" | "delete", jobIds: string[]): Promise<string[] | null> {
     const uniqueIDs = [...new Set(jobIds)];
-    if (!serviceReady || uniqueIDs.length === 0) return null;
-    if (action === "cancel" && !(await confirmJobAction(`Cancel ${uniqueIDs.length} selected job${uniqueIDs.length === 1 ? "" : "s"}?`))) return null;
-    if (action === "delete" && !(await confirmJobAction(`Remove ${uniqueIDs.length} selected job${uniqueIDs.length === 1 ? "" : "s"} from the Vault? History will be removed; downloaded files will remain.`))) return null;
-    setBusyAction("bulk");
-    setActionError("");
+    if (!serviceReady || busyAction || bulkPending.current || uniqueIDs.length === 0) return null;
+    bulkPending.current = true;
+    let started = false;
     try {
+      if (action === "cancel" && !(await confirmJobAction(`Cancel ${uniqueIDs.length} selected job${uniqueIDs.length === 1 ? "" : "s"}?`))) return null;
+      if (action === "delete" && !(await confirmJobAction(`Remove ${uniqueIDs.length} selected job${uniqueIDs.length === 1 ? "" : "s"} from the Vault? History will be removed; downloaded files will remain.`))) return null;
+      setBusyAction("bulk");
+      started = true;
+      setActionError("");
       const deleted = new Set<string>();
       const failures: { jobId: string; error: string }[] = [];
       let updatedCount = 0;
@@ -289,7 +293,8 @@ export function useJobs({
       setActionError(errorMessage(error));
       return null;
     } finally {
-      setBusyAction("");
+      if (started) setBusyAction("");
+      bulkPending.current = false;
     }
   }
 
@@ -458,9 +463,11 @@ export function useJobs({
   }
 
   async function batchAction(action: "pause" | "resume") {
+    if (bulkPending.current || busyAction) return;
     const eligible = jobs.filter(job => action === "pause"
       ? job.status === "queued" || job.status === "downloading" || job.status === "processing"
       : job.status === "paused");
+    if (eligible.length === 0) return;
     await bulkJobAction(action, eligible.map(job => job.id));
   }
 

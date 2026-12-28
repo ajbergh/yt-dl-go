@@ -23,7 +23,7 @@ export class ErrorBoundary extends Component<Props, State> {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex min-h-screen items-center justify-center p-8">
+        <main className="flex min-h-screen items-center justify-center p-8">
           <div className="max-w-lg rounded-lg border border-destructive/20 bg-destructive/10 p-6">
             <h2 className="mb-2 text-lg font-semibold text-destructive">
               Something went wrong
@@ -39,7 +39,7 @@ export class ErrorBoundary extends Component<Props, State> {
               Try Again
             </button>
           </div>
-        </div>
+        </main>
       );
     }
     return this.props.children;

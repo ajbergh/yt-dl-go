@@ -3,7 +3,7 @@
  * state; this page owns navigation, inspection drafts, filters, and previews.
  * Library rows are loaded file pages; navigation totals come from server metadata.
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MP3Preview } from "../components/downloader/mp3-preview";
 import { LibraryPage } from "./library";
 import { QueuePage } from "./queue";
@@ -18,6 +18,8 @@ import {
   api, parseYouTubeURL,
   type DownloadJob, type Inspection, type LibraryQuery, type Quality,
 } from "../lib/downloader";
+import { libraryJobMatchesQuery } from "../lib/library-search";
+import { isPlaylistCatalogQuery, playlistSourcesFromJobs, type PlaylistSource } from "../lib/library-catalog";
 
 import {
   button, errorMessage, inspectedVideoID, libraryLayoutKey, primaryButton,
@@ -26,11 +28,12 @@ import {
 } from "../components/downloader/view-model";
 
 export function HomePage() {
+  const pageRef = useRef<HTMLDivElement | null>(null);
   const previewMedia = useRef<HTMLMediaElement | null>(null);
   const previewDialog = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<Tab>("queue");
   const {
-    connection, serviceReady, jobs, setJobs, libraryJobs, libraryPage, setLibraryQuery, loadMoreLibrary, loadingLibraryMore, refreshLibrary, settings, setSettings, runtimeSettingSources, setRuntimeSettingSources, runtimeSettingValues, setRuntimeSettingValues, mp3Supported,
+    connection, serviceReady, jobs, setJobs, libraryJobs, libraryPage, libraryAppliedQuery, setLibraryQuery, loadMoreLibrary, loadingLibraryMore, refreshLibrary, settings, setSettings, applySavedSettings, runtimeSettingSources, setRuntimeSettingSources, runtimeSettingValues, setRuntimeSettingValues, mp3Supported,
     buildInfo, updateStatus, updateError, checkingUpdates, checkForUpdates,
     serviceError, setServiceError, pollError, storageWarnings,
   } = useService();
@@ -48,6 +51,7 @@ export function HomePage() {
     selectDownloadFolder, savePreferences, toggleNotifications, addCategory, removeCategory,
   } = useSettings({
     connection, serviceReady, settings, setSettings, setRuntimeSettingSources, setRuntimeSettingValues, setServiceError, setNotice,
+    onSettingsSaved: applySavedSettings,
   });
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
   const [search, setSearch] = useState("");
@@ -84,10 +88,18 @@ export function HomePage() {
     connection, serviceReady, jobs, setJobs, queuedJobsOrdered, setNotice, refreshLibrary,
   });
 
+  const [libraryOrganizationVersion, setLibraryOrganizationVersion] = useState(0);
   const previewOpen = Boolean(preview);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!previewOpen) return;
+    // Capture the trigger before marking the background inert, then hide it
+    // from assistive tech and pointer/focus navigation for the modal lifetime.
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const backgroundElements = Array.from(pageRef.current?.querySelectorAll<HTMLElement>("header, main, footer") ?? []);
+    for (const element of backgroundElements) {
+      element.setAttribute("aria-hidden", "true");
+      element.setAttribute("inert", "");
+    }
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     previewDialog.current?.querySelector<HTMLButtonElement>("button")?.focus();
@@ -112,6 +124,10 @@ export function HomePage() {
     document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
+      for (const element of backgroundElements) {
+        element.removeAttribute("aria-hidden");
+        element.removeAttribute("inert");
+      }
       document.body.style.overflow = previousOverflow;
       previousFocus?.focus();
     };
@@ -143,30 +159,48 @@ export function HomePage() {
   const libraryCategories = useMemo(() => libraryPage.categories.map(facet => [facet.value, facet.count] as [string, number]), [libraryPage.categories]);
   const libraryChannels = useMemo(() => libraryPage.channels.map(facet => [facet.value, facet.count] as [string, number]), [libraryPage.channels]);
   const libraryStats = libraryPage.stats;
-  // Filter the loaded rows immediately while the debounced server query catches
-  // up. This subset must never be used to calculate whole-Vault Browse counts.
-  const visibleLibraryJobs = useMemo(() => libraryJobs.filter(job => {
-    const query = librarySearch.trim().toLowerCase();
-    const category = job.category || job.files.find(file => file.category)?.category || "Uncategorized";
-    const channels = job.files.map(file => file.author?.trim() || "Unknown channel");
-    const text = `${job.title} ${job.url} ${job.category ?? ""} ${job.audioFormat ?? ""} ${job.subtitleLanguage ?? ""} ${job.files.map(file => `${file.title ?? ""} ${file.author ?? ""} ${file.category ?? ""} ${file.name} ${file.outputName ?? ""} ${file.outputRelativePath ?? ""} ${file.subtitle?.label ?? ""} ${file.subtitle?.languageCode ?? ""}`).join(" ")}`.toLowerCase();
-    return (!query || text.includes(query))
-      && (libraryFilter === "all" || job.files.some(file => (file.mediaType || job.mediaType || "video") === libraryFilter))
-      && (libraryCategory === "all" || category === libraryCategory || job.files.some(file => file.category === libraryCategory))
-      && (libraryChannel === "all" || channels.includes(libraryChannel));
-  }), [libraryJobs, libraryFilter, librarySearch, libraryCategory, libraryChannel]);
+  const desiredLibraryQuery = useMemo<LibraryQuery>(() => ({
+    q: librarySearch.trim() || undefined,
+    type: libraryFilter === "all" ? undefined : libraryFilter,
+    category: libraryCategory === "all" ? undefined : libraryCategory,
+    channel: libraryChannel === "all" ? undefined : libraryChannel,
+    ...libraryView,
+  }), [librarySearch, libraryFilter, libraryCategory, libraryChannel, libraryView]);
+  const libraryQuerySettled = JSON.stringify(libraryAppliedQuery) === JSON.stringify(desiredLibraryQuery);
+  // Filter loaded rows only while the debounced/server query catches up. Once
+  // the applied server query matches, trust its result so client folding can
+  // never hide a row matched by the Go case-folding search.
+  const visibleLibraryJobs = useMemo(() => {
+    if (libraryQuerySettled) return libraryJobs;
+    const query = desiredLibraryQuery.q ?? "";
+    const filterType = desiredLibraryQuery.type ?? "all";
+    const filterCategory = desiredLibraryQuery.category ?? "all";
+    const filterChannel = desiredLibraryQuery.channel ?? "all";
+    return libraryJobs.filter(job => {
+      const category = job.category || job.files.find(file => file.category)?.category || "Uncategorized";
+      const channels = job.files.map(file => file.author?.trim() || "Unknown channel");
+      return libraryJobMatchesQuery(job, query)
+        && (filterType === "all" || job.files.some(file => (file.mediaType || job.mediaType || "video") === filterType))
+        && (filterCategory === "all" || category === filterCategory || job.files.some(file => file.category === filterCategory))
+        && (filterChannel === "all" || channels.includes(filterChannel));
+    });
+  }, [libraryJobs, libraryQuerySettled, desiredLibraryQuery]);
   const libraryTotalJobs = libraryPage.totalJobs;
+  // Keep the playlist source catalog independent of scoped or filtered server
+  // responses; it persists across Library tab remounts because Home stays mounted.
+  const [playlistSources, setPlaylistSources] = useState<PlaylistSource[]>([]);
+  useEffect(() => {
+    if (!isPlaylistCatalogQuery(libraryAppliedQuery)) return;
+    const next = playlistSourcesFromJobs(libraryJobs);
+    void Promise.resolve().then(() => {
+      setPlaylistSources(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+    });
+  }, [libraryAppliedQuery, libraryJobs]);
 
   useEffect(() => {
-    const timer = setTimeout(() => setLibraryQuery({
-      q: librarySearch.trim() || undefined,
-      type: libraryFilter === "all" ? undefined : libraryFilter,
-      category: libraryCategory === "all" ? undefined : libraryCategory,
-      channel: libraryChannel === "all" ? undefined : libraryChannel,
-      ...libraryView,
-    }), 250);
+    const timer = setTimeout(() => setLibraryQuery(desiredLibraryQuery), 250);
     return () => clearTimeout(timer);
-  }, [librarySearch, libraryFilter, libraryCategory, libraryChannel, libraryView, setLibraryQuery]);
+  }, [desiredLibraryQuery, setLibraryQuery]);
 
   useEffect(() => {
     try { window.localStorage.setItem(libraryLayoutKey, libraryLayout); }
@@ -174,9 +208,6 @@ export function HomePage() {
   }, [libraryLayout]);
 
   async function inspectLinks() {
-    setFormError("");
-    setNotice("");
-    setDrafts([]);
     if (!serviceReady) {
       setFormError("The app is still starting. Please try again in a moment.");
       return;
@@ -188,9 +219,11 @@ export function HomePage() {
     try { normalized = lines.map(line => parseYouTubeURL(line)); }
     catch (error) { setFormError(errorMessage(error)); return; }
 
+    setFormError("");
+    setNotice("");
     setInspecting(true);
     try {
-      const results = await Promise.all(normalized.map(async value => {
+      const settled = await Promise.allSettled(normalized.map(async value => {
         const result = await api<Inspection>(connection, "/api/inspect", {
           method: "POST",
           body: JSON.stringify({ url: value.canonical }),
@@ -211,8 +244,18 @@ export function HomePage() {
           selectedPlaylistIndexes, playlistExpanded: false,
         };
       }));
-      setDrafts(results);
-      if (results.length === 1 && results[0].kind === "video") setNotice("Video details and available qualities are ready.");
+      const results = settled.flatMap(entry => entry.status === "fulfilled" ? [entry.value] : []);
+      const failures = settled.flatMap((entry, index) => entry.status === "rejected"
+        ? [{ url: normalized[index].canonical, error: errorMessage(entry.reason) }]
+        : []);
+      if (results.length > 0) {
+        setDrafts(results);
+        if (!failures.length && results.length === 1 && results[0].kind === "video") setNotice("Video details and available qualities are ready.");
+      }
+      if (failures.length > 0) {
+        const detail = failures.map(failure => `${failure.url}: ${failure.error}`).join("; ");
+        setFormError(`${failures.length} link${failures.length === 1 ? "" : "s"} could not be inspected${results.length ? `; ${results.length} successful result${results.length === 1 ? " is" : "s are"} ready` : ""}. ${detail}`);
+      }
     } catch (error) { setFormError(errorMessage(error)); }
     finally { setInspecting(false); }
   }
@@ -323,6 +366,31 @@ export function HomePage() {
     } finally { setSubmitting(false); }
   }
 
+  // Keep Library memoized: action callbacks may change each render, so pass
+  // stable wrappers that always invoke the latest handler implementation.
+  const latestLibraryActions = useRef({ previewFile, filesystemAction, jobAction, bulkForgetLibraryItems });
+  useEffect(() => {
+    latestLibraryActions.current = { previewFile, filesystemAction, jobAction, bulkForgetLibraryItems };
+  });
+  const stablePreviewFile = useCallback<typeof previewFile>((job, file) => latestLibraryActions.current.previewFile(job, file), []);
+  const stableFilesystemAction = useCallback<typeof filesystemAction>((job, fileId, action) => latestLibraryActions.current.filesystemAction(job, fileId, action), []);
+  const stableJobAction = useCallback<typeof jobAction>((job, action, fileId) => latestLibraryActions.current.jobAction(job, action as Parameters<typeof jobAction>[1], fileId), []);
+  const stableBulkForgetLibraryItems = useCallback<typeof bulkForgetLibraryItems>(items => latestLibraryActions.current.bulkForgetLibraryItems(items), []);
+  const handleOrganizationSaved = useCallback(() => {
+    void refreshLibrary().catch(error => setServiceError(errorMessage(error)));
+  }, [refreshLibrary, setServiceError]);
+  const handleLoadMoreLibrary = useCallback(() => {
+    void loadMoreLibrary().catch(error => setServiceError(errorMessage(error)));
+  }, [loadMoreLibrary, setServiceError]);
+  const handleLibraryImported = useCallback(async () => {
+    try {
+      await refreshLibrary();
+    } catch (error) {
+      setServiceError(errorMessage(error));
+    }
+    setLibraryOrganizationVersion(value => value + 1);
+  }, [refreshLibrary, setServiceError]);
+
   const filteredQueue = visibleQueueRows.filter(({ job, item }) => {
     const query = search.trim().toLowerCase();
     if (query && !`${item.title} ${item.author ?? ""} ${job.title} ${job.url}`.toLowerCase().includes(query)) return false;
@@ -333,7 +401,7 @@ export function HomePage() {
   });
 
   return (
-    <div className="dark min-h-screen bg-[#0c0d10] text-neutral-100 selection:bg-rose-600 selection:text-white">
+    <div ref={pageRef} className="dark min-h-screen bg-[#0c0d10] text-neutral-100 selection:bg-rose-600 selection:text-white">
       <header className="sticky top-0 z-30 border-b border-neutral-800/80 bg-neutral-950/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex min-w-0 items-center gap-2 sm:gap-3">
@@ -434,6 +502,7 @@ export function HomePage() {
 
         {tab === "library" && <LibraryPage
           serviceReady={serviceReady}
+          previewOpen={previewOpen}
           libraryJobs={libraryJobs}
           visibleLibraryJobs={visibleLibraryJobs}
           libraryTotalJobs={libraryTotalJobs}
@@ -451,19 +520,21 @@ export function HomePage() {
           setLibraryLayout={setLibraryLayout}
           libraryStats={libraryStats}
           mediaCounts={libraryPage.mediaCounts}
-          onOrganizationSaved={() => { void refreshLibrary().catch(error => setServiceError(errorMessage(error))); }}
+          playlistSources={playlistSources}
+          onOrganizationSaved={handleOrganizationSaved}
+          organizationRefreshKey={libraryOrganizationVersion}
           libraryTotalFiles={libraryPage.totalFiles ?? 0}
           view={libraryView}
           onViewChange={setLibraryView}
           hasMoreLibrary={Boolean(libraryPage.nextCursor)}
           loadingLibraryMore={loadingLibraryMore}
-          loadMoreLibrary={() => void loadMoreLibrary().catch(error => setServiceError(errorMessage(error)))}
+          loadMoreLibrary={handleLoadMoreLibrary}
           connection={connection}
           busyAction={busyAction}
-          previewFile={previewFile}
-          filesystemAction={filesystemAction}
-          jobAction={jobAction}
-          bulkForgetLibraryItems={bulkForgetLibraryItems}
+          previewFile={stablePreviewFile}
+          filesystemAction={stableFilesystemAction}
+          jobAction={stableJobAction}
+          bulkForgetLibraryItems={stableBulkForgetLibraryItems}
         />}
 
         {tab === "settings" && <SettingsPage
@@ -490,6 +561,7 @@ export function HomePage() {
           addCategory={addCategory}
           removeCategory={removeCategory}
           toggleNotifications={toggleNotifications}
+          onLibraryImported={handleLibraryImported}
         />}
       </main>
       {preview && <div ref={previewDialog} role="dialog" aria-modal="true" aria-labelledby="media-preview-title" className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-black/80 p-4" onMouseDown={event => { if (event.target === event.currentTarget) setPreview(null); }}>

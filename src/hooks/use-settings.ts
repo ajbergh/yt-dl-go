@@ -16,10 +16,11 @@ type UseSettingsOptions = {
   setRuntimeSettingValues: Dispatch<SetStateAction<RuntimeSettingValues>>;
   setServiceError: Dispatch<SetStateAction<string>>;
   setNotice: Dispatch<SetStateAction<string>>;
+  onSettingsSaved?: (settings: AppSettings) => void;
 };
 
 export function useSettings({
-  connection, serviceReady, settings, setSettings, setRuntimeSettingSources, setRuntimeSettingValues, setServiceError, setNotice,
+  connection, serviceReady, settings, setSettings, setRuntimeSettingSources, setRuntimeSettingValues, setServiceError, setNotice, onSettingsSaved,
 }: UseSettingsOptions) {
   const [newCategoryInput, setNewCategoryInput] = useState("");
   const [savingSettings, setSavingSettings] = useState(false);
@@ -67,6 +68,7 @@ export function useSettings({
         signal: AbortSignal.timeout(10000),
       });
       setSettings(result.settings);
+      onSettingsSaved?.(result.settings);
       setSettingsBeforeEdits(null);
       setRuntimeSettingSources(result.sources ?? {});
       setRuntimeSettingValues(result.effective ?? {});

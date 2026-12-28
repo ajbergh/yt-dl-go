@@ -145,8 +145,8 @@ export function QueuePage({
                       <p className="mt-1 text-xs text-neutral-400">Choose a video or playlist, then pick the quality and format.</p>
                     </div>
                     <div className="flex items-center rounded-lg border border-neutral-800 bg-neutral-950 p-1 text-xs">
-                      <button type="button" aria-pressed={!batchMode} onClick={() => { setBatchMode(false); setDrafts([]); }} className={`rounded-md px-3 py-1.5 font-semibold ${!batchMode ? "bg-neutral-800 text-white" : "text-neutral-400 hover:text-white"}`}>Single link</button>
-                      <button type="button" aria-pressed={batchMode} onClick={() => { setBatchMode(true); setDrafts([]); }} className={`rounded-md px-3 py-1.5 font-semibold ${batchMode ? "bg-neutral-800 text-white" : "text-neutral-400 hover:text-white"}`}>Multiple links</button>
+                      <button type="button" aria-pressed={!batchMode} onClick={() => setBatchMode(false)} className={`rounded-md px-3 py-1.5 font-semibold ${!batchMode ? "bg-neutral-800 text-white" : "text-neutral-400 hover:text-white"}`}>Single link</button>
+                      <button type="button" aria-pressed={batchMode} onClick={() => setBatchMode(true)} className={`rounded-md px-3 py-1.5 font-semibold ${batchMode ? "bg-neutral-800 text-white" : "text-neutral-400 hover:text-white"}`}>Multiple links</button>
                     </div>
                   </div>
 
@@ -318,18 +318,18 @@ export function QueuePage({
               <div className="flex flex-wrap items-end justify-between gap-3">
                  <div><h2 id="queue-heading" className="text-xl font-bold">Downloads <span className="ml-1 text-sm font-medium text-neutral-400">({visibleQueueRows.length})</span></h2><p className="mt-1 text-xs text-neutral-400">{activeCount} / {settings.maxConcurrentDownloads} active · {formatBytes(totalCurrentSpeed)}/s combined</p></div>
                 <div className="flex flex-wrap gap-2">
-                  <button type="button" className={button} onClick={() => void batchAction("pause")} disabled={!serviceReady || !jobs.some(job => job.status === "queued" || job.status === "downloading" || job.status === "processing")}><Pause className="size-3.5" aria-hidden="true" />Pause all</button>
-                  <button type="button" className={button} onClick={() => void batchAction("resume")} disabled={!serviceReady || !jobs.some(job => job.status === "paused")}><Play className="size-3.5" aria-hidden="true" />Resume all</button>
-                  <button type="button" className={button} onClick={clearCompleted} disabled={!serviceReady || completedQueueCount === 0}><Trash2 className="size-3.5" aria-hidden="true" />Clear completed{completedQueueCount > 0 ? ` (${completedQueueCount})` : ""}</button>
+                  <button type="button" className={button} onClick={() => void batchAction("pause")} disabled={!serviceReady || Boolean(busyAction) || !jobs.some(job => job.status === "queued" || job.status === "downloading" || job.status === "processing")}><Pause className="size-3.5" aria-hidden="true" />Pause all</button>
+                  <button type="button" className={button} onClick={() => void batchAction("resume")} disabled={!serviceReady || Boolean(busyAction) || !jobs.some(job => job.status === "paused")}><Play className="size-3.5" aria-hidden="true" />Resume all</button>
+                  <button type="button" className={button} onClick={clearCompleted} disabled={!serviceReady || Boolean(busyAction) || completedQueueCount === 0}><Trash2 className="size-3.5" aria-hidden="true" />Clear completed{completedQueueCount > 0 ? ` (${completedQueueCount})` : ""}</button>
                 </div>
               </div>
 
               {selectedVisibleJobIDs.length > 0 && <div className={`${panel} flex flex-wrap items-center gap-2 p-3`}>
                 <span className="mr-auto text-xs text-neutral-300">{selectedVisibleJobIDs.length} job{selectedVisibleJobIDs.length === 1 ? "" : "s"} selected</span>
-                <button type="button" className={button} aria-label="Pause selected jobs" disabled={!serviceReady || busyAction === "bulk"} onClick={() => void bulkJobAction("pause", selectedVisibleJobIDs)}><Pause className="size-3.5" aria-hidden="true" />Pause</button>
-                <button type="button" className={button} aria-label="Resume selected jobs" disabled={!serviceReady || busyAction === "bulk"} onClick={() => void bulkJobAction("resume", selectedVisibleJobIDs)}><Play className="size-3.5" aria-hidden="true" />Resume</button>
-                <button type="button" className={button} aria-label="Cancel selected jobs" disabled={!serviceReady || busyAction === "bulk"} onClick={() => void bulkJobAction("cancel", selectedVisibleJobIDs)}><X className="size-3.5" aria-hidden="true" />Cancel</button>
-                <button type="button" className={button} aria-label="Delete selected jobs" disabled={!serviceReady || busyAction === "bulk"} onClick={async () => { const deleted = await bulkJobAction("delete", selectedVisibleJobIDs); if (deleted) setSelectedJobIDs(previous => previous.filter(id => !deleted.includes(id))); }}><Trash2 className="size-3.5" aria-hidden="true" />Delete</button>
+                <button type="button" className={button} aria-label="Pause selected jobs" disabled={!serviceReady || Boolean(busyAction)} onClick={() => void bulkJobAction("pause", selectedVisibleJobIDs)}><Pause className="size-3.5" aria-hidden="true" />Pause</button>
+                <button type="button" className={button} aria-label="Resume selected jobs" disabled={!serviceReady || Boolean(busyAction)} onClick={() => void bulkJobAction("resume", selectedVisibleJobIDs)}><Play className="size-3.5" aria-hidden="true" />Resume</button>
+                <button type="button" className={button} aria-label="Cancel selected jobs" disabled={!serviceReady || Boolean(busyAction)} onClick={() => void bulkJobAction("cancel", selectedVisibleJobIDs)}><X className="size-3.5" aria-hidden="true" />Cancel</button>
+                <button type="button" className={button} aria-label="Delete selected jobs" disabled={!serviceReady || Boolean(busyAction)} onClick={async () => { const deleted = await bulkJobAction("delete", selectedVisibleJobIDs); if (deleted) setSelectedJobIDs(previous => previous.filter(id => !deleted.includes(id))); }}><Trash2 className="size-3.5" aria-hidden="true" />Delete</button>
                 <button type="button" className="px-2 py-1 text-xs text-neutral-400 hover:text-white" onClick={() => setSelectedJobIDs([])}>Clear selection</button>
               </div>}
 

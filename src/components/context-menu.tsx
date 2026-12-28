@@ -21,11 +21,13 @@ export type ContextMenuItem = {
  */
 export function ContextMenuArea({ label, items, children, onOpen }: {
   label: string;
-  items: ContextMenuItem[];
+  items: ContextMenuItem[] | (() => ContextMenuItem[]);
   children: ReactElement<HTMLAttributes<HTMLElement>>;
   onOpen?: () => void;
 }) {
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
+  const [menuItems, setMenuItems] = useState<ContextMenuItem[]>([]);
+  const resolveItems = () => typeof items === "function" ? items() : items;
   const trigger = useRef<HTMLElement | null>(null);
   const menu = useRef<HTMLDivElement>(null);
   // Keyboard dismissal and commands restore the trigger without scrolling;
@@ -36,8 +38,11 @@ export function ContextMenuArea({ label, items, children, onOpen }: {
   }
   // Record a focus-return target before onOpen can update the page selection.
   function open(target: EventTarget, x: number, y: number) {
+    const currentItems = resolveItems();
+    if (!currentItems.length) return;
     const element = target as HTMLElement;
     trigger.current = element.closest<HTMLElement>('button, [tabindex], a[href]') || element;
+    setMenuItems(currentItems);
     onOpen?.();
     setPosition({ x, y });
   }
@@ -77,7 +82,7 @@ export function ContextMenuArea({ label, items, children, onOpen }: {
     <Surface {...children.props} onContextMenu={(event: React.MouseEvent<HTMLElement>) => {
     children.props.onContextMenu?.(event);
     if (event.defaultPrevented) return;
-    if (nativeTarget(event.target) || !items.length) return;
+    if (nativeTarget(event.target) || !resolveItems().length) return;
     event.preventDefault();
     event.stopPropagation();
     const bounds = (event.target as HTMLElement).getBoundingClientRect();
@@ -85,7 +90,7 @@ export function ContextMenuArea({ label, items, children, onOpen }: {
   }} onKeyDown={(event: React.KeyboardEvent<HTMLElement>) => {
     children.props.onKeyDown?.(event);
     if (event.defaultPrevented) return;
-    if (nativeTarget(event.target) || !items.length) return;
+    if (nativeTarget(event.target) || !resolveItems().length) return;
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
       event.preventDefault();
       event.stopPropagation();
@@ -116,7 +121,7 @@ export function ContextMenuArea({ label, items, children, onOpen }: {
         }
         if (next) { event.preventDefault(); next.focus(); }
       }} onClick={event => event.stopPropagation()}>
-      {items.map(item => <button key={item.label} type="button" role="menuitem" disabled={item.disabled}
+      {menuItems.map(item => <button key={item.label} type="button" role="menuitem" disabled={item.disabled}
         className={`block w-full rounded-lg px-3 py-2 text-left text-xs focus:bg-neutral-800 focus:outline-none hover:bg-neutral-800 disabled:opacity-40 ${item.danger ? "text-red-300" : ""}`}
         onClick={() => { close(true); void item.action(); }}>{item.label}</button>)}
     </div>, document.body)}
