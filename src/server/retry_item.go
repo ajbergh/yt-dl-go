@@ -96,6 +96,7 @@ func (s *server) retryPlaylistItems(w http.ResponseWriter, jobID string, request
 	job.DownloadedBytes, job.TotalBytes, job.SpeedBytesPerSec, job.ETASeconds, job.ActiveItemCount = 0, 0, 0, 0, 0
 	job.done = time.Time{}
 	job.cancelRequested, job.pauseRequested = false, false
+	job.persistenceFailed = false
 	job.processingItems = 0
 	job.itemProgress = nil
 	job.QueuePosition = s.nextQueuePositionLocked()

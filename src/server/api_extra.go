@@ -184,6 +184,11 @@ func (s *server) retry(w http.ResponseWriter, r *http.Request, id string) {
 		fail(w, 404, "Job not found")
 		return
 	}
+	if original.deleting || original.jobRemovalPending {
+		s.mu.Unlock()
+		fail(w, 409, "This job is being removed or updated")
+		return
+	}
 	if !terminal(original.Status) || (original.Status != "failed" && original.Status != "partial" && original.Status != "cancelled") {
 		s.mu.Unlock()
 		fail(w, 409, "Only failed, partial, or cancelled jobs can be retried")
@@ -208,6 +213,19 @@ func (s *server) retry(w http.ResponseWriter, r *http.Request, id string) {
 		fail(w, 409, "The saved job URL is no longer valid")
 		return
 	}
+	s.mu.Lock()
+	current := s.jobs[id]
+	if current == nil {
+		s.mu.Unlock()
+		fail(w, 404, "Job not found")
+		return
+	}
+	if current.deleting || current.jobRemovalPending {
+		s.mu.Unlock()
+		fail(w, 409, "This job is being removed or updated")
+		return
+	}
+	s.mu.Unlock()
 	if kind == "playlist" && len(selectedItems) > 0 {
 		s.enqueueJobWithFallback(w, canonical, kind, quality, videoStrategy, mediaType, audioFormat, audioBitrate, subtitleLanguage, subtitleFormat, category, splitByChapter, &allow360pFallback, false, selectedItems)
 		return
