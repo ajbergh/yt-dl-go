@@ -192,7 +192,7 @@ func TestMediaGrantRotation(t *testing.T) {
 	f := youtube.Format{URL: grantURL, ItagNo: 137, MimeType: "video/mp4", ContentLength: 5}
 	key := s.nativeTransportKey(engine, grantVideo, &f)
 	engine.videoFn = func(_ context.Context, id string) (*youtube.Video, error) {
-		writeTestGrant(t, path, "bmV3")
+		writeTestGrant(t, path, "bmV3LXRva2Vu")
 		return &youtube.Video{ID: id, Formats: youtube.FormatList{f}}, nil
 	}
 	var calls atomic.Int32
@@ -201,7 +201,7 @@ func TestMediaGrantRotation(t *testing.T) {
 		if calls.Add(1) == 1 && token == "b2xk" {
 			return &http.Response{StatusCode: 403, Body: http.NoBody}, nil
 		}
-		if token != "bmV3" {
+		if token != "bmV3LXRva2Vu" {
 			return nil, errRead
 		}
 		return &http.Response{StatusCode: 206, ContentLength: 5, Header: http.Header{"Content-Range": {"bytes 0-4/5"}}, Body: io.NopCloser(strings.NewReader("hello"))}, nil

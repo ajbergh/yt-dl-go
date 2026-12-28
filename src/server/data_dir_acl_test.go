@@ -11,7 +11,8 @@ func TestValidatePrivateDataDirACL(t *testing.T) {
 		allowed []string
 		wantErr bool
 	}{
-		{name: "private user owned directory", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true},
+		{name: "private user owned directory", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-5-21-user"}},
+		{name: "no allow entries", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, wantErr: true},
 		{name: "wrong owner", owner: "S-1-5-21-other", user: "S-1-5-21-user", dacl: true, wantErr: true},
 		{name: "missing DACL", owner: "S-1-5-21-user", user: "S-1-5-21-user", wantErr: true},
 		{name: "everyone grant", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-1-0"}, wantErr: true},
@@ -23,7 +24,12 @@ func TestValidatePrivateDataDirACL(t *testing.T) {
 		{name: "builtin users grant", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-5-32-545"}, wantErr: true},
 		{name: "builtin guests grant", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-5-32-546"}, wantErr: true},
 		{name: "application packages grant", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-15-2-1"}, wantErr: true},
-		{name: "system and administrators remain allowed", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-5-18", "S-1-5-32-544"}},
+		{name: "foreign user grant", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-5-21-other"}, wantErr: true},
+		{name: "foreign user grant with current user access", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-5-21-user", "S-1-5-21-other"}, wantErr: true},
+		{name: "missing current user access", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-5-18", "S-1-5-32-544"}, wantErr: true},
+		{name: "current user only", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-5-21-user"}},
+		{name: "owner rights grant", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-3-4"}},
+		{name: "system administrators and current user remain allowed", owner: "S-1-5-21-user", user: "S-1-5-21-user", dacl: true, allowed: []string{"S-1-5-18", "S-1-5-32-544", "S-1-5-21-user"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

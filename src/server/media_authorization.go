@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,37 +31,126 @@ type mediaGrant struct {
 
 var errMediaAuthFile = errors.New("YTDL_MEDIA_AUTH_FILE must be an absolute path to a private, valid media authorization file")
 
+const maxMediaAuthFileBytes = 1 << 20
+
+type mediaAuthCacheEntry struct {
+	info   os.FileInfo
+	grants []mediaGrant
+}
+
+type mediaAuthCacheStore struct {
+	mu      sync.Mutex
+	entries map[string]*mediaAuthCacheEntry
+}
+
+var mediaAuthCache = mediaAuthCacheStore{entries: make(map[string]*mediaAuthCacheEntry)}
+
+func cloneMediaGrants(grants []mediaGrant) []mediaGrant {
+	if grants == nil {
+		return nil
+	}
+	return append([]mediaGrant(nil), grants...)
+}
+
+func mediaAuthCacheEntryMatches(cached, current os.FileInfo) bool {
+	if cached == nil || current == nil {
+		return false
+	}
+	return cached.Size() == current.Size() &&
+		cached.Mode() == current.Mode() &&
+		cached.ModTime().Equal(current.ModTime()) &&
+		os.SameFile(cached, current)
+}
+
 func (path mediaAuthFile) read() ([]mediaGrant, error) {
+	grants, err := path.loadGrants()
+	if err != nil {
+		// Preserve the historical sentinel identity for callers of read;
+		// lookupGrant exposes the detailed cause for callers that can handle it.
+		if errors.Is(err, errMediaAuthFile) {
+			return nil, errMediaAuthFile
+		}
+		return nil, err
+	}
+	return cloneMediaGrants(grants), nil
+}
+
+// loadGrants revalidates the cached file metadata on every lookup, but only
+// re-reads, re-checks privacy/ACL and decodes the JSON when the file changes.
+func (path mediaAuthFile) loadGrants() ([]mediaGrant, error) {
 	if path == "" {
 		return nil, nil
 	}
-	const maxBytes = 1 << 20
 	name := string(path)
 	if !filepath.IsAbs(name) || strings.HasPrefix(filepath.ToSlash(name), "//") {
 		return nil, errMediaAuthFile
 	}
+	mediaAuthCache.mu.Lock()
+	defer mediaAuthCache.mu.Unlock()
 	info, err := os.Lstat(name)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes ||
-		(runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) || checkPrivateDataDirACL(name) != nil {
-		return nil, errMediaAuthFile
+	if err != nil {
+		delete(mediaAuthCache.entries, name)
+		return nil, fmt.Errorf("%w: cannot stat media authorization file: %v", errMediaAuthFile, err)
+	}
+	if entry := mediaAuthCache.entries[name]; entry != nil && mediaAuthCacheEntryMatches(entry.info, info) {
+		// Windows security descriptors can change without changing FileInfo
+		// metadata, so revalidate the ACL/privacy on every cache hit.
+		if err := checkPrivateDataDirACL(name); err != nil {
+			delete(mediaAuthCache.entries, name)
+			return nil, fmt.Errorf("%w: media authorization file ACL is not private: %v", errMediaAuthFile, err)
+		}
+		return entry.grants, nil
+	}
+	delete(mediaAuthCache.entries, name)
+	grants, validatedInfo, err := readValidatedMediaAuthFile(name, info)
+	if err != nil {
+		return nil, err
+	}
+	mediaAuthCache.entries[name] = &mediaAuthCacheEntry{info: validatedInfo, grants: grants}
+	return grants, nil
+}
+
+func readValidatedMediaAuthFile(name string, info os.FileInfo) ([]mediaGrant, os.FileInfo, error) {
+	if info == nil || !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: media authorization file must be a regular file", errMediaAuthFile)
+	}
+	if info.Size() > maxMediaAuthFileBytes {
+		return nil, nil, fmt.Errorf("%w: media authorization file is too large", errMediaAuthFile)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		return nil, nil, fmt.Errorf("%w: media authorization file permissions are not private", errMediaAuthFile)
+	}
+	if err := checkPrivateDataDirACL(name); err != nil {
+		return nil, nil, fmt.Errorf("%w: media authorization file ACL is not private: %v", errMediaAuthFile, err)
 	}
 	f, err := os.Open(name)
 	if err != nil {
-		return nil, errMediaAuthFile
+		return nil, nil, fmt.Errorf("%w: cannot open media authorization file: %v", errMediaAuthFile, err)
 	}
 	defer f.Close()
-	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
-		return nil, errMediaAuthFile
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: cannot stat open media authorization file: %v", errMediaAuthFile, err)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil || len(data) > maxBytes {
-		return nil, errMediaAuthFile
+	if !os.SameFile(info, opened) {
+		return nil, nil, fmt.Errorf("%w: media authorization file changed while opening", errMediaAuthFile)
+	}
+	if !opened.Mode().IsRegular() || opened.Size() > maxMediaAuthFileBytes ||
+		(runtime.GOOS != "windows" && opened.Mode().Perm()&0077 != 0) {
+		return nil, nil, fmt.Errorf("%w: media authorization file changed to an invalid file while opening", errMediaAuthFile)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxMediaAuthFileBytes+1))
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: cannot read media authorization file: %v", errMediaAuthFile, err)
+	}
+	if len(data) > maxMediaAuthFileBytes {
+		return nil, nil, fmt.Errorf("%w: media authorization file is too large", errMediaAuthFile)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var grants []mediaGrant
 	if dec.Decode(&grants) != nil || grants == nil || dec.Decode(new(any)) != io.EOF {
-		return nil, errMediaAuthFile
+		return nil, nil, fmt.Errorf("%w: media authorization file has invalid JSON", errMediaAuthFile)
 	}
 	seen := make(map[[2]string]bool)
 	for _, grant := range grants {
@@ -73,11 +164,11 @@ func (path mediaAuthFile) read() ([]mediaGrant, error) {
 		}
 		if !known || !videoID.MatchString(grant.VideoID) || seen[key] || grant.ExpiresAt.IsZero() ||
 			!validGVSToken(grant.GVSToken) {
-			return nil, errMediaAuthFile
+			return nil, nil, fmt.Errorf("%w: media authorization file contains an invalid grant", errMediaAuthFile)
 		}
 		seen[key] = true
 	}
-	return grants, nil
+	return grants, opened, nil
 }
 
 func validGVSToken(token string) bool {
@@ -91,21 +182,32 @@ func validGVSToken(token string) bool {
 	return err == nil
 }
 
+// lookupGrant returns the matching grant and any configuration/read error so
+// callers that can surface failures do not mistake them for a missing grant.
+func (path mediaAuthFile) lookupGrant(id, client string) (*mediaGrant, error) {
+	grants, err := path.loadGrants()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	for i := range grants {
+		g := grants[i]
+		if g.VideoID == id && g.Client == client && now.Before(g.ExpiresAt) {
+			return &g, nil
+		}
+	}
+	return nil, nil
+}
+
 func (path mediaAuthFile) lookup(id, client string) *mediaGrant {
-	grants, err := path.read()
+	grant, err := path.lookupGrant(id, client)
 	if err != nil {
 		if os.Getenv("YTDL_TRACE_PERFORMANCE") != "" {
-			log.Print(errMediaAuthFile)
+			log.Printf("media authorization unavailable: %v", err)
 		}
 		return nil
 	}
-	for i := range grants {
-		g := &grants[i]
-		if g.VideoID == id && g.Client == client && time.Now().Before(g.ExpiresAt) {
-			return g
-		}
-	}
-	return nil
+	return grant
 }
 
 // Bind a private transport to this track only. Concurrent downloads share

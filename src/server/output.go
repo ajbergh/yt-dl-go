@@ -476,12 +476,20 @@ func sanitizePathComponent(value string) string {
 	return clean
 }
 
+func unsafeRelativeOutputPath(relative string) bool {
+	return relative == "" || filepath.IsAbs(relative) || filepath.VolumeName(relative) != "" ||
+		filepath.Clean(relative) != relative || relative == "." || relative == ".." ||
+		strings.HasPrefix(relative, string(filepath.Separator)) ||
+		strings.HasPrefix(relative, ".."+string(filepath.Separator)) ||
+		strings.HasPrefix(relative, "/") || strings.HasPrefix(relative, `\`)
+}
+
 func validateOutputCopy(j *jobState, file mediaFile) error {
 	if file.OutputPath == "" || file.OutputName == "" || file.OutputRelativePath == "" || !filepath.IsAbs(j.DownloadLocation) {
 		return errors.New("job contains invalid output metadata")
 	}
 	relative := filepath.FromSlash(file.OutputRelativePath)
-	if filepath.IsAbs(relative) || filepath.Clean(relative) != relative || relative == "." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+	if unsafeRelativeOutputPath(relative) {
 		return errors.New("job contains an unsafe output path")
 	}
 	expected := filepath.Join(j.DownloadLocation, relative)
@@ -496,7 +504,7 @@ func validateSubtitleOutputCopy(j *jobState, subtitle subtitleFile) error {
 		return errors.New("job contains invalid caption output metadata")
 	}
 	relative := filepath.FromSlash(subtitle.OutputRelativePath)
-	if filepath.IsAbs(relative) || filepath.Clean(relative) != relative || relative == "." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+	if unsafeRelativeOutputPath(relative) {
 		return errors.New("job contains an unsafe caption output path")
 	}
 	expected := filepath.Join(j.DownloadLocation, relative)
