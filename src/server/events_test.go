@@ -301,9 +301,10 @@ func TestSlowClientRetainsStateEventsAndCoalescesProgress(t *testing.T) {
 		if index > 0 && event.ID <= events2[index-1].ID {
 			t.Fatalf("state-burst retained events are not ordered by monotonic ID: %+v", events2)
 		}
-		if event.Type == "job-progress" {
+		switch event.Type {
+		case "job-progress":
 			progressCount2++
-		} else if event.Type == "job-status" {
+		case "job-status":
 			stateCount++
 		}
 	}
