@@ -55,10 +55,11 @@ function mirrorLegacyCache(organization: LibraryOrganization) {
  * allowing callers to refresh server-derived counts. Initial reads and the
  * one-time legacy migration do not invoke this callback.
  */
-export function useLibraryOrganization(connection: ServiceConnection, onSaved?: () => void): {
+export function useLibraryOrganization(connection: ServiceConnection, onSaved?: () => void, serviceReady = true): {
   favorites: string[];
   collections: MediaCollection[];
   ready: boolean;
+  writable: boolean;
   error: string;
   toggleFavorite: (key: string) => void;
   setFavoritesForKeys: (keys: string[], favorite: boolean) => void;
@@ -69,6 +70,7 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
     revision: 0, favorites: readLegacyFavorites(), collections: readCollections(),
   }));
   const [ready, setReady] = useState(false);
+  const [writableReady, setWritableReady] = useState(false);
   const [error, setError] = useState("");
   const current = useRef(organization);
   const revision = useRef(0);
@@ -108,20 +110,34 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
       mirrorLegacyCache(data);
       setError("");
       writable.current = true;
+      setWritableReady(true);
       setReady(true);
     } catch (reason) {
       if (generation !== requestGeneration.current) return;
+      writable.current = false;
+      setWritableReady(false);
       setReady(false);
       setError(reason instanceof Error ? userFacingMessage(reason.message) : "Could not load vault organization.");
     }
   }, [connection]);
 
   useEffect(() => {
+    if (!serviceReady) {
+      requestGeneration.current += 1;
+      writable.current = false;
+      return;
+    }
     // Schedule the external data read after the effect body. React effects must
     // not synchronously call a state-setting loader during render commit.
-    void Promise.resolve().then(load);
-    return () => { requestGeneration.current += 1; writable.current = false; };
-  }, [load]);
+    let active = true;
+    void Promise.resolve().then(() => { if (!active) return; setError(""); void load(); });
+    return () => {
+      active = false;
+      requestGeneration.current += 1;
+      writable.current = false;
+      setWritableReady(false);
+    };
+  }, [load, serviceReady]);
 
   // Serialize pending snapshots against the last acknowledged revision. On a
   // failed write, block further edits until an explicit reload resolves state.
@@ -148,6 +164,7 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
     } catch (reason) {
       if (generation !== requestGeneration.current) return;
       writable.current = false;
+      setWritableReady(false);
       setReady(false);
       setError(reason instanceof Error ? userFacingMessage(reason.message) : "Could not save vault organization.");
     } finally {
@@ -156,7 +173,12 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
   }, [connection, onSaved]);
 
   const update = useCallback((fn: (previous: LibraryOrganization) => LibraryOrganization) => {
-    if (!writable.current) return;
+    if (!writable.current) {
+      // Mutations are disabled in the UI while loading or paused; keep this
+      // guard explicit and surface a reason if a stale handler still fires.
+      setError(currentError => currentError || "Vault organization is not ready for changes. Reload and try again.");
+      return;
+    }
     const next = fn(current.current);
     if (next === current.current) return;
     current.current = next;
@@ -184,14 +206,23 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
     }));
   }, [update]);
 
+  const reload = useCallback(() => {
+    setReady(false);
+    setWritableReady(false);
+    writable.current = false;
+    setError("");
+    void load();
+  }, [load]);
+
   return {
     favorites: organization.favorites,
     collections: organization.collections,
-    ready,
+    ready: ready && writableReady,
+    writable: ready && writableReady && !error,
     error,
     toggleFavorite,
     setFavoritesForKeys,
     setCollections,
-    reload: () => { setReady(false); setError(""); void load(); },
+    reload,
   };
 }

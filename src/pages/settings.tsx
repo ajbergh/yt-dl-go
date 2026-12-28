@@ -40,13 +40,14 @@ type SettingsPageProps = {
   addCategory: () => void;
   removeCategory: (category: string) => void;
   toggleNotifications: () => void | Promise<void>;
+  onLibraryImported?: () => void | Promise<void>;
 };
 
 export function SettingsPage({
   connection, serviceReady, serviceError, settings, runtimeSettingSources, runtimeSettingValues, savingSettings, settingsSaved, settingsDirty, mp3Supported,
   buildInfo, updateStatus, updateError, checkingUpdates, checkForUpdates,
   newCategoryInput, setNewCategoryInput, savePreferences, selectDownloadFolder, changeSetting,
-  addCategory, removeCategory, toggleNotifications,
+  addCategory, removeCategory, toggleNotifications, onLibraryImported,
 }: SettingsPageProps) {
   const [advancedSettings, setAdvancedSettings] = useState(false);
   const preferencesForm = useRef<HTMLFormElement>(null);
@@ -234,7 +235,7 @@ export function SettingsPage({
             </section>
           </form>
 
-          <LibraryTransferPanel connection={connection} serviceReady={serviceReady} />
+          <LibraryTransferPanel connection={connection} serviceReady={serviceReady} onImported={onLibraryImported} />
 
           <details className={`${panel} p-5 sm:p-6`}>
             <summary className="min-h-11 cursor-pointer text-sm font-bold">About & updates</summary>
@@ -324,7 +325,7 @@ function CorruptionDiagnosticsRequest({ connection, serviceReady }: Pick<Setting
 }
 
 /** Transfer metadata ZIPs; media bytes are excluded and imports merge portable records. */
-function LibraryTransferPanel({ connection, serviceReady }: Pick<SettingsPageProps, "connection" | "serviceReady">) {
+function LibraryTransferPanel({ connection, serviceReady, onImported }: { connection: ServiceConnection; serviceReady: boolean; onImported?: () => void | Promise<void> }) {
   const importInput = useRef<HTMLInputElement>(null);
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -369,6 +370,11 @@ function LibraryTransferPanel({ connection, serviceReady }: Pick<SettingsPagePro
         method: "POST", headers: { "Content-Type": "application/zip" }, body: file,
         signal: AbortSignal.timeout(5 * 60 * 1000),
       });
+      try {
+        await onImported?.();
+      } catch {
+        // The import itself succeeded; refresh failures are surfaced by the parent.
+      }
       setMessage(result.idempotent
         ? "This Vault archive is already imported."
         : result.organizationUpdated

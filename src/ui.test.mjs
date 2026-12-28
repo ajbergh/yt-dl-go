@@ -104,6 +104,7 @@ let notificationPermission;
 let notificationPermissionRequests;
 let notifications;
 
+const foldText = value => String(value ?? "").normalize("NFKC").toLowerCase().replace(/ß/g, "ss").replace(/ς/g, "σ");
 const job = {
   id: "fixture-job", url: "https://www.youtube.com/playlist?list=PL_example",
   kind: "playlist", quality: "1080", status: "queued", title: "Test playlist",
@@ -224,7 +225,9 @@ beforeEach(async () => {
       const type = params.get("type");
       const category = params.get("category");
       const channel = params.get("channel");
-      const search = (params.get("q") || "").toLowerCase();
+      const rawSearch = params.get("q") || "";
+      if (new TextEncoder().encode(rawSearch).length > 200) return Response.json({ error: "q must be 200 characters or fewer" }, { status: 400 });
+      const search = foldText(rawSearch.trim());
       const collection = organizationResponse.collections.find(value => value.id === params.get("collection"));
       let items = rows
         .flatMap(job => (job.files || []).map(file => ({ ...job, files: [file] })))
@@ -234,7 +237,7 @@ beforeEach(async () => {
           const mediaCategory = job.category || file.category || "Uncategorized";
           const mediaChannel = file.author?.trim() || "Unknown channel";
           const key = job.id + ":" + file.id;
-          const text = [job.title, job.url, job.category, file.title, file.name, file.outputName, file.author, file.category].join(" ").toLowerCase();
+          const text = foldText([job.title, job.url, job.category, file.title, file.name, file.outputName, file.author, file.category, file.chapterTitle, ...(file.chapters || []).map(chapter => chapter.title)].join(" "));
           return (!type || mediaType === type) && (!category || mediaCategory === category)
             && (!channel || mediaChannel === channel) && (!search || text.includes(search))
             && (params.get("favorites") !== "1" || organizationResponse.favorites.includes(key))
@@ -666,9 +669,10 @@ describe("Downloader UI and Go API integration", () => {
       testWindow.HTMLAnchorElement.prototype.click = originalClick;
     }
   });
-  test("uploads a Vault export ZIP from Settings", async () => {
+  test("uploads a Vault export ZIP from Settings and refreshes Vault data", async () => {
     await remount();
     await click(button("Settings"));
+    const libraryRequestsBeforeImport = requests.filter(item => item.path === "/api/library/files").length;
     const input = container.querySelector('input[type="file"][aria-label="Choose Vault export ZIP"]');
     expect(input).toBeTruthy();
     const archive = new testWindow.File(["zip archive bytes"], "vault.zip", { type: "application/zip" });
@@ -679,6 +683,7 @@ describe("Downloader UI and Go API integration", () => {
     expect(request?.method).toBe("POST");
     expect(new Headers(request?.headers).get("Content-Type")).toBe("application/zip");
     expect(request?.body).toBe(archive);
+    expect(requests.filter(item => item.path === "/api/library/files").length).toBeGreaterThan(libraryRequestsBeforeImport);
     expect(container.textContent).toContain("Imported 3 Vault files and restored favorites and collections.");
     expect(container.textContent).toContain("settings, queues, and history stay on this device");
   });
@@ -1853,5 +1858,343 @@ describe("Downloader UI and Go API integration", () => {
     expect(button("Save")).toBeUndefined();
     expect(button("Remove file")).toBeUndefined();
     expect([...container.querySelectorAll("button")].filter(item => item.textContent.trim() === "Delete entire download")).toHaveLength(1);
+  });
+  test("invalid link inspection preserves existing drafts and batch failures keep successful results", async () => {
+    await remount();
+    await connect();
+    await setInput(container.querySelector("#video-url"), "https://www.youtube.com/watch?v=abcdefghijk");
+    await click(button("View options"));
+    expect(container.textContent).toContain("Test playlist");
+    await setInput(container.querySelector("#video-url"), "not-a-youtube-link");
+    await click(button("View options"));
+    expect(container.textContent).toContain("Enter a complete YouTube link");
+    expect(container.textContent).toContain("Test playlist");
+    expect(container.textContent).toContain("Add 2 to queue");
+
+    const mockedFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      if (new URL(url).pathname === "/api/inspect") {
+        const body = JSON.parse(init.body);
+        if (body.url.includes("lmnopqrstuv")) return Response.json({ error: "Video unavailable" }, { status: 422 });
+      }
+      return mockedFetch(url, init);
+    };
+    try {
+      await click(button("Multiple links"));
+      await setTextarea(container.querySelector("#video-url"), "https://www.youtube.com/watch?v=abcdefghijk\nhttps://www.youtube.com/watch?v=lmnopqrstuv");
+      await click(button("View options"));
+      expect(container.textContent).toContain("1 link could not be inspected");
+      expect(container.textContent).toContain("Video unavailable");
+      expect(container.textContent).toContain("lmnopqrstuv");
+      expect(container.textContent).toContain("1 successful result is ready");
+      expect(container.textContent).toContain("Test playlist");
+    } finally { globalThis.fetch = mockedFetch; }
+  });
+
+  test("switching link entry modes preserves inspected drafts", async () => {
+    await remount();
+    await connect();
+    await setInput(container.querySelector("#video-url"), "https://www.youtube.com/watch?v=abcdefghijk");
+    await click(button("View options"));
+    expect(container.textContent).toContain("Test playlist");
+    await click(button("Multiple links"));
+    expect(container.textContent).toContain("Test playlist");
+    expect(container.textContent).toContain("Add 2 to queue");
+    await click(button("Single link"));
+    expect(container.textContent).toContain("Test playlist");
+    expect(container.textContent).toContain("Add 2 to queue");
+  });
+
+  test("disables Vault organization controls after a write failure and surfaces collection confirmation errors", async () => {
+    rows = [{ ...job, id: "org-job", status: "completed", completedCount: 2, totalCount: 2, files: [
+      { id: "clip-a", name: "a.mp4", title: "Clip A", size: 1024, publishedAvailable: true },
+      { id: "clip-b", name: "b.mp4", title: "Clip B", size: 2048, publishedAvailable: true },
+    ] }];
+    organizationResponse = { revision: 1, favorites: [], collections: [{ id: "c_a", name: "Travel", itemKeys: [] }] };
+    await remount();
+    await connect();
+    await click(button("Vault"));
+    const favorite = container.querySelector('button[aria-label="Add favorite: Clip A"]');
+    expect(favorite.disabled).toBe(false);
+    organizationResponse.revision = 99;
+    await click(favorite);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
+    expect(container.textContent).toContain("Could not load or save your media organization");
+    const favoriteAfter = container.querySelector('button[aria-label^="Remove favorite"]') ?? container.querySelector('button[aria-label^="Add favorite"]');
+    expect(favoriteAfter.disabled).toBe(true);
+    expect(container.querySelector('button[aria-label="New collection"]').disabled).toBe(true);
+    expect(container.querySelector('button[aria-label="Rename collection Travel"]').disabled).toBe(true);
+    expect(container.querySelector('button[aria-label="Delete collection Travel"]').disabled).toBe(true);
+    await contextMenu(container.querySelector('[data-media-card][aria-label="Select Clip A"]'));
+    const favoriteMenu = [...document.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === "Add favorite" || item.textContent === "Remove favorite");
+    expect(favoriteMenu.disabled).toBe(true);
+
+    const originalConfirm = testWindow.confirm;
+    testWindow.confirm = () => { throw new Error("Native dialog unavailable"); };
+    try {
+      await act(async () => { document.body.dispatchEvent(new testWindow.Event("pointerdown", { bubbles: true })); });
+      await click(button("Reload organization"));
+      await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
+      await click(container.querySelector('button[aria-label="Delete collection Travel"]'));
+      await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
+      expect(container.textContent).toContain("Native dialog unavailable");
+      expect(container.querySelector('button[title="Travel"]')).toBeTruthy();
+    } finally { testWindow.confirm = originalConfirm; }
+  });
+
+  test("Vault search matches chapter titles and NFKC text and caps queries at 200 characters", async () => {
+    rows = [{ ...job, id: "chapter-job", status: "completed", completedCount: 1, totalCount: 1, files: [
+      { id: "chapter-file", name: "chapter.mp4", title: "Ｃａｆｅ lecture", size: 1024, publishedAvailable: true,
+        chapterTitle: "Intro Straße", chapters: [{ startMs: 0, endMs: 1000, title: "Deep Ｔｕｎｅ" }] },
+    ] }];
+    await remount();
+    await connect();
+    await click(button("Vault"));
+    const search = container.querySelector('input[aria-label="Search vault"]');
+    expect(search.getAttribute("maxlength")).toBe("200");
+    await setInput(search, "deep tune");
+    expect(container.querySelectorAll('[data-media-card]')).toHaveLength(1);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(container.querySelectorAll('[data-media-card]')).toHaveLength(1);
+    await setInput(search, "cafe");
+    expect(container.querySelectorAll('[data-media-card]')).toHaveLength(1);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(container.querySelectorAll('[data-media-card]')).toHaveLength(1);
+    await setInput(search, "a".repeat(250));
+    expect(search.value).toHaveLength(200);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(container.textContent).not.toContain("q must be 200 characters or fewer");
+    expect(requests.filter(item => item.path === "/api/library/files").every(item => {
+      const value = new URL(item.url).searchParams.get("q") || "";
+      return value.length <= 200;
+    })).toBe(true);
+  });
+
+  test("keeps every playlist source button available while a source filter is active", async () => {
+    rows = [
+      { ...job, id: "pl-a", kind: "playlist", title: "Alpha playlist", status: "completed", completedCount: 1, totalCount: 1, files: [
+        { id: "a1", name: "a1.mp4", title: "Alpha clip", size: 1024, publishedAvailable: true },
+      ] },
+      { ...job, id: "pl-b", kind: "playlist", title: "Beta playlist", status: "completed", completedCount: 1, totalCount: 1, files: [
+        { id: "b1", name: "b1.mp4", title: "Beta clip", size: 1024, publishedAvailable: true },
+      ] },
+    ];
+    await remount();
+    await connect();
+    await click(button("Vault"));
+    await click(button("Playlists"));
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    const sources = () => [...container.querySelectorAll('div[aria-label="Source playlists"] button')].map(item => item.textContent.trim()).sort();
+    expect(sources()).toEqual(["All playlists", "Alpha playlist (1 loaded)", "Beta playlist (1 loaded)"].sort());
+    await click([...container.querySelectorAll('div[aria-label="Source playlists"] button')].find(item => item.textContent.startsWith("Alpha playlist")));
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(sources()).toEqual(["All playlists", "Alpha playlist (1 loaded)", "Beta playlist (1 loaded)"].sort());
+    expect(container.textContent).toContain("Alpha clip");
+    await click([...container.querySelectorAll('div[aria-label="Source playlists"] button')].find(item => item.textContent.startsWith("Beta playlist")));
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(container.textContent).toContain("Beta clip");
+    expect(requests.some(item => item.path === "/api/library/files" && item.url.includes("source=pl-b"))).toBe(true);
+  });
+
+  test("terminal library refresh is not discarded by load more during pagination", async () => {
+    keepEventsOpen = true;
+    rows = [{ ...job, id: "race-job", status: "completed", completedCount: 60, totalCount: 60, files: Array.from({ length: 60 }, (_, index) => ({
+      id: "live-" + String(index).padStart(3, "0"), name: "live-" + String(index).padStart(3, "0") + ".mp4",
+      title: "Clip " + String(index).padStart(3, "0"), size: 1024, publishedAvailable: true,
+    })) }];
+    await remount();
+    await connect();
+    await click(button("Vault"));
+    expect(container.querySelectorAll("[data-media-card]")).toHaveLength(50);
+    const mockedFetch = globalThis.fetch;
+    let refreshRequests = 0;
+    let cursorRequests = 0;
+    let releaseRefresh;
+    globalThis.fetch = async (url, init = {}) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === "/api/library/files") {
+        if (parsed.searchParams.get("cursor")) {
+          cursorRequests++;
+          return mockedFetch(url, init);
+        }
+        if (refreshRequests++ === 0) {
+          return new Promise(resolve => { releaseRefresh = () => resolve(mockedFetch(url, init)); });
+        }
+      }
+      return mockedFetch(url, init);
+    };
+    try {
+      rows[0] = { ...rows[0], files: [...rows[0].files, { id: "new-live", name: "new.mp4", title: "New live", size: 2048, publishedAvailable: true }] };
+      await act(async () => {
+        emitLiveEvent({ type: "job-file-finalized", job: rows[0] });
+        await new Promise(resolve => setTimeout(resolve, 0));
+      });
+      expect(releaseRefresh).toBeTruthy();
+      await click(button("Load more"));
+      expect(cursorRequests).toBe(0);
+      await act(async () => { releaseRefresh(); await new Promise(resolve => setTimeout(resolve, 30)); });
+      expect(container.querySelector('[data-media-card][aria-label="Select New live"]')).toBeTruthy();
+      expect(cursorRequests).toBe(0);
+    } finally { globalThis.fetch = mockedFetch; }
+  });
+
+  test("typing a download folder draft does not restart storage checks until saved", async () => {
+    await remount();
+    const before = requests.filter(item => item.path === "/api/storage").length;
+    await click(button("Settings"));
+    const input = container.querySelector("#download-location");
+    await setInput(input, "C:\\Media\\A");
+    await setInput(input, "C:\\Media\\AB");
+    await setInput(input, "C:\\Media\\ABC");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    expect(requests.filter(item => item.path === "/api/storage").length).toBe(before);
+    await click(button("Save preferences"));
+    await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    expect(requests.filter(item => item.path === "/api/storage").length).toBeGreaterThan(before);
+  });
+
+  test("disables queue bulk header actions while busy and ignores overlapping bulk calls", async () => {
+    rows = [
+      { ...job, id: "bulk-q1", kind: "video", title: "Queued clip", status: "queued", files: [] },
+      { ...job, id: "bulk-q2", kind: "video", title: "Paused clip", status: "paused", files: [] },
+      { ...job, id: "bulk-q3", kind: "video", title: "Completed clip", status: "completed", files: [] },
+    ];
+    await remount();
+    await connect();
+    const mockedFetch = globalThis.fetch;
+    let bulkCalls = 0;
+    let releaseBulk;
+    globalThis.fetch = async (url, init = {}) => {
+      if (new URL(url).pathname === "/api/jobs/bulk" && init.method === "POST") {
+        bulkCalls++;
+        return new Promise(resolve => { releaseBulk = () => resolve(mockedFetch(url, init)); });
+      }
+      return mockedFetch(url, init);
+    };
+    try {
+      const pauseAll = button("Pause all");
+      expect(pauseAll.disabled).toBe(false);
+      expect(button("Resume all").disabled).toBe(false);
+      expect(button("Clear completed").disabled).toBe(false);
+      await act(async () => {
+        pauseAll.click();
+        pauseAll.click();
+        await new Promise(resolve => setTimeout(resolve, 0));
+      });
+      expect(bulkCalls).toBe(1);
+      expect(button("Pause all").disabled).toBe(true);
+      expect(button("Resume all").disabled).toBe(true);
+      expect(button("Clear completed").disabled).toBe(true);
+      await act(async () => { releaseBulk(); await new Promise(resolve => setTimeout(resolve, 20)); });
+      expect(bulkCalls).toBe(1);
+      expect(button("Clear completed").disabled).toBe(false);
+    } finally { globalThis.fetch = mockedFetch; }
+  });
+
+  test("preview modal makes the background inert and suppresses Vault shortcuts", async () => {
+    rows = [{ ...job, id: "modal-job", status: "completed", completedCount: 2, totalCount: 2, files: [
+      { id: "alpha", name: "alpha.mp4", title: "Alpha", size: 100, publishedAvailable: true, mimeType: "video/mp4", outputRelativePath: "alpha.mp4" },
+      { id: "beta", name: "beta.mp4", title: "Beta", size: 100, publishedAvailable: true, mimeType: "video/mp4", outputRelativePath: "beta.mp4" },
+    ] }];
+    await remount();
+    await connect();
+    await click(button("Vault"));
+    await click(container.querySelector('[data-media-card][aria-label="Select Alpha"]'));
+    expect(container.querySelector('[role="group"][aria-label="Bulk media actions"]').textContent).toContain("1 loaded media item");
+    await click(button("Preview"));
+    expect(container.querySelector('[role="dialog"]')).toBeTruthy();
+    const main = container.querySelector("main");
+    expect(main.getAttribute("aria-hidden")).toBe("true");
+    expect(main.hasAttribute("inert")).toBe(true);
+    await act(async () => {
+      testWindow.dispatchEvent(new testWindow.KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[role="group"][aria-label="Bulk media actions"]').textContent).toContain("1 loaded media item");
+    await click(button("Close"));
+    expect(main.getAttribute("aria-hidden")).toBeNull();
+    expect(main.hasAttribute("inert")).toBe(false);
+  });
+  test("Vault search clamps non-ASCII and emoji queries by UTF-8 bytes without splitting code points", async () => {
+    rows = [{ ...job, id: "unicode-job", status: "completed", completedCount: 1, totalCount: 1, files: [
+      { id: "unicode-file", name: "unicode.mp4", title: "日本語 😀 emoji", size: 1024, publishedAvailable: true },
+    ] }];
+    await remount();
+    await connect();
+    await click(button("Vault"));
+    const search = container.querySelector('input[aria-label="Search vault"]');
+    expect(search.getAttribute("maxlength")).toBe("200");
+    await setInput(search, "😀".repeat(80));
+    expect(search.value).toBe("😀".repeat(50));
+    expect(new TextEncoder().encode(search.value).length).toBe(200);
+    expect([...search.value].every(character => character === "😀")).toBe(true);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(container.textContent).not.toContain("q must be 200 characters or fewer");
+    await setInput(search, "漢".repeat(100));
+    expect(search.value).toBe("漢".repeat(66));
+    expect(new TextEncoder().encode(search.value).length).toBe(198);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(container.textContent).not.toContain("q must be 200 characters or fewer");
+    expect(requests.filter(item => item.path === "/api/library/files").every(item => {
+      const value = new URL(item.url).searchParams.get("q") || "";
+      return new TextEncoder().encode(value).length <= 200;
+    })).toBe(true);
+  });
+
+  test("Vault search folds Greek final sigma like the server", async () => {
+    rows = [{ ...job, id: "greek-job", status: "completed", completedCount: 1, totalCount: 1, files: [
+      { id: "greek-file", name: "greek.mp4", title: "Λόγος", size: 1024, publishedAvailable: true },
+    ] }];
+    await remount();
+    await connect();
+    await click(button("Vault"));
+    const search = container.querySelector('input[aria-label="Search vault"]');
+    await setInput(search, "λόγοσ");
+    expect(container.querySelectorAll("[data-media-card]")).toHaveLength(1);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(container.querySelectorAll("[data-media-card]")).toHaveLength(1);
+    await setInput(search, "ΛΌΓΟΣ");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(container.querySelectorAll("[data-media-card]")).toHaveLength(1);
+  });
+
+  test("keeps playlist source catalog across remounts, source clears, and filtered results", async () => {
+    rows = [
+      { ...job, id: "catalog-a", kind: "playlist", title: "Catalog Alpha", status: "completed", completedCount: 1, totalCount: 1, files: [
+        { id: "ca1", name: "ca1.mp4", title: "Catalog Alpha clip", size: 1024, publishedAvailable: true },
+      ] },
+      { ...job, id: "catalog-b", kind: "playlist", title: "Catalog Beta", status: "completed", completedCount: 1, totalCount: 1, files: [
+        { id: "cb1", name: "cb1.mp4", title: "Catalog Beta clip", size: 1024, publishedAvailable: true },
+      ] },
+    ];
+    await remount();
+    await connect();
+    await click(button("Vault"));
+    await click(button("Playlists"));
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    const sources = () => [...container.querySelectorAll('div[aria-label="Source playlists"] button')].map(item => item.textContent.trim()).sort();
+    const expected = ["All playlists", "Catalog Alpha (1 loaded)", "Catalog Beta (1 loaded)"].sort();
+    expect(sources()).toEqual(expected);
+    await click([...container.querySelectorAll('div[aria-label="Source playlists"] button')].find(item => item.textContent.startsWith("Catalog Alpha")));
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(sources()).toEqual(expected);
+
+    await click(button("Settings"));
+    await click(button("Vault"));
+    expect(sources()).toEqual(expected);
+    const selectedSource = [...container.querySelectorAll('div[aria-label="Source playlists"] button')].find(item => item.textContent.startsWith("Catalog Alpha"));
+    expect(selectedSource.getAttribute("aria-pressed")).toBe("true");
+    expect(container.textContent).toContain("Catalog Alpha clip");
+
+    await click([...container.querySelectorAll('div[aria-label="Source playlists"] button')].find(item => item.textContent === "All playlists"));
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(sources()).toEqual(expected);
+    expect(container.textContent).toContain("Catalog Alpha clip");
+    expect(container.textContent).toContain("Catalog Beta clip");
+
+    await setInput(container.querySelector('input[aria-label="Search vault"]'), "Catalog Alpha");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 320)));
+    expect(sources()).toEqual(expected);
+    expect(container.textContent).toContain("Catalog Alpha clip");
+    expect(container.textContent).not.toContain("Catalog Beta clip");
   });
 });

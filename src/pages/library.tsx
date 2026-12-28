@@ -3,7 +3,7 @@
  * The parent supplies paginated rows and global metadata; this view owns local
  * selection/inspector state and delegates filesystem/job mutations to callbacks.
  */
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   Activity, ArrowDownAZ, Clock3, Copy, FileAudio,
   FileText, Film, FolderOpen, Grid2X2, HardDrive, Heart, List, Music2, Plus, Pencil, Layers,
@@ -15,6 +15,8 @@ import { confirmAction } from "../lib/desktop";
 import { ContextMenuArea, type ContextMenuItem } from "../components/context-menu";
 import { addCollection, collectionNameIsAvailable, removeCollection, renameCollection, toggleCollectionItem, type MediaCollection } from "../lib/library-collections";
 import { useLibraryOrganization } from "../hooks/use-library-organization";
+import { clampLibrarySearch, maxLibrarySearchLength } from "../lib/library-search";
+import type { PlaylistSource } from "../lib/library-catalog";
 import { chooseMediaKeys, setCollectionBatch } from "../lib/library-selection";
 import {
   LibraryThumbnail, button, dateLabel, durationLabel, field, formatBytes,
@@ -30,6 +32,7 @@ type LibraryStats = {
 type LibraryJobAction = "retry" | "delete-all" | "remove-library-item" | "delete-library-file";
 type LibraryPageProps = {
   serviceReady: boolean;
+  previewOpen?: boolean;
   libraryJobs: DownloadJob[];
   visibleLibraryJobs: DownloadJob[];
   libraryTotalJobs: number;
@@ -50,7 +53,9 @@ type LibraryPageProps = {
   setLibraryLayout: (value: "grid" | "list") => void;
   libraryStats: LibraryStats;
   mediaCounts: LibraryPageResponse["mediaCounts"];
+  playlistSources: PlaylistSource[];
   onOrganizationSaved: () => void;
+  organizationRefreshKey?: number;
   hasMoreLibrary: boolean;
   loadingLibraryMore: boolean;
   loadMoreLibrary: () => void;
@@ -108,15 +113,90 @@ function stoppedJob(job: DownloadJob): boolean {
   return ["completed", "partial", "failed", "cancelled"].includes(job.status);
 }
 
-export function LibraryPage({
-  serviceReady, libraryJobs, visibleLibraryJobs, libraryTotalJobs, libraryTotalFiles, view, onViewChange, librarySearch, setLibrarySearch,
+function MediaArtwork({ item, variant, connection }: { item: MediaItem; variant: "card" | "inspector" | "list"; connection: ServiceConnection }) {
+  return (
+    <div className={"relative overflow-hidden bg-neutral-950 " + (variant === "list" ? "w-24 shrink-0 rounded-lg" : "w-full rounded-xl")}>
+      <LibraryThumbnail connection={connection} jobId={item.job.id} file={item.file}
+        audio={item.mediaType === "audio"} className="aspect-video w-full rounded-lg bg-neutral-900 object-cover" />
+      {variant !== "list" && <>
+        <span className="absolute bottom-2 right-2 rounded-md bg-black/85 px-2 py-0.5 text-xs font-semibold tabular-nums text-white">
+          {item.file.durationSeconds ? durationLabel(item.file.durationSeconds) : item.mediaType === "audio" ? "Audio" : "Video"}
+        </span>
+        {item.mediaType === "audio" && <span className="absolute left-2 top-2 rounded-md bg-black/80 p-1.5 text-rose-300"><Music2 className="size-4" aria-hidden="true" /></span>}
+      </>}
+    </div>
+  );
+}
+
+type MediaCardProps = {
+  item: MediaItem;
+  index: number;
+  active: boolean;
+  favorite: boolean;
+  favoriteDisabled: boolean;
+  layout: "grid" | "list";
+  connection: ServiceConnection;
+  onChoose: (key: string, range: boolean, additive: boolean) => void;
+  onOpen: (item: MediaItem) => void;
+  onToggleFavorite: (key: string) => void;
+  onKeyDown: (event: ReactKeyboardEvent<HTMLElement>, item: MediaItem, index: number) => void;
+  onOpenContext: (item: MediaItem) => void;
+  getMenu: (item: MediaItem) => ContextMenuItem[];
+};
+
+const MediaCard = memo(function MediaCard({
+  item, index, active, favorite, favoriteDisabled, layout, connection, onChoose, onOpen, onToggleFavorite, onKeyDown, onOpenContext, getMenu,
+}: MediaCardProps) {
+  return <ContextMenuArea label={`Media: ${item.title}`} items={() => getMenu(item)} onOpen={() => onOpenContext(item)}>
+    <div className={layout === "list" ? "group relative flex min-w-0 items-center gap-2" : "group relative h-full min-w-0"}>
+      <article data-media-card role="button" tabIndex={0} aria-pressed={active}
+        aria-label={"Select " + item.title}
+        onClick={event => onChoose(item.key, event.shiftKey, event.ctrlKey || event.metaKey)}
+        onDoubleClick={() => onOpen(item)}
+        onKeyDown={event => {
+          if (event.target !== event.currentTarget) return;
+          onKeyDown(event, item, index);
+        }}
+        className={"group relative min-w-0 cursor-pointer rounded-2xl border bg-[#191a20] p-2.5 transition-colors focus-visible:outline-2 focus-visible:outline-rose-400 " +
+          (active ? "border-rose-500 shadow-[0_0_0_1px_rgba(244,63,94,.25)]" : "border-neutral-800 hover:border-neutral-600") +
+          (layout === "list" ? " flex flex-1 items-center gap-3" : " h-full")}>
+        <MediaArtwork item={item} variant={layout === "list" ? "list" : "card"} connection={connection} />
+        <div className={"min-w-0 " + (layout === "list" ? "flex-1" : "px-1 pb-1 pt-3")}>
+          <h3 className={"font-semibold leading-snug text-white " + (layout === "list" ? "truncate text-sm" : "line-clamp-2 min-h-10 text-[13px]")}
+            title={item.title}>{item.title}</h3>
+          <p className="mt-1 truncate text-xs text-neutral-400" title={item.channel}>{item.channel}</p>
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-neutral-400">
+            {item.mediaType === "audio" ? <FileAudio className="size-3.5 text-rose-400" aria-label="Audio" /> : <Film className="size-3.5 text-rose-400" aria-label="Video" />}
+            {item.file.height ? <span>{item.file.height}p</span> : null}
+            <span>{formatBytes(item.file.size)}</span>
+            <span>{mediaFormat(item.file)}</span>
+          </div>
+          {!item.available && <p className="mt-1 text-xs text-amber-300">File unavailable</p>}
+        </div>
+      </article>
+      <button type="button" title={favorite ? "Remove favorite" : "Add favorite"}
+        aria-label={(favorite ? "Remove favorite: " : "Add favorite: ") + item.title}
+        aria-pressed={favorite}
+        disabled={favoriteDisabled}
+        onClick={event => { event.stopPropagation(); onToggleFavorite(item.key); }}
+        className={(layout === "grid" ? "absolute " : "shrink-0 ") + "rounded-full bg-black/75 p-2 text-neutral-300 hover:bg-neutral-700 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-40 " +
+          (layout === "grid" ? "right-4 top-4 " : "") + (favorite ? "text-rose-400" : "")}>
+        <Heart className="size-4" fill={favorite ? "currentColor" : "none"} />
+      </button>
+    </div>
+  </ContextMenuArea>;
+});
+
+export const LibraryPage = memo(function LibraryPage({
+  serviceReady, previewOpen = false, libraryJobs, visibleLibraryJobs, libraryTotalJobs, libraryTotalFiles, view, onViewChange, librarySearch, setLibrarySearch,
   libraryFilter, setLibraryFilter, libraryCategory, setLibraryCategory,
   libraryChannel, setLibraryChannel, libraryCategories, libraryChannels,
-  libraryLayout, setLibraryLayout, libraryStats, mediaCounts: counts, onOrganizationSaved, hasMoreLibrary, loadingLibraryMore,
+  libraryLayout, setLibraryLayout, libraryStats, mediaCounts: counts, playlistSources, onOrganizationSaved, organizationRefreshKey = 0, hasMoreLibrary, loadingLibraryMore,
   loadMoreLibrary, connection, busyAction, previewFile, filesystemAction, jobAction, bulkForgetLibraryItems,
 }: LibraryPageProps) {
   const [section, setSection] = useState<LibrarySection>(() => view.favorites ? "favorites" : view.recent ? "recent" : view.playlists ? "playlists" : "all");
-  const { favorites, collections, ready: organizationReady, error: organizationError, toggleFavorite, setFavoritesForKeys, setCollections, reload: reloadOrganization } = useLibraryOrganization(connection, onOrganizationSaved);
+  const { favorites, collections, ready: organizationReady, writable: organizationWritable, error: organizationError, toggleFavorite, setFavoritesForKeys, setCollections, reload: reloadOrganization } = useLibraryOrganization(connection, onOrganizationSaved, serviceReady);
+  const canOrganize = organizationReady && organizationWritable;
   const [sort, setSort] = useState<SortMode>(storedSort);
   const [selectedKey, setSelectedKey] = useState("");
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
@@ -139,8 +219,15 @@ export function LibraryPage({
     try { window.localStorage.setItem(sortStorageKey, sort); }
     catch { /* Sorting remains available within this session. */ }
   }, [sort]);
+  const organizationRefreshRef = useRef(organizationRefreshKey);
+  useEffect(() => {
+    if (organizationRefreshKey === organizationRefreshRef.current) return;
+    organizationRefreshRef.current = organizationRefreshKey;
+    reloadOrganization();
+  }, [organizationRefreshKey, reloadOrganization]);
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      if (previewOpen) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
         event.preventDefault();
         searchRef.current?.focus();
@@ -151,35 +238,36 @@ export function LibraryPage({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [previewOpen]);
 
   const loaded = useMemo(() => mediaItems(visibleLibraryJobs), [visibleLibraryJobs]);
   const activeCollection = collections.find(collection => collection.id === activeCollectionID);
-  const playlistJobs = [...new Map(libraryJobs.filter(job => job.kind === "playlist" && job.files.length > 0).map(job => [job.id, job])).values()];
-  const playlistLoadedCounts = new Map<string, number>();
-  for (const job of libraryJobs) if (job.kind === "playlist") playlistLoadedCounts.set(job.id, (playlistLoadedCounts.get(job.id) ?? 0) + job.files.length);
+  const favoriteKeys = useMemo(() => new Set(favorites), [favorites]);
+  const collectionKeySets = useMemo(() => new Map(collections.map(collection => [collection.id, new Set(collection.itemKeys)])), [collections]);
   const filtered = useMemo(() => {
-    const collection = collections.find(entry => entry.id === activeCollectionID);
+    const collectionKeys = activeCollectionID ? collectionKeySets.get(activeCollectionID) : undefined;
     const visible = loaded.filter(item => {
-      if (collection && !collection.itemKeys.includes(item.key)) return false;
+      if (activeCollectionID && !collectionKeys?.has(item.key)) return false;
       if (section === "playlists" && (item.job.kind !== "playlist" || (selectedPlaylistID && item.job.id !== selectedPlaylistID))) return false;
-      if (section === "favorites" && !favorites.includes(item.key)) return false;
+      if (section === "favorites" && !favoriteKeys.has(item.key)) return false;
       return true;
     });
     return visible;
-  }, [loaded, section, favorites, collections, activeCollectionID, selectedPlaylistID]);
+  }, [loaded, section, favoriteKeys, collectionKeySets, activeCollectionID, selectedPlaylistID]);
   const visibleKeys = useMemo(() => filtered.map(item => item.key), [filtered]);
-  const selectedKeysInView = new Set(selectedKeys);
-  const bulkSelected = filtered.filter(item => selectedKeysInView.has(item.key));
-  const bulkKeys = bulkSelected.map(item => item.key);
+  const selectedKeysInView = useMemo(() => new Set(selectedKeys), [selectedKeys]);
+  const bulkSelected = useMemo(() => filtered.filter(item => selectedKeysInView.has(item.key)), [filtered, selectedKeysInView]);
+  const bulkKeys = useMemo(() => bulkSelected.map(item => item.key), [bulkSelected]);
   const canForgetBulk = bulkSelected.length > 0 && bulkSelected.length <= 100 && bulkSelected.every(item => stoppedJob(item.job));
   const selectedCollection = collections.find(collection => collection.id === bulkCollectionID);
-  const canFavoriteBulk = organizationReady && favorites.length + bulkKeys.filter(key => !favorites.includes(key)).length <= 10000;
-  const canAddToCollection = organizationReady && Boolean(selectedCollection) &&
-    (selectedCollection?.itemKeys.length || 0) + bulkKeys.filter(key => !selectedCollection?.itemKeys.includes(key)).length <= 10000;
+  const selectedCollectionKeys = selectedCollection ? collectionKeySets.get(selectedCollection.id) : undefined;
+  const canFavoriteBulk = canOrganize && favorites.length + bulkKeys.filter(key => !favoriteKeys.has(key)).length <= 10000;
+  const canAddToCollection = canOrganize && Boolean(selectedCollection) &&
+    (selectedCollection?.itemKeys.length || 0) + bulkKeys.filter(key => !selectedCollectionKeys?.has(key)).length <= 10000;
   const selected = filtered.find(item => item.key === selectedKey) || filtered[0];
   useEffect(() => {
     function onLibraryKeys(event: KeyboardEvent) {
+      if (previewOpen) return;
       const focused = document.activeElement;
       if (focused instanceof HTMLElement && focused.closest("input, textarea, select, [contenteditable='true']")) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
@@ -196,7 +284,7 @@ export function LibraryPage({
     }
     window.addEventListener("keydown", onLibraryKeys);
     return () => window.removeEventListener("keydown", onLibraryKeys);
-  }, [filtered, selectedKeys.length, visibleKeys]);
+  }, [filtered, previewOpen, selectedKeys.length, visibleKeys]);
   function chooseItem(key: string, range: boolean, additive: boolean) {
     setSelectedKeys(previous => chooseMediaKeys(visibleKeys, previous, key, selectionAnchor || selectedKey, { range, additive }));
     if (!range) setSelectionAnchor(key);
@@ -208,7 +296,7 @@ export function LibraryPage({
     setSelectionAnchor("");
   }
   function updateSelectedCollection(add: boolean) {
-    if (!organizationReady || !selectedCollection || !bulkKeys.length) return;
+    if (!canOrganize || !selectedCollection || !bulkKeys.length) return;
     if (add && !canAddToCollection) return;
     setCollections(previous => previous.map(collection => {
       if (collection.id !== selectedCollection.id) return collection;
@@ -296,6 +384,10 @@ export function LibraryPage({
   }
   function createCollection(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!canOrganize) {
+      setCollectionError("Vault organization is not ready for changes. Reload and try again.");
+      return;
+    }
     if (!collectionNameIsAvailable(collections, newCollectionName)) {
       setCollectionError("Choose a unique collection name (up to 80 characters).");
       return;
@@ -309,6 +401,10 @@ export function LibraryPage({
   }
   function saveCollectionRename(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!canOrganize) {
+      setCollectionError("Vault organization is not ready for changes. Reload and try again.");
+      return;
+    }
     if (!collectionNameIsAvailable(collections, renamedCollectionName, renameCollectionID)) {
       setCollectionError("Choose a unique collection name (up to 80 characters).");
       return;
@@ -319,7 +415,17 @@ export function LibraryPage({
     setCollectionError("");
   }
   async function deleteCollection(collection: MediaCollection) {
-    const confirmed = await confirmAction('Delete collection "' + collection.name + '"? The downloaded files are not affected.');
+    if (!canOrganize) {
+      setCollectionError("Vault organization is not ready for changes. Reload and try again.");
+      return;
+    }
+    let confirmed: boolean;
+    try {
+      confirmed = await confirmAction('Delete collection "' + collection.name + '"? The downloaded files are not affected.');
+    } catch (error) {
+      setCollectionError(error instanceof Error ? userFacingMessage(error.message) : "Could not confirm collection deletion.");
+      return;
+    }
     if (!confirmed) return;
     setCollections(previous => removeCollection(previous, collection.id));
     if (activeCollectionID === collection.id) browseCollection("");
@@ -343,13 +449,16 @@ export function LibraryPage({
         label, disabled: busy || !item.available || !item.file.outputRelativePath, action: () => fileAction(item, action),
       })),
       { label: "Show details", action: () => { setSelectedKey(item.key); setInspectorOpen(true); } },
-      { label: favorites.includes(item.key) ? "Remove favorite" : "Add favorite", disabled: !organizationReady,
+      { label: favoriteKeys.has(item.key) ? "Remove favorite" : "Add favorite", disabled: !canOrganize,
         action: () => toggleFavorite(item.key) },
-      ...collections.map(collection => ({
-        label: `${collection.itemKeys.includes(item.key) ? "Remove from" : "Add to"} collection: ${collection.name}`,
-        disabled: !organizationReady || (!collection.itemKeys.includes(item.key) && collection.itemKeys.length >= 10000),
-        action: () => setCollections(previous => toggleCollectionItem(previous, collection.id, item.key, !collection.itemKeys.includes(item.key))),
-      })),
+      ...collections.map(collection => {
+        const member = collectionKeySets.get(collection.id)?.has(item.key) ?? false;
+        return {
+          label: `${member ? "Remove from" : "Add to"} collection: ${collection.name}`,
+          disabled: !canOrganize || (!member && collection.itemKeys.length >= 10000),
+          action: () => setCollections(previous => toggleCollectionItem(previous, collection.id, item.key, !member)),
+        };
+      }),
       ...(["partial", "failed", "cancelled"].includes(item.job.status)
         ? [{ label: "Retry job", disabled: busy, action: () => jobAction(item.job, "retry") }] : []),
       { label: "Forget item", disabled: busy || !stoppedJob(item.job), danger: true, action: () => jobAction(item.job, "remove-library-item", item.file.id) },
@@ -362,16 +471,54 @@ export function LibraryPage({
     if (!selectedKeysInView.has(item.key) || bulkSelected.length < 2) return mediaMenu(item);
     return [
       { label: `Favorite ${bulkSelected.length} selected items`, disabled: !canFavoriteBulk, action: () => setFavoritesForKeys(bulkKeys, true) },
-      { label: "Remove selected favorites", disabled: !organizationReady, action: () => setFavoritesForKeys(bulkKeys, false) },
-      ...collections.flatMap(collection => ([true, false] as const).map(add => ({
-        label: `${add ? "Add selection to" : "Remove selection from"}: ${collection.name}`,
-        disabled: !organizationReady || (add && collection.itemKeys.length + bulkKeys.filter(key => !collection.itemKeys.includes(key)).length > 10000),
-        action: () => setCollections(previous => previous.map(value => value.id === collection.id ? { ...value, itemKeys: setCollectionBatch(value.itemKeys, bulkKeys, add) } : value)),
-      }))),
+      { label: "Remove selected favorites", disabled: !canOrganize, action: () => setFavoritesForKeys(bulkKeys, false) },
+      ...collections.flatMap(collection => ([true, false] as const).map(add => {
+        const memberKeys = collectionKeySets.get(collection.id);
+        return {
+          label: `${add ? "Add selection to" : "Remove selection from"}: ${collection.name}`,
+          disabled: !canOrganize || (add && collection.itemKeys.length + bulkKeys.filter(key => !memberKeys?.has(key)).length > 10000),
+          action: () => setCollections(previous => previous.map(value => value.id === collection.id ? { ...value, itemKeys: setCollectionBatch(value.itemKeys, bulkKeys, add) } : value)),
+        };
+      })),
       { label: `Forget ${bulkSelected.length} selected items`, disabled: Boolean(busyAction) || !canForgetBulk, danger: true, action: forgetSelectedMedia },
       { label: "Clear selection", action: clearSelection },
     ];
   }
+
+  const cardStateRef = useRef({ filtered, visibleKeys, chooseItem, openItem, selectedKeysInView });
+  useEffect(() => {
+    cardStateRef.current = { filtered, visibleKeys, chooseItem, openItem, selectedKeysInView };
+  });
+  const stableChooseItem = useCallback((key: string, range: boolean, additive: boolean) => {
+    cardStateRef.current.chooseItem(key, range, additive);
+  }, []);
+  const stableOpenItem = useCallback((item: MediaItem) => {
+    cardStateRef.current.openItem(item);
+  }, []);
+  const stableToggleFavorite = useCallback((key: string) => toggleFavorite(key), [toggleFavorite]);
+  const handleCardKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>, item: MediaItem, index: number) => {
+    const state = cardStateRef.current;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown" || event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const nextIndex = Math.max(0, Math.min(state.filtered.length - 1,
+        index + (event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1)));
+      const next = state.filtered[nextIndex];
+      if (!next) return;
+      state.chooseItem(next.key, event.shiftKey, event.ctrlKey || event.metaKey);
+      mediaGridRef.current?.querySelectorAll<HTMLElement>("[data-media-card]")[nextIndex]?.focus();
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      state.chooseItem(item.key, event.shiftKey, event.ctrlKey || event.metaKey);
+      if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey) state.openItem(item);
+    }
+  }, []);
+  const stableOpenContext = useCallback((item: MediaItem) => {
+    const state = cardStateRef.current;
+    if (!state.selectedKeysInView.has(item.key)) state.chooseItem(item.key, false, false);
+  }, []);
+  const itemMenuRef = useRef(itemMenu);
+  useEffect(() => { itemMenuRef.current = itemMenu; });
+  const stableGetMenu = useCallback((item: MediaItem) => itemMenuRef.current(item), []);
 
   const sidebarButton = (label: string, Icon: typeof Film, count: number | null, active: boolean, onClick: () => void) => (
     <button type="button" onClick={onClick} aria-current={active ? "page" : undefined}
@@ -383,25 +530,12 @@ export function LibraryPage({
     </button>
   );
 
-  const artwork = (item: MediaItem, variant: "card" | "inspector" | "list") => (
-    <div className={"relative overflow-hidden bg-neutral-950 " + (variant === "list" ? "w-24 shrink-0 rounded-lg" : "w-full rounded-xl")}>
-      <LibraryThumbnail connection={connection} jobId={item.job.id} file={item.file}
-        audio={item.mediaType === "audio"} className="aspect-video w-full rounded-lg bg-neutral-900 object-cover" />
-      {variant !== "list" && <>
-        <span className="absolute bottom-2 right-2 rounded-md bg-black/85 px-2 py-0.5 text-xs font-semibold tabular-nums text-white">
-          {item.file.durationSeconds ? durationLabel(item.file.durationSeconds) : item.mediaType === "audio" ? "Audio" : "Video"}
-        </span>
-        {item.mediaType === "audio" && <span className="absolute left-2 top-2 rounded-md bg-black/80 p-1.5 text-rose-300"><Music2 className="size-4" aria-hidden="true" /></span>}
-      </>}
-    </div>
-  );
-
   return (
     <ContextMenuArea label="Vault" items={[
       { label: libraryLayout === "grid" ? "Switch to list view" : "Switch to grid view", action: () => setLibraryLayout(libraryLayout === "grid" ? "list" : "grid") },
       { label: "Clear filters", disabled: !filtersActive, action: resetFilters },
       { label: "Select all visible media", disabled: !filtered.length, action: () => { setSelectedKeys(visibleKeys); setSelectionAnchor(visibleKeys[0] || ""); setSelectedKey(visibleKeys[0] || ""); } },
-      { label: "New collection", disabled: !organizationReady, action: () => { setShowCollectionForm(true); setCollectionError(""); } },
+      { label: "New collection", disabled: !canOrganize, action: () => { setShowCollectionForm(true); setCollectionError(""); } },
     ]}><section aria-labelledby="library-heading" className="min-w-0" tabIndex={0}>
       <div className={"grid items-start gap-4 lg:grid-cols-[188px_minmax(0,1fr)] " +
         (inspectorOpen && selected ? "xl:grid-cols-[188px_minmax(0,1fr)_310px]" : "")}>
@@ -427,35 +561,35 @@ export function LibraryPage({
           <div className="mt-5 border-t border-neutral-800 pt-4">
             <div className="mb-2 flex items-center justify-between px-3">
               <p className="text-xs font-bold uppercase tracking-[.16em] text-neutral-500">Collections</p>
-              <button type="button" title="New collection" aria-label="New collection" onClick={() => { setShowCollectionForm(previous => !previous); setCollectionError(""); }}
-                className="rounded-md p-1.5 text-rose-400 hover:bg-neutral-800"><Plus className="size-4" /></button>
+              <button type="button" title="New collection" aria-label="New collection" disabled={!canOrganize} onClick={() => { setShowCollectionForm(previous => !previous); setCollectionError(""); }}
+                className="rounded-md p-1.5 text-rose-400 hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"><Plus className="size-4" /></button>
             </div>
             {collections.map(collection => <ContextMenuArea key={collection.id} label={`Collection: ${collection.name}`} items={[
               { label: "Open collection", action: () => browseCollection(collection.id) },
-              { label: "Rename collection", disabled: !organizationReady, action: () => { setRenameCollectionID(collection.id); setRenamedCollectionName(collection.name); setCollectionError(""); } },
-              { label: "Delete collection", disabled: !organizationReady, danger: true, action: () => deleteCollection(collection) },
+              { label: "Rename collection", disabled: !canOrganize, action: () => { setRenameCollectionID(collection.id); setRenamedCollectionName(collection.name); setCollectionError(""); } },
+              { label: "Delete collection", disabled: !canOrganize, danger: true, action: () => deleteCollection(collection) },
             ]}><div className="group flex items-center gap-0.5">
               <button type="button" aria-pressed={activeCollectionID === collection.id} onClick={() => browseCollection(collection.id)}
                 title={collection.name} className={"min-w-0 flex-1 truncate rounded-lg px-3 py-2 text-left text-xs " + (activeCollectionID === collection.id ? "bg-rose-600/20 text-rose-200" : "text-neutral-400 hover:bg-neutral-800")}>
                 {collection.name}
               </button>
-              <button type="button" aria-label={"Rename collection " + collection.name} title="Rename collection"
+              <button type="button" aria-label={"Rename collection " + collection.name} title="Rename collection" disabled={!canOrganize}
                 onClick={() => { setRenameCollectionID(collection.id); setRenamedCollectionName(collection.name); setCollectionError(""); }}
-                className="rounded-md p-1 text-neutral-500 hover:bg-neutral-800 hover:text-white"><Pencil className="size-3.5" /></button>
-              <button type="button" aria-label={"Delete collection " + collection.name} title="Delete collection"
+                className="rounded-md p-1 text-neutral-500 hover:bg-neutral-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"><Pencil className="size-3.5" /></button>
+              <button type="button" aria-label={"Delete collection " + collection.name} title="Delete collection" disabled={!canOrganize}
                 onClick={() => void deleteCollection(collection)}
-                className="rounded-md p-1 text-neutral-500 hover:bg-red-900/40 hover:text-rose-300"><Trash2 className="size-3.5" /></button>
+                className="rounded-md p-1 text-neutral-500 hover:bg-red-900/40 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-40"><Trash2 className="size-3.5" /></button>
             </div></ContextMenuArea>)}
             {collections.length === 0 && <p className="px-3 text-xs text-neutral-500">Create a personal collection.</p>}
             {showCollectionForm && <form onSubmit={createCollection} className="mt-2 space-y-2 px-2">
-              <input aria-label="Collection name" autoFocus maxLength={80} value={newCollectionName} onChange={event => setNewCollectionName(event.target.value)}
+              <input aria-label="Collection name" autoFocus maxLength={80} disabled={!canOrganize} value={newCollectionName} onChange={event => setNewCollectionName(event.target.value)}
                 placeholder="Collection name" className={field + " px-2 py-2 text-xs"} />
-              <button type="submit" className={button + " w-full"}><Plus className="size-3.5" />Create collection</button>
+              <button type="submit" disabled={!canOrganize} className={button + " w-full"}><Plus className="size-3.5" />Create collection</button>
             </form>}
             {renameCollectionID && <form onSubmit={saveCollectionRename} className="mt-2 space-y-2 px-2">
-              <input aria-label="Rename collection" maxLength={80} value={renamedCollectionName} onChange={event => setRenamedCollectionName(event.target.value)}
+              <input aria-label="Rename collection" maxLength={80} disabled={!canOrganize} value={renamedCollectionName} onChange={event => setRenamedCollectionName(event.target.value)}
                 className={field + " px-2 py-2 text-xs"} />
-              <button type="submit" className={button + " w-full"}>Save collection name</button>
+              <button type="submit" disabled={!canOrganize} className={button + " w-full"}>Save collection name</button>
             </form>}
             {collectionError && <p role="alert" className="mt-2 px-2 text-xs text-rose-300">{collectionError}</p>}
             <p className="mt-3 px-3 text-xs leading-5 text-neutral-300">Personal collections are stored on this device. Files are never moved.</p>
@@ -469,7 +603,7 @@ export function LibraryPage({
 
         <div className="min-w-0 space-y-4">
           {organizationError && <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-amber-700/60 bg-amber-950/40 px-4 py-3 text-xs text-amber-200">
-            <span>Could not save your media organization: {organizationError}. Changes are paused to prevent overwriting another window.</span>
+            <span>Could not load or save your media organization: {organizationError}. Changes are paused to prevent overwriting another window.</span>
             <button type="button" className={button} onClick={reloadOrganization}>Reload organization</button>
           </div>}
           {!organizationReady && !organizationError && <p role="status" className="text-xs text-neutral-400">Loading saved collections and favorites…</p>}
@@ -491,13 +625,13 @@ export function LibraryPage({
                 {collections.map(collection => <option key={collection.id} value={"collection:" + collection.id}>{collection.name}</option>)}
               </select>
             </label>
-            <button type="button" className={button} onClick={() => { setShowCollectionForm(previous => !previous); setCollectionError(""); }}>
+            <button type="button" className={button} disabled={!canOrganize} onClick={() => { setShowCollectionForm(previous => !previous); setCollectionError(""); }}>
               <Plus className="size-4" />Collection
             </button>
             {showCollectionForm && <form onSubmit={createCollection} className="flex w-full items-center gap-2">
-              <input aria-label="Collection name on mobile" autoFocus maxLength={80} value={newCollectionName}
+              <input aria-label="Collection name on mobile" autoFocus maxLength={80} disabled={!canOrganize} value={newCollectionName}
                 onChange={event => setNewCollectionName(event.target.value)} placeholder="New collection name" className={field + " min-w-0 py-2"} />
-              <button type="submit" className={button}>Create</button>
+              <button type="submit" disabled={!canOrganize} className={button}>Create</button>
             </form>}
             {collectionError && <p role="alert" className="w-full text-xs text-rose-300">{collectionError}</p>}
           </div>
@@ -524,8 +658,8 @@ export function LibraryPage({
             <div className="flex flex-wrap items-center gap-2">
               <label className="relative min-w-[180px] flex-1">
                 <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-neutral-500" aria-hidden="true" />
-                <input ref={searchRef} aria-label="Search vault" className={field + " py-2.5 pl-10"}
-                  value={librarySearch} onChange={event => setLibrarySearch(event.target.value)}
+                <input ref={searchRef} aria-label="Search vault" maxLength={maxLibrarySearchLength} className={field + " py-2.5 pl-10"}
+                  value={librarySearch} onChange={event => setLibrarySearch(clampLibrarySearch(event.target.value))}
                   placeholder="Search titles, channels, or filenames" />
               </label>
               <button type="button" onClick={() => setShowFilters(value => !value)} aria-expanded={showFilters}
@@ -583,12 +717,12 @@ export function LibraryPage({
                 {libraryChannels.map(([channel, count]) => <option key={channel} value={channel}>{channel} ({count})</option>)}
               </select>
             </div>
-            {section === "playlists" && playlistJobs.length > 0 && <div aria-label="Source playlists" className="flex flex-wrap gap-2 border-t border-neutral-800 pt-3">
+            {section === "playlists" && (playlistSources.length > 0 || Boolean(selectedPlaylistID || view.source)) && <div aria-label="Source playlists" className="flex flex-wrap gap-2 border-t border-neutral-800 pt-3">
               <button type="button" aria-pressed={!selectedPlaylistID} onClick={() => browsePlaylist("")}
                 className={button}>All playlists</button>
-              {playlistJobs.map(job => <button type="button" key={job.id} aria-pressed={selectedPlaylistID === job.id}
-                className={button + (selectedPlaylistID === job.id ? " border-rose-500 text-rose-200" : "")}
-                onClick={() => browsePlaylist(job.id)}>{job.title} ({playlistLoadedCounts.get(job.id) || 0} loaded)</button>)}
+              {playlistSources.map(source => <button type="button" key={source.id} aria-pressed={selectedPlaylistID === source.id}
+                className={button + (selectedPlaylistID === source.id ? " border-rose-500 text-rose-200" : "")}
+                onClick={() => browsePlaylist(source.id)}>{source.title} ({source.loaded} loaded)</button>)}
             </div>}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-500">
               <p>{filtered.length} visible · {libraryJobs.length} of {libraryTotalFiles} matching media loaded across {libraryTotalJobs} sources</p>
@@ -609,16 +743,16 @@ export function LibraryPage({
                 disabled={!canFavoriteBulk || Boolean(busyAction)}
                 onClick={() => setFavoritesForKeys(bulkKeys, true)}><Heart className="size-3.5" />Favorite selected</button>
               <button type="button" className={button} aria-label="Unfavorite selected media"
-                disabled={!organizationReady || Boolean(busyAction)}
+                disabled={!canOrganize || Boolean(busyAction)}
                 onClick={() => setFavoritesForKeys(bulkKeys, false)}>Remove favorites</button>
-              <select aria-label="Bulk collection" className={field + " w-auto min-w-40 py-2 text-xs"}
+              <select aria-label="Bulk collection" disabled={!canOrganize || Boolean(busyAction)} className={field + " w-auto min-w-40 py-2 text-xs"}
                 value={bulkCollectionID} onChange={event => setBulkCollectionID(event.target.value)}>
                 <option value="">Choose a collection</option>
                 {collections.map(collection => <option key={collection.id} value={collection.id}>{collection.name}</option>)}
               </select>
               <button type="button" className={button} disabled={!canAddToCollection || Boolean(busyAction)}
                 onClick={() => updateSelectedCollection(true)}>Add to collection</button>
-              <button type="button" className={button} disabled={!selectedCollection || !organizationReady || Boolean(busyAction)}
+              <button type="button" className={button} disabled={!selectedCollection || !canOrganize || Boolean(busyAction)}
                 onClick={() => updateSelectedCollection(false)}>Remove from collection</button>
               <button type="button" className={button + " border-red-900/70 text-red-300 hover:bg-red-950/40"}
                 disabled={Boolean(busyAction) || !canForgetBulk}
@@ -651,51 +785,12 @@ export function LibraryPage({
               : "flex flex-col gap-2"}>
               {filtered.map((item, index) => {
                 const active = selectedKeys.length ? selectedKeysInView.has(item.key) : selected?.key === item.key;
-                return <ContextMenuArea key={item.key} label={`Media: ${item.title}`} items={itemMenu(item)} onOpen={() => {
-                  if (!selectedKeysInView.has(item.key)) chooseItem(item.key, false, false);
-                }}><article data-media-card role="button" tabIndex={0} aria-pressed={active}
-                  aria-label={"Select " + item.title}
-                  onClick={event => chooseItem(item.key, event.shiftKey, event.ctrlKey || event.metaKey)}
-                  onDoubleClick={() => openItem(item)}
-                  onKeyDown={event => {
-                    if (event.target !== event.currentTarget) return;
-                    if (event.key === "ArrowRight" || event.key === "ArrowDown" || event.key === "ArrowLeft" || event.key === "ArrowUp") {
-                      event.preventDefault();
-                      const nextIndex = Math.max(0, Math.min(filtered.length - 1,
-                        index + (event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1)));
-                      chooseItem(filtered[nextIndex].key, event.shiftKey, event.ctrlKey || event.metaKey);
-                      mediaGridRef.current?.querySelectorAll<HTMLElement>("[data-media-card]")[nextIndex]?.focus();
-                    } else if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      chooseItem(item.key, event.shiftKey, event.ctrlKey || event.metaKey);
-                      if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey) openItem(item);
-                    }
-                  }}
-                  className={"group relative min-w-0 cursor-pointer rounded-2xl border bg-[#191a20] p-2.5 transition-colors focus-visible:outline-2 focus-visible:outline-rose-400 " +
-                    (active ? "border-rose-500 shadow-[0_0_0_1px_rgba(244,63,94,.25)]" : "border-neutral-800 hover:border-neutral-600") +
-                    (libraryLayout === "list" ? " flex items-center gap-3" : "")}>
-                  {artwork(item, libraryLayout === "list" ? "list" : "card")}
-                  <div className={"min-w-0 " + (libraryLayout === "list" ? "flex-1" : "px-1 pb-1 pt-3")}>
-                    <h3 className={"font-semibold leading-snug text-white " + (libraryLayout === "list" ? "truncate text-sm" : "line-clamp-2 min-h-10 text-[13px]")}
-                      title={item.title}>{item.title}</h3>
-                    <p className="mt-1 truncate text-xs text-neutral-400" title={item.channel}>{item.channel}</p>
-                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-neutral-400">
-                      {item.mediaType === "audio" ? <FileAudio className="size-3.5 text-rose-400" aria-label="Audio" /> : <Film className="size-3.5 text-rose-400" aria-label="Video" />}
-                      {item.file.height ? <span>{item.file.height}p</span> : null}
-                      <span>{formatBytes(item.file.size)}</span>
-                      <span>{mediaFormat(item.file)}</span>
-                    </div>
-                    {!item.available && <p className="mt-1 text-xs text-amber-300">File unavailable</p>}
-                  </div>
-                  <button type="button" title={favorites.includes(item.key) ? "Remove favorite" : "Add favorite"}
-                    aria-label={(favorites.includes(item.key) ? "Remove favorite: " : "Add favorite: ") + item.title}
-                    aria-pressed={favorites.includes(item.key)}
-                    onClick={event => { event.stopPropagation(); toggleFavorite(item.key); }}
-                    className={(libraryLayout === "grid" ? "absolute" : "") + " rounded-full bg-black/75 p-2 text-neutral-300 hover:bg-neutral-700 hover:text-rose-300 " +
-                      (libraryLayout === "grid" ? "right-4 top-4 " : "") + (favorites.includes(item.key) ? "text-rose-400" : "")}>
-                    <Heart className="size-4" fill={favorites.includes(item.key) ? "currentColor" : "none"} />
-                  </button>
-                </article></ContextMenuArea>;
+                return <MediaCard key={item.key} item={item} index={index} active={active}
+                  favorite={favoriteKeys.has(item.key)} favoriteDisabled={!canOrganize}
+                  layout={libraryLayout} connection={connection}
+                  onChoose={stableChooseItem} onOpen={stableOpenItem}
+                  onToggleFavorite={stableToggleFavorite} onKeyDown={handleCardKeyDown}
+                  onOpenContext={stableOpenContext} getMenu={stableGetMenu} />;
               })}
             </div>
           )}
@@ -711,7 +806,7 @@ export function LibraryPage({
             <p className="text-xs font-bold uppercase tracking-widest text-neutral-400">Media details</p>
             <button type="button" onClick={() => setInspectorOpen(false)} aria-label="Close media details" className="rounded-lg p-2 text-neutral-400 hover:bg-neutral-800 hover:text-white"><X className="size-4" /></button>
           </div>
-          {artwork(selected, "inspector")}
+          <MediaArtwork item={selected} variant="inspector" connection={connection} />
           <h3 className="mt-4 break-words text-lg font-bold leading-snug text-white">{selected.title}</h3>
           <p className="mt-1 flex items-center gap-2 text-sm text-neutral-400"><Users className="size-4 text-rose-400" />{selected.channel}</p>
           <p className="mt-1 truncate text-xs text-neutral-500" title={selected.job.title}>From {selected.job.title}</p>
@@ -740,8 +835,8 @@ export function LibraryPage({
             {collections.length === 0
               ? <p className="mt-2 text-xs text-neutral-500">Create a collection from the Vault sidebar to organize downloaded media.</p>
               : <div className="mt-2 max-h-36 space-y-1 overflow-y-auto">
-                {collections.map(collection => <label key={collection.id} className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-xs text-neutral-300 hover:bg-neutral-800">
-                  <input type="checkbox" aria-label={"Add " + selected.title + " to " + collection.name} checked={collection.itemKeys.includes(selected.key)}
+                {collections.map(collection => <label key={collection.id} className={"flex items-center gap-2 rounded-lg px-2 py-2 text-xs text-neutral-300 " + (canOrganize ? "cursor-pointer hover:bg-neutral-800" : "opacity-60")}>
+                  <input type="checkbox" aria-label={"Add " + selected.title + " to " + collection.name} disabled={!canOrganize} checked={collectionKeySets.get(collection.id)?.has(selected.key) ?? false}
                     onChange={event => setCollections(previous => toggleCollectionItem(previous, collection.id, selected.key, event.target.checked))}
                     className="accent-rose-500" />
                   <span className="min-w-0 flex-1 truncate">{collection.name}</span>
@@ -793,4 +888,4 @@ export function LibraryPage({
       <p className="sr-only">Vault shortcuts: Control or Command F to search. Control or Command A selects all visible media. Shift selects ranges, Control or Command toggles individual items, arrows navigate, Enter previews, and Escape clears selection.</p>
     </section></ContextMenuArea>
   );
-}
+});

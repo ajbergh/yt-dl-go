@@ -4,9 +4,9 @@ import { Outlet } from "react-router-dom";
 export function AppShell() {
   return (
     <div className="flex min-h-screen flex-col">
-      <main className="flex flex-1 flex-col">
+      <div className="flex flex-1 flex-col">
         <Outlet />
-      </main>
+      </div>
     </div>
   );
 }

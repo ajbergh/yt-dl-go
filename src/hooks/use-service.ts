@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { desktopBridge, reportDesktopSmokeStage } from "../lib/desktop";
+import { clampLibrarySearch } from "../lib/library-search";
 import {
   api, streamServiceEvents,
   type AppSettings, type BuildInfo, type DownloadJob, type LibraryPageResponse, type LibraryQuery, type RuntimeSettingSources, type RuntimeSettingValues, type ServiceConnection, type ServiceEvent, type ServiceHealth, type UpdateStatus,
@@ -48,7 +49,8 @@ function initialLibraryQuery(): LibraryQuery {
 /** Serialize the server view and its opaque cursor for a 50-file page. */
 function libraryPagePath(query: LibraryQuery, cursor?: string): string {
   const params = new URLSearchParams({ limit: "50", sort: query.sort || "recent" });
-  if (query.q) params.set("q", query.q);
+  const search = query.q ? clampLibrarySearch(query.q) : "";
+  if (search) params.set("q", search);
   if (query.type) params.set("type", query.type);
   if (query.category) params.set("category", query.category);
   if (query.channel) params.set("channel", query.channel);
@@ -165,14 +167,24 @@ export function useService() {
   const [libraryJobs, setLibraryJobs] = useState<DownloadJob[]>([]);
   const [libraryPage, setLibraryPage] = useState<LibraryPageResponse>(emptyLibraryPage);
   const [libraryQuery, setLibraryQueryState] = useState<LibraryQuery>(initialLibraryQuery);
+  const [libraryAppliedQuery, setLibraryAppliedQuery] = useState<LibraryQuery>(libraryQuery);
   const [loadingLibraryMore, setLoadingLibraryMore] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
+  const [committedDownloadLocation, setCommittedDownloadLocation] = useState("");
   const authoritativeSettings = useRef<AppSettings | null>(null);
   const applyServerSettings = useCallback((incoming: AppSettings) => {
     const baseline = authoritativeSettings.current;
     const next = hydratedSettings(incoming);
     authoritativeSettings.current = next;
+    setCommittedDownloadLocation(next.downloadLocation);
     setSettings(current => mergeSettingsDraft(current, baseline, next));
+  }, []);
+  // A successful Save is authoritative even if it normalizes draft fields; it
+  // also updates the committed values used by background storage checks.
+  const applySavedSettings = useCallback((incoming: AppSettings) => {
+    const next = hydratedSettings(incoming);
+    authoritativeSettings.current = next;
+    setCommittedDownloadLocation(next.downloadLocation);
   }, []);
   const [runtimeSettingSources, setRuntimeSettingSources] = useState<RuntimeSettingSources>({});
   const [runtimeSettingValues, setRuntimeSettingValues] = useState<RuntimeSettingValues>({});
@@ -187,7 +199,12 @@ export function useService() {
   const knownTaskStatuses = useRef<Map<string, Map<number, DownloadJob["status"]>>>(new Map());
   const notificationsEnabledRef = useRef(false);
   const libraryQueryRef = useRef<LibraryQuery>(libraryQuery);
-  const libraryRequestSequence = useRef(0);
+  // Query changes, refreshes, and append-page requests use distinct tokens so a
+  // stale load-more response can never discard a newer full refresh.
+  const libraryQueryVersion = useRef(0);
+  const libraryRefreshSequence = useRef(0);
+  const libraryLoadMoreSequence = useRef(0);
+  const libraryRefreshing = useRef(0);
   const libraryLoadedPages = useRef(1);
 
   const setLibraryQuery = useCallback((query: LibraryQuery) => {
@@ -196,60 +213,76 @@ export function useService() {
     if (JSON.stringify(libraryQueryRef.current) === JSON.stringify(query)) return;
     libraryLoadedPages.current = 1;
     libraryQueryRef.current = query;
+    libraryQueryVersion.current += 1;
+    libraryRefreshSequence.current += 1;
+    libraryLoadMoreSequence.current += 1;
+    setLoadingLibraryMore(false);
     setLibraryQueryState(query);
   }, []);
 
   // Reload the previously loaded depth, deduplicating job:file identities.
-  // A newer request or changed query invalidates the entire pending refresh.
+  // Refresh supersedes any pending append; a newer refresh or query change
+  // invalidates the entire pending refresh.
   const refreshLibrary = useCallback(async () => {
-    const requestID = ++libraryRequestSequence.current;
+    const requestID = ++libraryRefreshSequence.current;
+    libraryLoadMoreSequence.current += 1;
+    libraryRefreshing.current += 1;
+    const queryVersion = libraryQueryVersion.current;
     const query = libraryQueryRef.current;
     const pages = libraryLoadedPages.current;
     const jobs: DownloadJob[] = [];
     const known = new Set<string>();
-    let result: LibraryPageResponse;
+    let result: LibraryPageResponse | undefined;
     let cursor: string | undefined;
     let loadedPages = 0;
-    do {
-      const response = await api<LibraryPageResponse>(connection, libraryPagePath(query, cursor), {
-        signal: AbortSignal.timeout(10000),
-      });
-      if (requestID !== libraryRequestSequence.current || query !== libraryQueryRef.current) return [];
-      result = normalizeLibraryPage(response);
-      for (const job of result.jobs) {
-        const files = job.files.filter(file => {
-          const key = job.id + ":" + file.id;
-          if (known.has(key)) return false;
-          known.add(key);
-          return true;
+    try {
+      do {
+        const response = await api<LibraryPageResponse>(connection, libraryPagePath(query, cursor), {
+          signal: AbortSignal.timeout(10000),
         });
-        if (files.length) jobs.push({ ...job, files });
+        if (requestID !== libraryRefreshSequence.current || queryVersion !== libraryQueryVersion.current || query !== libraryQueryRef.current) return [];
+        result = normalizeLibraryPage(response);
+        for (const job of result.jobs) {
+          const files = job.files.filter(file => {
+            const key = job.id + ":" + file.id;
+            if (known.has(key)) return false;
+            known.add(key);
+            return true;
+          });
+          if (files.length) jobs.push({ ...job, files });
+        }
+        loadedPages++;
+        cursor = result.nextCursor || undefined;
+      } while (cursor && loadedPages < pages);
+      if (result && requestID === libraryRefreshSequence.current && queryVersion === libraryQueryVersion.current && query === libraryQueryRef.current) {
+        libraryLoadedPages.current = loadedPages;
+        setLoadingLibraryMore(false);
+        setLibraryJobs(jobs);
+        setLibraryPage(result);
+        setLibraryAppliedQuery(query);
       }
-      loadedPages++;
-      cursor = result.nextCursor || undefined;
-    } while (cursor && loadedPages < pages);
-    if (requestID === libraryRequestSequence.current && query === libraryQueryRef.current) {
-      libraryLoadedPages.current = loadedPages;
-      setLoadingLibraryMore(false);
-      setLibraryJobs(jobs);
-      setLibraryPage(result);
+      return jobs;
+    } finally {
+      libraryRefreshing.current = Math.max(0, libraryRefreshing.current - 1);
+      if (requestID === libraryRefreshSequence.current) setLoadingLibraryMore(false);
     }
-    return jobs;
   }, [connection]);
 
-  // Append one file page only if its request generation and query remain current.
+  // Append one file page only if no refresh superseded it and the query remains
+  // current. A refresh in flight cancels append work rather than racing it.
   const loadMoreLibrary = useCallback(async () => {
     const cursor = libraryPage.nextCursor;
-    if (!cursor || loadingLibraryMore) return;
+    if (!cursor || loadingLibraryMore || libraryRefreshing.current > 0) return;
+    const query = libraryQueryRef.current;
+    const refreshToken = libraryRefreshSequence.current;
+    const requestID = ++libraryLoadMoreSequence.current;
     setLoadingLibraryMore(true);
-    const requestID = ++libraryRequestSequence.current;
     try {
-      const query = libraryQueryRef.current;
       const response = await api<LibraryPageResponse>(connection, libraryPagePath(query, cursor), {
         signal: AbortSignal.timeout(10000),
       });
       const result = normalizeLibraryPage(response);
-      if (requestID !== libraryRequestSequence.current || query !== libraryQueryRef.current) return;
+      if (requestID !== libraryLoadMoreSequence.current || refreshToken !== libraryRefreshSequence.current || query !== libraryQueryRef.current) return;
       libraryLoadedPages.current++;
       setLibraryJobs(previous => {
         const known = new Set(previous.flatMap(job => job.files.map(file => job.id + ":" + file.id)));
@@ -264,8 +297,11 @@ export function useService() {
         return [...previous, ...additions];
       });
       setLibraryPage(result);
+      setLibraryAppliedQuery(query);
     } finally {
-      if (requestID === libraryRequestSequence.current) setLoadingLibraryMore(false);
+      if (requestID === libraryLoadMoreSequence.current && refreshToken === libraryRefreshSequence.current) {
+        setLoadingLibraryMore(false);
+      }
     }
   }, [connection, libraryPage.nextCursor, loadingLibraryMore]);
 
@@ -318,11 +354,12 @@ export function useService() {
           commit: health.commit || "unknown",
           buildDate: health.buildDate || "unknown",
         });
+        const initialAppliedQuery = libraryQueryRef.current;
         const [jobResult, libraryResult, settingResult] = await Promise.all([
           api<{ jobs: DownloadJob[] }>(connection, "/api/jobs", {
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
           }),
-          api<LibraryPageResponse>(connection, libraryPagePath(libraryQueryRef.current), {
+          api<LibraryPageResponse>(connection, libraryPagePath(initialAppliedQuery), {
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
           }),
           api<{ settings: AppSettings; sources?: RuntimeSettingSources; effective?: RuntimeSettingValues }>(connection, "/api/settings", {
@@ -333,6 +370,7 @@ export function useService() {
         setJobs(jobResult.jobs);
         setLibraryJobs(libraryResult.jobs);
         setLibraryPage(normalizeLibraryPage(libraryResult));
+        setLibraryAppliedQuery(initialAppliedQuery);
         knownTaskStatuses.current = new Map(jobResult.jobs.map(job => [
           job.id, new Map(queueItemsFor(job).map(item => [item.index, item.status])),
         ]));
@@ -481,7 +519,7 @@ export function useService() {
     }
     void checkStorage();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [connection, serviceReady, settings.downloadLocation]);
+  }, [connection, serviceReady, committedDownloadLocation]);
 
   return {
     connection,
@@ -492,12 +530,14 @@ export function useService() {
     setLibraryJobs,
     libraryPage,
     libraryQuery,
+    libraryAppliedQuery,
     setLibraryQuery,
     refreshLibrary,
     loadMoreLibrary,
     loadingLibraryMore,
     settings,
     setSettings,
+    applySavedSettings,
     runtimeSettingSources,
     setRuntimeSettingSources,
     runtimeSettingValues,
