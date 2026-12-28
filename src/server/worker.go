@@ -2062,8 +2062,9 @@ func (s *server) finish(ctx context.Context, j *jobState, fatal error) {
 			s.recordPersistenceSuccess()
 		}
 		// A concurrent delete may have claimed this terminal job while the
-		// mutex was released above. Do not persist stale state and resurrect it.
-		if s.jobs[j.ID] != j || j.jobRemovalPending {
+		// mutex was released above. Eviction alone does not delete the durable
+		// row, so only skip persistence for a genuine removal or pending delete.
+		if j.removed || j.jobRemovalPending {
 			return
 		}
 	case ctx.Err() != nil:

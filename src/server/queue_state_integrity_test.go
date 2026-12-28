@@ -492,3 +492,35 @@ func TestAdaptiveRangesRejectsLegacyNativePartialWithoutDigest(t *testing.T) {
 		t.Fatalf("legacy partial was not restarted from zero: range=%q", requestedRange)
 	}
 }
+
+func TestFinishPersistsTerminalStateAfterEviction(t *testing.T) {
+	s := newPersistenceTestServer(t)
+	job := &jobState{Job: Job{
+		ID: "finish-after-eviction", URL: testVideo, Kind: "video", Quality: "best", Status: "cancelled",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Items:     []queueItem{{Index: 1, Status: "cancelled"}},
+	}, dir: filepath.Join(s.cfg.root, "finish-after-eviction")}
+	if err := s.store.saveJob(job); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a polling read evicting the terminal job while finish's
+	// cancellation persistence released s.mu. Eviction is not deletion.
+	s.mu.Lock()
+	s.evictTerminalJobLocked(job)
+	s.mu.Unlock()
+	if s.jobs[job.ID] != nil {
+		t.Fatal("fixture job was not evicted")
+	}
+	job.cancelRequested = true
+	s.finish(context.Background(), job, nil)
+	loaded, err := s.store.loadJob(s.cfg.root, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded == nil || loaded.job.Status != "cancelled" || loaded.done.IsZero() {
+		t.Fatalf("finish did not persist terminal state after eviction: %+v", loaded)
+	}
+	if s.jobs[job.ID] != nil {
+		t.Fatal("finish re-added an evicted job to the resident map")
+	}
+}

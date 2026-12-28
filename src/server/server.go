@@ -151,6 +151,7 @@ type jobState struct {
 	activeRequests      int
 	deleting            bool
 	jobRemovalPending   bool
+	removed             bool
 	libraryOnly         bool
 	holdsJobSlot        bool
 }
@@ -343,6 +344,7 @@ func (s *server) invalidateJobTicketsLocked(jobID string) {
 }
 
 func (s *server) forgetJobLocked(j *jobState) {
+	j.removed = true
 	s.queueEpoch++
 	delete(s.jobs, j.ID)
 	for index, id := range s.order {
@@ -362,6 +364,7 @@ func (s *server) forgetJobHistoryLocked(j *jobState) {
 	if j == nil {
 		return
 	}
+	j.removed = true
 	s.queueEpoch++
 	delete(s.jobs, j.ID)
 	for index, id := range s.order {
@@ -419,7 +422,7 @@ func (s *server) hydrateLibraryJobLocked(jobID string) (*jobState, bool, error) 
 // abortJobRemovalLocked coordinates a failed delete with a concurrent finish()
 // that observed jobRemovalPending and skipped its final persistence.
 func (s *server) abortJobRemovalLocked(job *jobState) {
-	if job == nil {
+	if job == nil || job.removed {
 		return
 	}
 	job.deleting = false
