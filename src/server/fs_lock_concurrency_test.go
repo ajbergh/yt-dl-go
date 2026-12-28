@@ -481,3 +481,509 @@ func TestPruneFilesystemFailureClearsDeletingAndKeepsHistory(t *testing.T) {
 		t.Fatalf("delete after prune failure: %d %s", response.Code, response.Body.String())
 	}
 }
+
+type libraryDeleteFixture struct {
+	job                 *jobState
+	fileID              string
+	downloadDir         string
+	workDir             string
+	publishedMedia      string
+	publishedCaption    string
+	managedMedia        string
+	managedCaption      string
+	managedThumbnail    string
+	publishedMediaRel   string
+	publishedCaptionRel string
+}
+
+func setupLibraryDeleteFixture(t *testing.T, s *server, id string) libraryDeleteFixture {
+	t.Helper()
+	downloadDir := t.TempDir()
+	workDir := filepath.Join(s.cfg.root, id)
+	if err := os.MkdirAll(workDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mediaName := "000001-abcdefghijk.mp4"
+	subtitleName := "000001-abcdefghijk.en.vtt"
+	fileID := "library-delete-file"
+	thumbnail := ".thumbnail-" + fileID + ".bin"
+
+	publishedMedia := filepath.Join(downloadDir, "clip.mp4")
+	publishedCaption := filepath.Join(downloadDir, "clip.en.vtt")
+	managedMedia := filepath.Join(workDir, mediaName)
+	managedCaption := filepath.Join(workDir, subtitleName)
+	managedThumbnail := filepath.Join(workDir, thumbnail)
+	mediaData := []byte("published-and-managed-media")
+	captionData := []byte("published-and-managed-caption")
+	files := map[string][]byte{
+		publishedMedia:   mediaData,
+		publishedCaption: captionData,
+		managedMedia:     mediaData,
+		managedCaption:   captionData,
+		managedThumbnail: []byte("managed-thumbnail"),
+	}
+	for path, data := range files {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	job := &jobState{Job: Job{
+		ID: id, URL: testVideo, Kind: "video", Quality: "best", MediaType: "video", Status: "completed",
+		DownloadLocation: downloadDir,
+		CreatedAt:        time.Now().UTC().Format(time.RFC3339Nano),
+		Files: []mediaFile{{
+			ID: fileID, Name: mediaName, Size: int64(len(files[managedMedia])), SourceItemIndex: 1,
+			OutputName: "clip.mp4", OutputRelativePath: "clip.mp4", OutputPath: publishedMedia,
+			PublishedAvailable: true, ManagedAvailable: true, ThumbnailLocalAvailable: true,
+			Subtitle: &subtitleFile{
+				LanguageCode: "en", Label: "English", Format: "vtt", Name: subtitleName,
+				Size:       int64(len(files[managedCaption])),
+				OutputName: "clip.en.vtt", OutputRelativePath: "clip.en.vtt", OutputPath: publishedCaption,
+				PublishedAvailable: true, ManagedAvailable: true,
+			},
+		}},
+	}, dir: workDir}
+	registerTestJob(t, s, job)
+	return libraryDeleteFixture{
+		job: job, fileID: fileID, downloadDir: downloadDir, workDir: workDir,
+		publishedMedia: publishedMedia, publishedCaption: publishedCaption,
+		managedMedia: managedMedia, managedCaption: managedCaption, managedThumbnail: managedThumbnail,
+		publishedMediaRel: "clip.mp4", publishedCaptionRel: "clip.en.vtt",
+	}
+}
+
+func TestSingleLibraryFileDeleteReleasesLockDuringFilesystemRemoval(t *testing.T) {
+	cases := []struct {
+		name  string
+		block func(s *server, fixture libraryDeleteFixture, entered, release chan struct{})
+	}{
+		{
+			name: "caption",
+			block: func(s *server, fixture libraryDeleteFixture, entered, release chan struct{}) {
+				closeEntered := closeOnceChannel(entered)
+				s.fileRootRemove = func(root *os.Root, path string) error {
+					if filepath.ToSlash(path) == fixture.publishedCaptionRel {
+						closeEntered()
+						<-release
+					}
+					return root.Remove(path)
+				}
+			},
+		},
+		{
+			name: "media",
+			block: func(s *server, fixture libraryDeleteFixture, entered, release chan struct{}) {
+				closeEntered := closeOnceChannel(entered)
+				s.fileRootRemove = func(root *os.Root, path string) error {
+					if filepath.ToSlash(path) == fixture.publishedMediaRel {
+						closeEntered()
+						<-release
+					}
+					return root.Remove(path)
+				}
+			},
+		},
+		{
+			name: "managed-copy",
+			block: func(s *server, fixture libraryDeleteFixture, entered, release chan struct{}) {
+				closeEntered := closeOnceChannel(entered)
+				s.fileRemove = func(path string) error {
+					if filepath.Clean(path) == filepath.Clean(fixture.managedMedia) {
+						closeEntered()
+						<-release
+					}
+					return os.Remove(path)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newPersistenceTestServer(t)
+			fixture := setupLibraryDeleteFixture(t, s, "single-library-delete-lock")
+			entered, release := make(chan struct{}), make(chan struct{})
+			closeRelease := closeOnceChannel(release)
+			defer closeRelease()
+			tc.block(s, fixture, entered, release)
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				done <- request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-files/"+fixture.fileID, "", nil)
+			}()
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("single library delete did not reach filesystem removal")
+			}
+			waitForServerLockRelease(t, s)
+			s.mu.Lock()
+			deleting := fixture.job.deleting
+			s.mu.Unlock()
+			if !deleting {
+				t.Fatal("single library delete did not mark deleting before unlocked filesystem I/O")
+			}
+			for _, mutation := range []struct{ method, path string }{
+				{http.MethodPost, "/api/jobs/" + fixture.job.ID + "/resume"},
+				{http.MethodDelete, "/api/jobs/" + fixture.job.ID + "/library-items/" + fixture.fileID},
+				{http.MethodDelete, "/api/jobs/" + fixture.job.ID + "/history"},
+				{http.MethodPut, "/api/jobs/" + fixture.job.ID + "/configuration"},
+			} {
+				body := ""
+				if mutation.method == http.MethodPut {
+					body = `{"quality":"720"}`
+				}
+				if response := request(s, mutation.method, mutation.path, body, nil); response.Code != http.StatusConflict {
+					t.Fatalf("concurrent %s %s during deletion = %d %s", mutation.method, mutation.path, response.Code, response.Body.String())
+				}
+			}
+			closeRelease()
+			response := <-done
+			if response.Code != http.StatusNoContent {
+				t.Fatalf("single library delete: %d %s", response.Code, response.Body.String())
+			}
+			for _, path := range []string{fixture.publishedMedia, fixture.publishedCaption, fixture.managedMedia, fixture.managedCaption, fixture.managedThumbnail} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("deleted file %s survived: %v", path, err)
+				}
+			}
+			exists, err := s.store.hasLibraryItem(fixture.job.ID, fixture.fileID)
+			if err != nil || exists {
+				t.Fatalf("library item remained after deletion: exists=%t err=%v", exists, err)
+			}
+			s.mu.Lock()
+			deleting = fixture.job.deleting
+			file := fixture.job.Files[0]
+			s.mu.Unlock()
+			if deleting {
+				t.Fatal("deleting flag remained after successful deletion")
+			}
+			if file.PublishedAvailable || file.ManagedAvailable || file.ThumbnailLocalAvailable || file.Subtitle == nil || file.Subtitle.PublishedAvailable || file.Subtitle.ManagedAvailable {
+				t.Fatalf("live file flags were not updated after deletion: %+v subtitle=%+v", file, file.Subtitle)
+			}
+		})
+	}
+}
+
+func TestLibraryItemDeleteReleasesLockDuringManagedCopyRemoval(t *testing.T) {
+	s := newPersistenceTestServer(t)
+	fixture := setupLibraryDeleteFixture(t, s, "library-item-delete-lock")
+	entered, release := make(chan struct{}), make(chan struct{})
+	closeEntered := closeOnceChannel(entered)
+	closeRelease := closeOnceChannel(release)
+	defer closeRelease()
+	s.fileRemove = func(path string) error {
+		if filepath.Clean(path) == filepath.Clean(fixture.managedMedia) {
+			closeEntered()
+			<-release
+		}
+		return os.Remove(path)
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-items/"+fixture.fileID, "", nil)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("library item delete did not reach managed copy removal")
+	}
+	waitForServerLockRelease(t, s)
+	s.mu.Lock()
+	deleting := fixture.job.deleting
+	s.mu.Unlock()
+	if !deleting {
+		t.Fatal("library item delete did not mark deleting before unlocked filesystem I/O")
+	}
+	if response := request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-files/"+fixture.fileID, "", nil); response.Code != http.StatusConflict {
+		t.Fatalf("concurrent single file delete during library removal = %d %s", response.Code, response.Body.String())
+	}
+	if response := request(s, http.MethodPost, "/api/jobs/"+fixture.job.ID+"/resume", "", nil); response.Code != http.StatusConflict {
+		t.Fatalf("concurrent resume during library removal = %d %s", response.Code, response.Body.String())
+	}
+	closeRelease()
+	response := <-done
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("library item delete: %d %s", response.Code, response.Body.String())
+	}
+	for _, path := range []string{fixture.managedMedia, fixture.managedCaption, fixture.managedThumbnail} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("managed file %s survived: %v", path, err)
+		}
+	}
+	for _, path := range []string{fixture.publishedMedia, fixture.publishedCaption} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("published file %s was removed: %v", path, err)
+		}
+	}
+	s.mu.Lock()
+	deleting = fixture.job.deleting
+	file := fixture.job.Files[0]
+	s.mu.Unlock()
+	if deleting || file.ManagedAvailable || file.ThumbnailLocalAvailable || file.Subtitle == nil || file.Subtitle.ManagedAvailable {
+		t.Fatalf("library item live flags after removal: deleting=%t file=%+v", deleting, file)
+	}
+	if !file.PublishedAvailable || file.Subtitle == nil || !file.Subtitle.PublishedAvailable {
+		t.Fatalf("library item removal changed published flags: file=%+v", file)
+	}
+	exists, err := s.store.hasLibraryItem(fixture.job.ID, fixture.fileID)
+	if err != nil || exists {
+		t.Fatalf("library item remained after removal: exists=%t err=%v", exists, err)
+	}
+}
+
+func TestLibraryDeletePartialFailurePersistsRemovedStateAndDoesNotResurrect(t *testing.T) {
+	t.Run("single-file-media-failure", func(t *testing.T) {
+		s := newPersistenceTestServer(t)
+		fixture := setupLibraryDeleteFixture(t, s, "single-delete-partial")
+		s.fileRootRemove = func(root *os.Root, path string) error {
+			if filepath.ToSlash(path) == fixture.publishedMediaRel {
+				return errors.New("forced media removal failure")
+			}
+			return root.Remove(path)
+		}
+		response := request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-files/"+fixture.fileID, "", nil)
+		if response.Code != http.StatusConflict {
+			t.Fatalf("partial single deletion: %d %s", response.Code, response.Body.String())
+		}
+		if _, err := os.Lstat(fixture.publishedCaption); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("removed caption still exists: %v", err)
+		}
+		if _, err := os.Stat(fixture.publishedMedia); err != nil {
+			t.Fatalf("failed media should remain: %v", err)
+		}
+		s.mu.Lock()
+		deleting := fixture.job.deleting
+		file := fixture.job.Files[0]
+		s.mu.Unlock()
+		if deleting || !file.PublishedAvailable || file.Subtitle == nil || file.Subtitle.PublishedAvailable {
+			t.Fatalf("partial single deletion flags: deleting=%t file=%+v", deleting, file)
+		}
+		loaded, err := s.store.loadJob(s.cfg.root, fixture.job.ID)
+		if err != nil || loaded == nil {
+			t.Fatalf("load recovered job: loaded=%v err=%v", loaded, err)
+		}
+		if !loaded.job.Files[0].PublishedAvailable || loaded.job.Files[0].Subtitle == nil || loaded.job.Files[0].Subtitle.PublishedAvailable {
+			t.Fatalf("partial single deletion was not persisted: %+v", loaded.job.Files[0])
+		}
+		exists, err := s.store.hasLibraryItem(fixture.job.ID, fixture.fileID)
+		if err != nil || !exists {
+			t.Fatalf("library item lost after failed deletion: exists=%t err=%v", exists, err)
+		}
+		s.fileRootRemove = nil
+		if response := request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-files/"+fixture.fileID, "", nil); response.Code != http.StatusNoContent {
+			t.Fatalf("retry single deletion: %d %s", response.Code, response.Body.String())
+		}
+		for _, path := range []string{fixture.publishedMedia, fixture.managedMedia, fixture.managedCaption, fixture.managedThumbnail} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("retry left %s: %v", path, err)
+			}
+		}
+		s.mu.Lock()
+		active := s.jobs[fixture.job.ID]
+		if active != nil {
+			if err := s.persistJobLocked(active); err != nil {
+				s.mu.Unlock()
+				t.Fatal(err)
+			}
+		}
+		s.mu.Unlock()
+		jobs, err := s.store.loadLibraryJobs()
+		if err != nil || len(jobs) != 0 {
+			t.Fatalf("job save resurrected deleted library item: jobs=%+v err=%v", jobs, err)
+		}
+	})
+	t.Run("library-item-caption-failure", func(t *testing.T) {
+		s := newPersistenceTestServer(t)
+		fixture := setupLibraryDeleteFixture(t, s, "library-item-delete-partial")
+		s.fileRemove = func(path string) error {
+			if filepath.Clean(path) == filepath.Clean(fixture.managedCaption) {
+				return errors.New("forced managed caption removal failure")
+			}
+			return os.Remove(path)
+		}
+		response := request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-items/"+fixture.fileID, "", nil)
+		if response.Code != http.StatusConflict {
+			t.Fatalf("partial library item deletion: %d %s", response.Code, response.Body.String())
+		}
+		if _, err := os.Lstat(fixture.managedMedia); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("removed managed media still exists: %v", err)
+		}
+		if _, err := os.Stat(fixture.managedCaption); err != nil {
+			t.Fatalf("failed managed caption should remain: %v", err)
+		}
+		s.mu.Lock()
+		deleting := fixture.job.deleting
+		file := fixture.job.Files[0]
+		s.mu.Unlock()
+		if deleting || file.ManagedAvailable || file.Subtitle == nil || !file.Subtitle.ManagedAvailable {
+			t.Fatalf("partial library item flags: deleting=%t file=%+v", deleting, file)
+		}
+		loaded, err := s.store.loadJob(s.cfg.root, fixture.job.ID)
+		if err != nil || loaded == nil {
+			t.Fatalf("load recovered job: loaded=%v err=%v", loaded, err)
+		}
+		if loaded.job.Files[0].ManagedAvailable || loaded.job.Files[0].Subtitle == nil || !loaded.job.Files[0].Subtitle.ManagedAvailable {
+			t.Fatalf("partial library item removal was not persisted: %+v", loaded.job.Files[0])
+		}
+		s.fileRemove = nil
+		if response := request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-items/"+fixture.fileID, "", nil); response.Code != http.StatusNoContent {
+			t.Fatalf("retry library item deletion: %d %s", response.Code, response.Body.String())
+		}
+		for _, path := range []string{fixture.managedMedia, fixture.managedCaption, fixture.managedThumbnail} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("retry left %s: %v", path, err)
+			}
+		}
+		exists, err := s.store.hasLibraryItem(fixture.job.ID, fixture.fileID)
+		if err != nil || exists {
+			t.Fatalf("library item remained after retry: exists=%t err=%v", exists, err)
+		}
+	})
+	t.Run("single-file-managed-failure", func(t *testing.T) {
+		s := newPersistenceTestServer(t)
+		fixture := setupLibraryDeleteFixture(t, s, "single-delete-managed-partial")
+		s.fileRemove = func(path string) error {
+			if filepath.Clean(path) == filepath.Clean(fixture.managedMedia) {
+				return errors.New("forced managed media removal failure")
+			}
+			return os.Remove(path)
+		}
+		response := request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-files/"+fixture.fileID, "", nil)
+		if response.Code != http.StatusConflict {
+			t.Fatalf("single deletion with managed failure: %d %s", response.Code, response.Body.String())
+		}
+		for _, path := range []string{fixture.publishedMedia, fixture.publishedCaption} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("published file %s should be removed: %v", path, err)
+			}
+		}
+		if _, err := os.Stat(fixture.managedMedia); err != nil {
+			t.Fatalf("failed managed media should remain: %v", err)
+		}
+		s.mu.Lock()
+		deleting := fixture.job.deleting
+		file := fixture.job.Files[0]
+		s.mu.Unlock()
+		if deleting || file.PublishedAvailable || !file.ManagedAvailable || file.Subtitle == nil || file.Subtitle.PublishedAvailable {
+			t.Fatalf("single deletion managed failure flags: deleting=%t file=%+v", deleting, file)
+		}
+		loaded, err := s.store.loadJob(s.cfg.root, fixture.job.ID)
+		if err != nil || loaded == nil {
+			t.Fatalf("load recovered job: loaded=%v err=%v", loaded, err)
+		}
+		loadedFile := loaded.job.Files[0]
+		if loadedFile.PublishedAvailable || !loadedFile.ManagedAvailable || loadedFile.Subtitle == nil || loadedFile.Subtitle.PublishedAvailable {
+			t.Fatalf("single deletion managed failure was not persisted: %+v", loadedFile)
+		}
+		exists, err := s.store.hasLibraryItem(fixture.job.ID, fixture.fileID)
+		if err != nil || !exists {
+			t.Fatalf("library item lost after managed failure: exists=%t err=%v", exists, err)
+		}
+		s.fileRemove = nil
+		if response := request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-items/"+fixture.fileID, "", nil); response.Code != http.StatusNoContent {
+			t.Fatalf("retry library item removal after managed failure: %d %s", response.Code, response.Body.String())
+		}
+		for _, path := range []string{fixture.managedMedia, fixture.managedCaption, fixture.managedThumbnail} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("retry left %s: %v", path, err)
+			}
+		}
+		exists, err = s.store.hasLibraryItem(fixture.job.ID, fixture.fileID)
+		if err != nil || exists {
+			t.Fatalf("library item remained after retry: exists=%t err=%v", exists, err)
+		}
+	})
+}
+
+func TestLibraryDeleteIdentityMismatchDoesNotCorruptLiveJob(t *testing.T) {
+	s := newPersistenceTestServer(t)
+	fixture := setupLibraryDeleteFixture(t, s, "library-delete-identity")
+	entered, release := make(chan struct{}), make(chan struct{})
+	closeEntered := closeOnceChannel(entered)
+	closeRelease := closeOnceChannel(release)
+	defer closeRelease()
+	s.fileRemove = func(path string) error {
+		if filepath.Clean(path) == filepath.Clean(fixture.managedMedia) {
+			closeEntered()
+			<-release
+		}
+		return os.Remove(path)
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-items/"+fixture.fileID, "", nil)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("library item delete did not reach managed copy removal")
+	}
+	replacement := &jobState{Job: fixture.job.Job}
+	replacement.Files = cloneMediaFiles(fixture.job.Files)
+	s.mu.Lock()
+	s.jobs[fixture.job.ID] = replacement
+	s.mu.Unlock()
+	closeRelease()
+	response := <-done
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("identity mismatch deletion = %d %s", response.Code, response.Body.String())
+	}
+	s.mu.Lock()
+	live := s.jobs[fixture.job.ID]
+	staleDeleting := fixture.job.deleting
+	s.mu.Unlock()
+	if live != replacement || live.Files[0].ID != fixture.fileID || !live.Files[0].ManagedAvailable || live.deleting {
+		t.Fatalf("replacement job was corrupted: same=%t deleting=%t file=%+v", live == replacement, live.deleting, live.Files[0])
+	}
+	if staleDeleting {
+		t.Fatal("stale job kept deleting flag after identity mismatch")
+	}
+}
+
+func TestSingleLibraryFileDeleteIdentityMismatchDoesNotCorruptLiveJob(t *testing.T) {
+	s := newPersistenceTestServer(t)
+	fixture := setupLibraryDeleteFixture(t, s, "single-library-delete-identity")
+	entered, release := make(chan struct{}), make(chan struct{})
+	closeEntered := closeOnceChannel(entered)
+	closeRelease := closeOnceChannel(release)
+	defer closeRelease()
+	s.fileRootRemove = func(root *os.Root, path string) error {
+		if filepath.ToSlash(path) == fixture.publishedCaptionRel {
+			closeEntered()
+			<-release
+		}
+		return root.Remove(path)
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- request(s, http.MethodDelete, "/api/jobs/"+fixture.job.ID+"/library-files/"+fixture.fileID, "", nil)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("single library file delete did not reach filesystem removal")
+	}
+	replacement := &jobState{Job: fixture.job.Job}
+	replacement.Files = cloneMediaFiles(fixture.job.Files)
+	s.mu.Lock()
+	s.jobs[fixture.job.ID] = replacement
+	s.mu.Unlock()
+	closeRelease()
+	response := <-done
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("identity mismatch single deletion = %d %s", response.Code, response.Body.String())
+	}
+	s.mu.Lock()
+	live := s.jobs[fixture.job.ID]
+	staleDeleting := fixture.job.deleting
+	staleFile := fixture.job.Files[0]
+	s.mu.Unlock()
+	if live != replacement || live.Files[0].ID != fixture.fileID || !live.Files[0].PublishedAvailable || !live.Files[0].ManagedAvailable || live.deleting {
+		t.Fatalf("replacement job was corrupted: same=%t deleting=%t file=%+v", live == replacement, live.deleting, live.Files[0])
+	}
+	if staleDeleting {
+		t.Fatal("stale job kept deleting flag after identity mismatch")
+	}
+	if !staleFile.PublishedAvailable || !staleFile.ManagedAvailable || staleFile.Subtitle == nil || !staleFile.Subtitle.PublishedAvailable || !staleFile.Subtitle.ManagedAvailable {
+		t.Fatalf("stale job file flags were mutated after identity mismatch: %+v", staleFile)
+	}
+}
