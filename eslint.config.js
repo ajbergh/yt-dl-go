@@ -11,6 +11,7 @@ export default tseslint.config(
   {
     ignores: [
       "dist",
+      "src/server/dist",
       "node_modules",
       "generated",
       ".wails-generated",
