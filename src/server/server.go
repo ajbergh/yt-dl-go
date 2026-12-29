@@ -909,9 +909,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				s.mu.Unlock()
 			}
 			pinned := false
-			if err == nil && job != nil && terminal(job.Status) && libraryJobRoute(parts, r.Method) {
+			if err == nil && job != nil && libraryJobRoute(parts, r.Method) {
 				s.mu.Lock()
-				if s.jobs[job.ID] == job && !job.removed && !job.deleting {
+				if s.jobs[job.ID] == job && !job.removed && !job.deleting && terminal(job.Status) {
 					job.activeRequests++
 					pinned = true
 				}

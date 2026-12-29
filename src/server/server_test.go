@@ -218,6 +218,23 @@ func waitPersistedTerminalJob(t *testing.T, s *server, jobID string) {
 	t.Fatalf("job %s did not reach durable terminal state", jobID)
 }
 
+// waitJobEvicted waits until a terminal job is no longer resident so retention
+// pruning can hydrate and remove it from durable state.
+func waitJobEvicted(t *testing.T, s *server, jobID string) {
+	t.Helper()
+	until := time.Now().Add(15 * time.Second)
+	for time.Now().Before(until) {
+		s.mu.Lock()
+		resident := s.jobs[jobID] != nil
+		s.mu.Unlock()
+		if !resident {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("job %s remained resident after terminal persistence", jobID)
+}
+
 func TestMaxJobsCountsOnlyLiveJobs(t *testing.T) {
 	fake := fixtureClient(0)
 	fake.videoFn = func(ctx context.Context, _ string) (*youtube.Video, error) {
@@ -734,6 +751,7 @@ func TestRetentionCleansEmptyFailedAndCancelledJobs(t *testing.T) {
 				t.Fatalf("expected an empty %s job, got %+v", status, job)
 			}
 			waitPersistedTerminalJob(t, s, job.ID)
+			waitJobEvicted(t, s, job.ID)
 			setPersistedJobDoneAt(t, s, job.ID, time.Now().Add(-25*time.Hour))
 			s.prune(time.Now().Add(failedScratchRetention + time.Second))
 			if request(s, "GET", "/api/jobs/"+job.ID, "", nil).Code != 404 {
