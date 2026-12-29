@@ -32,8 +32,6 @@ jobs:
     environment: ${{ inputs.sign_macos && startsWith(matrix.target, 'darwin/') && 'macos-signing' || 'desktop-builds' }}
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -178,16 +176,6 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           WEBKIT_DISABLE_DMABUF_RENDERER: "1"
-      - name: Attest desktop release artifacts
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.artifact_prefix == 'release-desktop'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/desktop/**/*.exe
-            dist/desktop/**/*.zip
-            dist/desktop/**/*.tar.gz
-            dist/desktop/**/*.deb
-            dist/desktop/**/*.pkg
       - name: Upload desktop packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -202,3 +190,30 @@ jobs:
             dist/desktop/${{ matrix.artifact_dir }}/expected-*.txt
           if-no-files-found: error
           retention-days: 14
+
+  attest:
+    name: Attest desktop release artifacts
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.artifact_prefix == 'release-desktop'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download desktop release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-desktop-*
+          path: dist/desktop
+          merge-multiple: true
+      - name: Attest desktop release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/desktop/**/*.exe
+            dist/desktop/**/*.zip
+            dist/desktop/**/*.tar.gz
+            dist/desktop/**/*.deb
+            dist/desktop/**/*.pkg

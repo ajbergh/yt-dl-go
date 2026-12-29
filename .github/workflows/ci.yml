@@ -72,19 +72,28 @@ jobs:
         run: npm run build -- --outDir src/server/dist
 
       - name: Run frontend integration tests
-        run: bun test src/downloader.test.mjs src/ui.test.mjs
+        run: npm run test:frontend
 
       - name: Run review regression tests
         run: npm run test:review
+
+      - name: Run desktop packaging tests
+        run: npm run test:packaging
 
       - name: Run Go tests
         working-directory: src/server
         run: go test ./...
 
+      - name: Run third-party extractor tests and vet
+        working-directory: src/server/third_party/youtube
+        run: |
+          go test ./...
+          go vet ./...
+
       - name: Check Go formatting
         shell: bash
         run: |
-          unformatted="$(find src/server -maxdepth 1 -type f -name '*.go' -print0 | xargs -0 gofmt -l)"
+          unformatted="$( { find src/server -maxdepth 1 -type f -name '*.go' -print0; find src/server/third_party -type f -name '*.go' -print0; } | xargs -0 gofmt -l)"
           if [[ -n "$unformatted" ]]; then
             printf '%s\n' "$unformatted"
             exit 1
@@ -93,6 +102,11 @@ jobs:
       - name: Run Go race tests
         working-directory: src/server
         run: go test -race ./...
+
+      - name: Run third-party extractor race tests
+        working-directory: src/server/third_party/youtube
+        run: go test -race ./...
+
 
       - name: Run golangci-lint
         working-directory: src/server

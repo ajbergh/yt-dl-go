@@ -30,7 +30,7 @@ jobs:
     outputs:
       release_version: ${{ steps.release_version.outputs.release_version }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -79,6 +79,13 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Install Go analysis tools
+        shell: bash
+        run: |
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
       - name: Install license scanner tools
         run: |
           npm ci --prefix tools/license-checker
@@ -91,17 +98,65 @@ jobs:
       - name: Type-check frontend
         run: npm run typecheck
 
+      - name: Lint frontend
+        run: npm run lint
+
+      - name: Check production bundle for preview-host code
+        run: npm run build:check
+
       - name: Build embedded frontend
         run: npm run build -- --outDir src/server/dist
 
       - name: Run frontend integration tests
-        run: bun test src/downloader.test.mjs src/ui.test.mjs
+        run: npm run test:frontend
+
+      - name: Run review regression tests
+        run: npm run test:review
+
+      - name: Run desktop packaging tests
+        run: npm run test:packaging
 
       - name: Run Go tests and vet
         working-directory: src/server
         run: |
           go test ./...
           go vet ./...
+          go vet -tags=e2e ./...
+
+      - name: Run third-party extractor tests and vet
+        working-directory: src/server/third_party/youtube
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Check Go formatting
+        shell: bash
+        run: |
+          unformatted="$( { find src/server -maxdepth 1 -type f -name '*.go' -print0; find src/server/third_party -type f -name '*.go' -print0; } | xargs -0 gofmt -l)"
+          if [[ -n "$unformatted" ]]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Run Go race tests
+        working-directory: src/server
+        run: go test -race ./...
+
+      - name: Run third-party extractor race tests
+        working-directory: src/server/third_party/youtube
+        run: go test -race ./...
+
+      - name: Run golangci-lint
+        working-directory: src/server
+        run: golangci-lint run
+
+      - name: Scan Go dependencies and source for vulnerabilities
+        working-directory: src/server
+        run: govulncheck ./...
+
+      - name: Check development origin policy
+        working-directory: src/server
+        run: go test -tags=dev -run TestDevelopmentOriginsIncludeVite ./...
 
       - name: Run browser end-to-end tests
         run: npm run e2e:browser

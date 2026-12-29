@@ -77,6 +77,7 @@ async function smoke(round) {
   let spawnError;
   child.once('error', error => { spawnError = error; });
 
+  let shutdownResult;
   try {
     let healthy = false;
     const deadline = Date.now() + 30000;
@@ -115,10 +116,10 @@ async function smoke(round) {
     if (!healthy) throw new Error(`Release service timed out on ${origin}: ${output}`);
     console.log(`Release package session ${round}: healthy API, embedded UI, identity, SQLite`);
   } finally {
-    const result = await stopChild();
-    if (process.platform !== 'win32' && result?.code !== 0) {
-      throw new Error(`Release service shutdown failed: ${JSON.stringify(result)} ${output}`);
-    }
+    shutdownResult = await stopChild();
+  }
+  if (process.platform !== 'win32' && shutdownResult?.code !== 0) {
+    throw new Error(`Release service shutdown failed: ${JSON.stringify(shutdownResult)} ${output}`);
   }
 }
 

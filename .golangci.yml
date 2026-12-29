@@ -1,7 +1,15 @@
 version: "2"
 
+# Conservative passing set. Additional linters such as errcheck, errorlint,
+# noctx, sqlclosecheck, rowserrcheck, and gosec are planned follow-ups; enabling
+# them today flags pre-existing call sites across the server.
 linters:
   default: none
   enable:
     - staticcheck
     - unused
+    - bodyclose
+    - nilerr
+    - unconvert
+    - misspell
+    - bidichk
