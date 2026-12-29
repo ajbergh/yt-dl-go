@@ -263,8 +263,9 @@ func (s *jobStore) loadLibraryMetadataCounts(page *libraryPage, includeCounts bo
 		categories[category]++
 		channels[channel]++
 		stats.Files++
+		stats.LogicalBytes += subtitleSize
 		if size.Valid {
-			stats.LogicalBytes += size.Int64 + subtitleSize
+			stats.LogicalBytes += size.Int64
 			if managed != 0 {
 				stats.ManagedBytes += size.Int64
 			}

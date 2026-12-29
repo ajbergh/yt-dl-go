@@ -316,3 +316,44 @@ func TestRestartKeepsFinalizedFolderFilesWhenResuming(t *testing.T) {
 		t.Fatalf("resume repeated finalized downloads: %+v transfers=%d", completed, transfers.Load())
 	}
 }
+
+func TestStartupIgnoresObsoleteCopyCleanupFailure(t *testing.T) {
+	s := testServer(t, fixtureClient(1), nil)
+	job := waitTerminal(t, s, createJob(t, s, testVideo).ID)
+	waitPersistedTerminalJob(t, s, job.ID)
+	loaded, err := s.store.loadJob(s.cfg.root, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := loaded.job.Files[0]
+	legacyDir := filepath.Join(s.cfg.root, job.ID)
+	legacyCopy := filepath.Join(legacyDir, file.Name)
+	// A non-empty directory at the obsolete managed-copy path makes os.Remove
+	// fail on every platform without touching the valid published output.
+	if err := os.MkdirAll(legacyCopy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyCopy, "keep"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file.ManagedAvailable = true
+	j := &jobState{Job: loaded.job, dir: legacyDir, done: loaded.done, fileItems: fileIndexes(loaded.items), fileGroups: fileGroupIndexes(loaded.items)}
+	j.StorageMode = "managed-published"
+	j.Files[0] = file
+	syncStoredFile(j, file)
+	if err := s.store.saveJob(j); err != nil {
+		t.Fatal(err)
+	}
+	restarted := restartLibraryServer(t, s)
+	jobs, err := restarted.store.loadLibraryJobs()
+	if err != nil || len(jobs) != 1 || len(jobs[0].Files) != 1 {
+		t.Fatalf("startup after obsolete-copy cleanup failure: %+v err=%v", jobs, err)
+	}
+	migrated := jobs[0].Files[0]
+	if migrated.ManagedAvailable || !migrated.PublishedAvailable {
+		t.Fatalf("published file was not reconciled despite cleanup failure: %+v", migrated)
+	}
+	if response := request(restarted, "GET", ticketPath(t, restarted, job.ID, `{"fileId":"`+migrated.ID+`","inline":true}`), "", nil); response.Code != 200 || response.Body.String() != fixtureData {
+		t.Fatalf("published file unavailable after cleanup failure: %d %s", response.Code, response.Body.String())
+	}
+}

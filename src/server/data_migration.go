@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -138,13 +139,171 @@ func migrationTargetIsEmpty(path string) bool {
 	}
 	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
-	for _, table := range []string{"jobs", "queue_items", "job_files", "job_failures", "library_items", "library_sources", "download_parts"} {
-		var count int
-		if err := db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&count); err != nil || count != 0 {
+	rows, err := db.Query(`SELECT name, COALESCE(sql,'') FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'`)
+	if err != nil {
+		return false
+	}
+	var tables []string
+	var virtualTables []string
+	for rows.Next() {
+		var name, statement string
+		if err := rows.Scan(&name, &statement); err != nil {
+			_ = rows.Close()
 			return false
+		}
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(statement)), "CREATE VIRTUAL TABLE") {
+			virtualTables = append(virtualTables, name)
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false
+	}
+	if err := rows.Close(); err != nil {
+		return false
+	}
+	for _, table := range tables {
+		// FTS virtual tables maintain internal shadow tables that hold rows even
+		// when the indexed content tables are empty; their content is checked
+		// through the source tables (and the virtual table itself).
+		shadow := false
+		for _, virtual := range virtualTables {
+			if table != virtual && strings.HasPrefix(table, virtual+"_") {
+				shadow = true
+				break
+			}
+		}
+		if shadow {
+			continue
+		}
+		switch table {
+		case "app_settings":
+			modified, err := migrationAppSettingsModified(db)
+			if err != nil || modified {
+				return false
+			}
+		case "library_organization":
+			modified, err := migrationLibraryOrganizationModified(db)
+			if err != nil || modified {
+				return false
+			}
+		default:
+			quoted := `"` + strings.ReplaceAll(table, `"`, `""`) + `"`
+			var count int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM ` + quoted).Scan(&count); err != nil || count != 0 {
+				return false
+			}
 		}
 	}
 	return true
+}
+
+// migrationAppSettingsModified reports whether an existing destination
+// database has saved preferences. A freshly initialized database contains a
+// single untouched row whose columns match the schema defaults; any other
+// value means the user (or an earlier run) configured that destination.
+func migrationAppSettingsModified(db *sql.DB) (bool, error) {
+	rows, err := db.Query(`SELECT * FROM app_settings`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	columns, err := rows.Columns()
+	if err != nil {
+		return false, err
+	}
+	defaults := map[string]string{
+		"id":                            "1",
+		"updated_at":                    "0",
+		"default_quality":               "best",
+		"default_video_strategy":        "best",
+		"allow_360p_fallback":           "0",
+		"max_concurrent_downloads":      "3",
+		"bandwidth_limit_bytes_per_sec": "0",
+		"notifications_enabled":         "0",
+		"download_location":             "",
+		"naming_pattern":                "",
+		"subfolder_sorting":             "channel",
+		"default_category":              "General",
+		"user_categories":               `["Tech","Science","Coding","Music","Education","Gaming","Podcasts","Archival","General"]`,
+		"storage_mode":                  "managed-published",
+		"output_file_mode":              "0600",
+		"output_folder_mode":            "0700",
+		"retention":                     "never",
+		"max_job_bytes":                 "10737418240",
+		"job_timeout":                   "none",
+		"chrome_path":                   "",
+		"download_slots":                "4",
+	}
+	for rows.Next() {
+		values := make([]any, len(columns))
+		pointers := make([]any, len(columns))
+		for i := range values {
+			pointers[i] = &values[i]
+		}
+		if err := rows.Scan(pointers...); err != nil {
+			return false, err
+		}
+		for i, column := range columns {
+			value := migrationScalarString(values[i])
+			if expected, ok := defaults[column]; ok {
+				if value != expected {
+					return true, nil
+				}
+				continue
+			}
+			// Be conservative with columns added by newer schema versions: only
+			// an empty/zero default is treated as untouched user state.
+			if value != "" && value != "0" {
+				return true, nil
+			}
+		}
+	}
+	return false, rows.Err()
+}
+
+func migrationLibraryOrganizationModified(db *sql.DB) (bool, error) {
+	rows, err := db.Query(`SELECT id, revision, favorites_json, collections_json FROM library_organization`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id, revision int64
+		var favorites, collections string
+		if err := rows.Scan(&id, &revision, &favorites, &collections); err != nil {
+			return false, err
+		}
+		if id != 1 || revision != 0 ||
+			(favorites != "" && favorites != "[]") ||
+			(collections != "" && collections != "[]") {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func migrationScalarString(value any) string {
+	switch typed := value.(type) {
+	case nil:
+		return ""
+	case []byte:
+		return string(typed)
+	case string:
+		return typed
+	case int64:
+		return strconv.FormatInt(typed, 10)
+	case float64:
+		return strconv.FormatFloat(typed, 'g', -1, 64)
+	case bool:
+		if typed {
+			return "1"
+		}
+		return "0"
+	default:
+		return fmt.Sprint(typed)
+	}
 }
 
 func copyLegacyFiles(sourceRoot, destinationRoot string) error {
