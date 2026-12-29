@@ -9,5 +9,5 @@ func readDiskSpace(path string) (diskSpace, error) {
 	if err := unix.Statfs(path, &stat); err != nil {
 		return diskSpace{}, err
 	}
-	return diskSpace{Available: uint64(stat.Bavail) * uint64(stat.Bsize), Total: uint64(stat.Blocks) * uint64(stat.Bsize)}, nil
+	return diskSpace{Available: stat.Bavail * uint64(stat.Bsize), Total: stat.Blocks * uint64(stat.Bsize)}, nil
 }

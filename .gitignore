@@ -27,3 +27,9 @@ package.json.md5
 src/server/build/bin/
 src/server/build/windows/*.syso
 src/server/*.syso
+
+# Local review worktrees, Playwright MCP captures, and license-generator temp dirs.
+.worktrees/
+.playwright-mcp/
+.go-licenses-cache-*/
+.go-licenses-output-*/

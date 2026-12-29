@@ -4,12 +4,14 @@ import reactHooks from "eslint-plugin-react-hooks";
 import reactRefresh from "eslint-plugin-react-refresh";
 import tseslint from "typescript-eslint";
 
-// Flat config (ESLint 9). Standard Vite + React + TypeScript setup.
-// `generated/` is excluded because generated output is not maintained here.
+// Flat config (ESLint 10). Standard Vite + React + TypeScript setup, plus
+// Node/Bun scripts and test files. `generated/` is excluded because generated
+// output is not maintained here.
 export default tseslint.config(
   {
     ignores: [
       "dist",
+      "src/server/dist",
       "node_modules",
       "generated",
       ".wails-generated",
@@ -19,6 +21,32 @@ export default tseslint.config(
       ".worktrees",
       "*.timestamp-*.mjs",
     ],
+  },
+  {
+    extends: [js.configs.recommended],
+    files: ["**/*.{js,mjs,cjs}"],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: "module",
+      globals: globals.node,
+    },
+    rules: {
+      "no-unused-vars": ["error", { argsIgnorePattern: "^_", caughtErrorsIgnorePattern: "^_" }],
+    },
+  },
+  {
+    // Browser test harnesses and browser-injected scripts use happy-dom or
+    // DOM globals alongside Node's test APIs.
+    files: ["src/**/*.{js,mjs,cjs}"],
+    languageOptions: {
+      globals: { ...globals.browser, ...globals.node },
+    },
+  },
+  {
+    files: ["scripts/**/*.test.mjs"],
+    languageOptions: {
+      globals: { ...globals.browser, ...globals.node },
+    },
   },
   {
     extends: [js.configs.recommended, ...tseslint.configs.recommended],

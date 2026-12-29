@@ -64,7 +64,7 @@ if (!/^\d+\.\d+\.\d+$/.test(productVersion)) throw new Error("Desktop product ve
 const commit = process.env.COMMIT || run("git", ["rev-parse", "HEAD"], { cwd: root, stdio: ["ignore", "pipe", "inherit"] });
 const buildDate = process.env.BUILD_DATE || new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 for (const value of [version, commit, buildDate]) {
-  if (!/^[A-Za-z0-9:._+\-]+$/.test(value)) throw new Error("Invalid build metadata");
+  if (!/^[A-Za-z0-9:._+-]+$/.test(value)) throw new Error("Invalid build metadata");
 }
 const tags = goos === "linux" ? "desktop,webkit2_41" : "desktop";
 const flags = `-s -w -X main.buildVersion=${version} -X main.buildCommit=${commit} -X main.buildDate=${buildDate}`;
@@ -171,6 +171,9 @@ try {
   writeFileSync(path.join(output, `expected-desktop-${goos}-${arch}.txt`), artifacts.map(file => path.basename(file)).join("\n") + "\n");
 } finally {
   const relative = path.relative(output, stage);
-  if (!relative.startsWith(".package-") || relative.includes(path.sep)) throw new Error("Unexpected package staging directory");
-  rmSync(stage, { recursive: true, force: true });
+  if (relative.startsWith(".package-") && !relative.includes(path.sep)) {
+    rmSync(stage, { recursive: true, force: true });
+  } else {
+    console.error(`Refusing to remove unexpected staging directory: ${stage}`);
+  }
 }

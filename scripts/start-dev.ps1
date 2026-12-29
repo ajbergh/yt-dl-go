@@ -140,22 +140,44 @@ if (-not (Test-Path (Join-Path $repoRoot 'node_modules'))) {
     Write-Host "node_modules not found. Installing frontend dependencies..." -ForegroundColor Cyan
     Push-Location $repoRoot
     try {
-        & npm install
+        & npm ci --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) { throw "npm ci failed with exit code $LASTEXITCODE." }
     } finally {
         Pop-Location
     }
 }
 
-# Check for existing port conflicts
+# Check for existing port conflicts. Without -KillExistingPorts, abort before
+# starting anything so cleanup can never terminate an unrelated pre-existing service.
+$preexistingPortPids = @()
 foreach ($p in @($FrontendPort, $BackendPort)) {
     $existing = Get-PortListener -Port $p
     if ($existing) {
-        $pids = ($existing | ForEach-Object { $_.OwningProcess }) -join ', '
-        if ($KillExistingPorts) {
-            Stop-PortListener -Port $p
-        } else {
-            Write-Warning "Port $p is currently in use by process PID(s): $pids."
-            Write-Warning "Pass -KillExistingPorts to terminate them automatically or free the port manually."
+        $pids = @($existing | ForEach-Object { $_.OwningProcess } | Where-Object { $_ -and $_ -ne $PID })
+        if (-not $KillExistingPorts) {
+            throw "Port $p is currently in use by process PID(s): $($pids -join ', '). Pass -KillExistingPorts to terminate them automatically or free the port manually."
+        }
+        $preexistingPortPids += $pids
+        Stop-PortListener -Port $p
+        if (Get-PortListener -Port $p) {
+            throw "Port $p is still in use after attempting to terminate its listener."
+        }
+    }
+}
+
+# Kill listeners on a dev port only when they were not present before this script started.
+function Stop-StartedPortListener {
+    param([int]$Port)
+    $conns = Get-PortListener -Port $Port
+    if (-not $conns) { return }
+    foreach ($c in $conns) {
+        $owner = $c.OwningProcess
+        if (-not $owner -or $owner -eq $PID -or $preexistingPortPids -contains $owner) { continue }
+        try {
+            Write-Host "Terminating dev process tree for PID $owner on port $Port..." -ForegroundColor Yellow
+            & taskkill /PID $owner /T /F 2>$null | Out-Null
+        } catch {
+            # Process might have already terminated
         }
     }
 }
@@ -170,9 +192,10 @@ $allowedOrigins = @(
     "http://localhost:$BackendPort",
     "http://127.0.0.1:$BackendPort"
 )
-foreach ($item in $detectedIPs) {
-    $allowedOrigins += "http://$($item.IPAddress):$FrontendPort"
-    $allowedOrigins += "http://$($item.IPAddress):$BackendPort"
+if ($Expose) {
+    foreach ($item in $detectedIPs) {
+        $allowedOrigins += "http://$($item.IPAddress):$FrontendPort"
+    }
 }
 $allowedOriginsStr = ($allowedOrigins | Select-Object -Unique) -join ','
 
@@ -184,7 +207,7 @@ Write-Host "====================================================================
 Write-Host ""
 Write-Host "  [Frontend - Vite Development Server]" -ForegroundColor Green
 Write-Host "    -> Local URL:   http://localhost:$FrontendPort/  (or http://127.0.0.1:$FrontendPort/)" -ForegroundColor White
-if ($detectedIPs.Count -gt 0) {
+if ($Expose -and $detectedIPs.Count -gt 0) {
     foreach ($item in $detectedIPs) {
         Write-Host "    -> Network URL: http://$($item.IPAddress):$FrontendPort/ ($($item.Interface))" -ForegroundColor White
     }
@@ -193,11 +216,6 @@ Write-Host ""
 Write-Host "  [Backend - Go API Service]" -ForegroundColor Magenta
 Write-Host "    -> Local API:   http://localhost:$BackendPort/  (or http://127.0.0.1:$BackendPort/)" -ForegroundColor White
 Write-Host "    -> API Health:  http://127.0.0.1:$BackendPort/api/health" -ForegroundColor White
-if ($detectedIPs.Count -gt 0) {
-    foreach ($item in $detectedIPs) {
-        Write-Host "    -> Network API: http://$($item.IPAddress):$BackendPort/ ($($item.Interface))" -ForegroundColor White
-    }
-}
 Write-Host ""
 Write-Host "  [Host IP Addresses]" -ForegroundColor Yellow
 Write-Host "    -> Loopback:    127.0.0.1 (localhost)" -ForegroundColor White
@@ -241,8 +259,6 @@ if ($SeparateWindows) {
         Write-Host "`nStopping dev instances..." -ForegroundColor Yellow
         if (-not $frontendProc.HasExited) { & taskkill /PID $frontendProc.Id /T /F 2>$null | Out-Null }
         if (-not $backendProc.HasExited) { & taskkill /PID $backendProc.Id /T /F 2>$null | Out-Null }
-        Stop-PortListener -Port $FrontendPort
-        Stop-PortListener -Port $BackendPort
         Write-Host "Dev instances stopped." -ForegroundColor Green
     }
     return
@@ -337,9 +353,9 @@ try {
     Stop-Job -Job $backendJob, $frontendJob -ErrorAction SilentlyContinue | Out-Null
     Remove-Job -Job $backendJob, $frontendJob -Force -ErrorAction SilentlyContinue | Out-Null
 
-    # Ensure no orphaned processes hold the ports
-    Stop-PortListener -Port $FrontendPort
-    Stop-PortListener -Port $BackendPort
+    # Ensure no orphaned child processes started by this script hold the ports.
+    Stop-StartedPortListener -Port $FrontendPort
+    Stop-StartedPortListener -Port $BackendPort
 
     Write-Host "Dev instances stopped." -ForegroundColor Green
 }

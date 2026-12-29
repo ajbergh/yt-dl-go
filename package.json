@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.4.2",
   "packageManager": "npm@11.19.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,8 +16,11 @@
     "icons:check": "node scripts/generate-app-icons.mjs --check",
     "build:desktop": "node scripts/build-desktop.mjs",
     "test:desktop": "node scripts/desktop-smoke.mjs",
-    "check": "npm run typecheck && npm run build:check && npm run lint && npm run test:review",
+    "check": "npm run typecheck && npm run build:check && npm run lint && npm run test:review && npm run test:packaging && npm run test:frontend",
+    "test": "npm run test:review && npm run test:packaging && npm run test:frontend",
     "test:review": "node --test scripts/review-findings.test.mjs",
+    "test:packaging": "node --test scripts/desktop-packaging.test.mjs",
+    "test:frontend": "bun test ./src",
     "typecheck": "tsc -p tsconfig.app.json --noEmit",
     "build:check": "node scripts/build-check.mjs",
     "lint": "eslint .",
@@ -38,7 +44,7 @@
     "@eslint/js": "^10.0.1",
     "@resvg/resvg-js": "2.6.2",
     "@tailwindcss/vite": "^4.3.5",
-    "@types/node": "^26.6.6",
+    "@types/node": "^24.19.5",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
