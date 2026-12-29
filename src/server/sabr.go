@@ -27,6 +27,9 @@ const (
 	// arrives. Fail the browser attempt above this cap so native ranges can take
 	// over instead of retaining an entire long track in memory.
 	maxSABRReadyBytes = 64 * 1024 * 1024
+	// Bound the number of selected media headers that may be in flight at once
+	// within one response so header metadata cannot accumulate without limit.
+	maxSABRSelectedHeaders = 2
 	// Keep a generous count guard for long media with many small multiplexed
 	// UMP parts; the independent byte limits still bound payload memory.
 	maxSABRParts = 100000
@@ -61,6 +64,7 @@ type sabrCapture struct {
 	initWritten          bool
 	initDigest           [sha256.Size]byte
 	active               map[uint64][]*sabrSegment
+	activeBytes          int64
 	ready                map[uint64]*sabrCompletedSegment
 	readyBytes           int64
 	written              map[uint64][sha256.Size]byte
@@ -126,6 +130,30 @@ func (capture *sabrCapture) discardResponseFragments() {
 		}
 	}
 	capture.active = map[uint64][]*sabrSegment{}
+	capture.activeBytes = 0
+}
+
+func (capture *sabrCapture) selectedHeaderCountLocked() int {
+	headers := 0
+	for _, segments := range capture.active {
+		for _, segment := range segments {
+			if segment.selected {
+				headers++
+				break
+			}
+		}
+	}
+	return headers
+}
+
+func (capture *sabrCapture) removeActiveSegmentBytes(segment *sabrSegment) {
+	if segment == nil || !segment.selected {
+		return
+	}
+	capture.activeBytes -= int64(len(segment.data))
+	if capture.activeBytes < 0 {
+		capture.activeBytes = 0
+	}
 }
 
 // sabrResponseCapture is the lifecycle shared by one-track and multiplexed
@@ -459,6 +487,9 @@ func (capture *sabrCapture) consumePart(partType uint64, payload []byte, owned b
 		if len(segments) >= 8 || (selected && len(segments) > 0 && segments[len(segments)-1].selected) {
 			return fmt.Errorf("%w: overlapping media header id=%d sequence=%d", errSABR, header.headerID, header.sequence)
 		}
+		if selected && len(segments) == 0 && capture.selectedHeaderCountLocked() >= maxSABRSelectedHeaders {
+			return fmt.Errorf("%w: too many selected media headers", errSABRReadyLimit)
+		}
 		capture.active[header.headerID] = append(segments, &sabrSegment{header: header, selected: selected})
 		if capture.trace {
 			log.Printf("SABR media header id=%d itag=%d init=%t sequence=%d length=%d selected=%t next_sequence=%d written=%d", header.headerID, header.itag, header.isInit, header.sequence, header.contentLength, selected, capture.nextSequence, capture.totalWritten)
@@ -478,6 +509,9 @@ func (capture *sabrCapture) consumePart(partType uint64, payload []byte, owned b
 			if int64(len(segment.data))+int64(len(chunk)) > capture.budget {
 				return errItemReservation
 			}
+			if int64(len(chunk)) > int64(maxSABRReadyBytes)-capture.readyBytes-capture.activeBytes {
+				return errSABRReadyLimit
+			}
 			if len(segment.data) == 0 && owned {
 				// parseUMPReader allocates this payload exclusively for this part;
 				// adopt it instead of copying the whole segment a second time.
@@ -485,6 +519,7 @@ func (capture *sabrCapture) consumePart(partType uint64, payload []byte, owned b
 			} else {
 				segment.data = append(segment.data, chunk...)
 			}
+			capture.activeBytes += int64(len(chunk))
 		}
 	case umpPartMediaEnd:
 		headerID, offset, err := readUMPVarint(payload)
@@ -501,6 +536,7 @@ func (capture *sabrCapture) consumePart(partType uint64, payload []byte, owned b
 		} else {
 			capture.active[headerID] = segments[1:]
 		}
+		capture.removeActiveSegmentBytes(segment)
 		if !segment.selected {
 			return nil
 		}
@@ -573,7 +609,14 @@ func (capture *sabrCapture) commitSegment(segment *sabrSegment) error {
 	}
 	duration := segment.header.durationMs
 	if duration <= 0 && segment.header.timeDuration > 0 && segment.header.timeScale > 0 {
-		duration = (segment.header.timeDuration*1000 + segment.header.timeScale - 1) / segment.header.timeScale
+		if segment.header.timeDuration > math.MaxInt64/1000 {
+			return errSABR
+		}
+		scaled := segment.header.timeDuration * 1000
+		duration = scaled / segment.header.timeScale
+		if scaled%segment.header.timeScale != 0 {
+			duration++
+		}
 	}
 	if duration <= 0 {
 		return errSABR
@@ -586,7 +629,7 @@ func (capture *sabrCapture) commitSegment(segment *sabrSegment) error {
 	}
 	segmentBytes := int64(len(segment.data))
 	immediatelyFlushable := capture.initWritten && segment.header.sequence == capture.nextSequence
-	if !immediatelyFlushable && segmentBytes > int64(maxSABRReadyBytes)-capture.readyBytes {
+	if !immediatelyFlushable && segmentBytes > int64(maxSABRReadyBytes)-capture.readyBytes-capture.activeBytes {
 		return errSABRReadyLimit
 	}
 	capture.ready[segment.header.sequence] = &sabrCompletedSegment{data: segment.data, durationMs: duration, digest: digest}
@@ -647,8 +690,10 @@ func (capture *sabrCapture) resetShortCandidate() error {
 	for _, segments := range capture.active {
 		for _, segment := range segments {
 			segment.selected = false
+			segment.data = nil
 		}
 	}
+	capture.activeBytes = 0
 	capture.formatVerified = false
 	capture.formatDigest = [sha256.Size]byte{}
 	capture.acceptSelected = false

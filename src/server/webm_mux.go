@@ -103,6 +103,7 @@ const (
 type muxAsyncError struct {
 	mu  sync.Mutex
 	err error
+	ch  chan struct{}
 }
 
 func (s *muxAsyncError) set(err error) {
@@ -112,6 +113,9 @@ func (s *muxAsyncError) set(err error) {
 	s.mu.Lock()
 	if s.err == nil {
 		s.err = err
+		if s.ch != nil {
+			close(s.ch)
+		}
 	}
 	s.mu.Unlock()
 }
@@ -120,6 +124,140 @@ func (s *muxAsyncError) get() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.err
+}
+
+// wait returns a channel that closes once the first fatal error is recorded.
+func (s *muxAsyncError) wait() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ch == nil {
+		s.ch = make(chan struct{})
+		if s.err != nil {
+			close(s.ch)
+		}
+	}
+	return s.ch
+}
+
+// muxBlockWriteCloser is the common subset of the webm and mkvcore block
+// writer interfaces.
+type muxBlockWriteCloser interface {
+	Write(keyframe bool, timestamp int64, b []byte) (int, error)
+	Close() error
+}
+
+type muxWriteRequest struct {
+	keyframe  bool
+	timestamp int64
+	data      []byte
+	done      chan error
+}
+
+// muxWritePump forwards frames to ebml-go's block writers from dedicated
+// goroutines. ebml-go's Write blocks forever once its background writer exits
+// on a fatal write error, so every send/acknowledgement is selected against
+// the fatal signal and caller context to avoid deadlocking the download worker.
+type muxWritePump struct {
+	writers  []muxBlockWriteCloser
+	fatal    *muxAsyncError
+	frames   []chan muxWriteRequest
+	stop     chan struct{}
+	stopOnce sync.Once
+	pumps    sync.WaitGroup
+}
+
+func newMuxWritePump(fatal *muxAsyncError, writers []muxBlockWriteCloser) *muxWritePump {
+	pump := &muxWritePump{writers: writers, fatal: fatal, stop: make(chan struct{})}
+	for _, writer := range writers {
+		frames := make(chan muxWriteRequest)
+		pump.frames = append(pump.frames, frames)
+		pump.pumps.Add(1)
+		go func(writer muxBlockWriteCloser, frames <-chan muxWriteRequest) {
+			defer pump.pumps.Done()
+			for {
+				select {
+				case <-pump.stop:
+					return
+				case request := <-frames:
+					_, err := writer.Write(request.keyframe, request.timestamp, request.data)
+					request.done <- err
+					if err != nil {
+						pump.fatal.set(err)
+						return
+					}
+					if fatalErr := pump.fatal.get(); fatalErr != nil {
+						return
+					}
+				}
+			}
+		}(writer, frames)
+	}
+	return pump
+}
+
+func muxWritePumpFrom[T muxBlockWriteCloser](fatal *muxAsyncError, writers []T) *muxWritePump {
+	converted := make([]muxBlockWriteCloser, len(writers))
+	for index, writer := range writers {
+		converted[index] = writer
+	}
+	return newMuxWritePump(fatal, converted)
+}
+
+func (p *muxWritePump) fatalError() error {
+	if err := p.fatal.get(); err != nil {
+		return err
+	}
+	return errMux
+}
+
+func (p *muxWritePump) write(ctx context.Context, index int, keyframe bool, timestamp int64, data []byte) error {
+	if index < 0 || index >= len(p.frames) {
+		return errMux
+	}
+	request := muxWriteRequest{keyframe: keyframe, timestamp: timestamp, data: data, done: make(chan error, 1)}
+	select {
+	case p.frames[index] <- request:
+	case <-p.fatal.wait():
+		return p.fatalError()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.stop:
+		return errMux
+	}
+	select {
+	case err := <-request.done:
+		if err != nil {
+			return err
+		}
+		if fatalErr := p.fatal.get(); fatalErr != nil {
+			return fatalErr
+		}
+		return nil
+	case <-p.fatal.wait():
+		return p.fatalError()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *muxWritePump) close() error {
+	p.stopOnce.Do(func() { close(p.stop) })
+	// When the writer goroutine already exited on a fatal error, a pump may be
+	// blocked inside ebml-go's Write; do not wait for it before closing writers
+	// (which unblocks Close and lets the pump leak at most once per track).
+	if p.fatal.get() == nil {
+		p.pumps.Wait()
+	}
+	var first error
+	for _, writer := range p.writers {
+		if writer == nil {
+			continue
+		}
+		if closeErr := writer.Close(); closeErr != nil && first == nil {
+			first = closeErr
+		}
+	}
+	return first
 }
 
 type webMTrackSource struct {
@@ -252,19 +390,6 @@ func validWebMAdaptiveTracks(video, audio webm.TrackEntry) bool {
 	return audio.CodecID == "A_OPUS" && len(audio.CodecPrivate) > 0
 }
 
-func closeWebMWriters(writers []webm.BlockWriteCloser) error {
-	var first error
-	for _, writer := range writers {
-		if writer == nil {
-			continue
-		}
-		if err := writer.Close(); err != nil && first == nil {
-			first = err
-		}
-	}
-	return first
-}
-
 // muxWebM remuxes separate VP9/AV1 video and Opus audio WebM tracks without
 // decoding or transcoding. Frames are streamed and timestamp-interleaved, so
 // memory use is bounded by the EBML parser and writer sort buffers.
@@ -334,10 +459,12 @@ func muxWebMForDimensionsWithReserve(ctx context.Context, videoPath, audioPath, 
 	if err != nil {
 		return err
 	}
+	writePump := muxWritePumpFrom(writerFatal, writers)
 	writersClosed := false
+	closeWriters := func() error { return writePump.close() }
 	defer func() {
 		if !writersClosed {
-			_ = closeWebMWriters(writers)
+			_ = closeWriters()
 		}
 	}()
 
@@ -358,12 +485,12 @@ func muxWebMForDimensionsWithReserve(ctx context.Context, videoPath, audioPath, 
 		}
 		writeVideo := audioFrame.eof || (!videoFrame.eof && videoFrame.timestamp <= audioFrame.timestamp)
 		if writeVideo {
-			if _, err := writers[0].Write(videoFrame.keyframe, videoFrame.timestamp, videoFrame.data); err != nil {
+			if err := writePump.write(ctx, 0, videoFrame.keyframe, videoFrame.timestamp, videoFrame.data); err != nil {
 				return err
 			}
 			videoFrame, err = nextWebMFrame(ctx, videoSource)
 		} else {
-			if _, err := writers[1].Write(audioFrame.keyframe, audioFrame.timestamp, audioFrame.data); err != nil {
+			if err := writePump.write(ctx, 1, audioFrame.keyframe, audioFrame.timestamp, audioFrame.data); err != nil {
 				return err
 			}
 			audioFrame, err = nextWebMFrame(ctx, audioSource)
@@ -372,7 +499,7 @@ func muxWebMForDimensionsWithReserve(ctx context.Context, videoPath, audioPath, 
 			return err
 		}
 	}
-	if err := closeWebMWriters(writers); err != nil {
+	if err := closeWriters(); err != nil {
 		return err
 	}
 	writersClosed = true

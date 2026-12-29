@@ -464,6 +464,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 	var entry webm.TrackEntry
 	var entryColour *mkvColour
 	var foundTrack bool
+	var trakCount int
 	var selectedTrackID uint32
 	var defaultTrex mp4TrexDefaults
 	trexByTrack := make(map[uint32]mp4TrexDefaults)
@@ -524,6 +525,7 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 					return nil
 				})
 			case "trak":
+				trakCount++
 				if foundTrack {
 					return nil
 				}
@@ -827,13 +829,20 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 				}
 				return nil
 			})
-			if selectedTrackID != 0 && trafTrackID != 0 && trafTrackID != selectedTrackID {
+			if selectedTrackID == 0 {
+				// Without a parsed tkhd track ID, fragmented track ownership is
+				// only unambiguous when the movie contains a single track.
+				if trakCount > 1 {
+					return errMux
+				}
+			} else if trafTrackID == 0 || trafTrackID != selectedTrackID {
 				return nil
 			}
 			if tfdtSet {
 				runningDTS = baseTime
 			}
 			dataPos := baseOffset
+			dataPosValid := hasBaseOffset || mdatPayloadOffset > 0
 			if !hasBaseOffset && mdatPayloadOffset > 0 {
 				dataPos = mdatPayloadOffset
 			}
@@ -852,7 +861,11 @@ func openMP4MKVTrackSource(path string, trackType uint64) (*mp4TrackSampleSource
 				if flags&0x000001 != 0 && pos+4 <= len(tb) {
 					dataOffset := int32(binary.BigEndian.Uint32(tb[pos : pos+4]))
 					dataPos = baseOffset + int64(dataOffset)
+					dataPosValid = true
 					pos += 4
+				}
+				if count > 0 && !dataPosValid {
+					return errMux
 				}
 				var firstFlags uint32
 				hasFirstFlags := false
@@ -1065,19 +1078,9 @@ func muxMKVForDimensionsWithReserve(ctx context.Context, videoPath, audioPath, o
 	if err != nil {
 		return err
 	}
+	writePump := muxWritePumpFrom(writerFatal, writers)
 	writersClosed := false
-	closeWriters := func() error {
-		var first error
-		for _, w := range writers {
-			if w == nil {
-				continue
-			}
-			if closeErr := w.Close(); closeErr != nil && first == nil {
-				first = closeErr
-			}
-		}
-		return first
-	}
+	closeWriters := func() error { return writePump.close() }
 	defer func() {
 		if !writersClosed {
 			_ = closeWriters()
@@ -1106,13 +1109,13 @@ func muxMKVForDimensionsWithReserve(ctx context.Context, videoPath, audioPath, o
 		// earliest presentation time.
 		writeVideo := audioFrame.eof || (!videoFrame.eof && (videoFrame.dts < audioFrame.dts || (videoFrame.dts == audioFrame.dts && videoFrame.timestamp <= audioFrame.timestamp)))
 		if writeVideo {
-			if _, err := writers[0].Write(videoFrame.keyframe, videoFrame.timestamp, videoFrame.data); err != nil {
+			if err := writePump.write(ctx, 0, videoFrame.keyframe, videoFrame.timestamp, videoFrame.data); err != nil {
 				return err
 			}
 			wroteVideo = true
 			videoFrame, err = videoReader.nextFrame(ctx)
 		} else {
-			if _, err := writers[1].Write(audioFrame.keyframe, audioFrame.timestamp, audioFrame.data); err != nil {
+			if err := writePump.write(ctx, 1, audioFrame.keyframe, audioFrame.timestamp, audioFrame.data); err != nil {
 				return err
 			}
 			wroteAudio = true
