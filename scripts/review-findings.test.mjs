@@ -569,7 +569,7 @@ test("settings edits made while a save is pending are preserved as dirty", async
 test("concurrent job actions keep the newer busy state after an older action settles", async () => {
   const originalFetch = globalThis.fetch;
   const releases = new Map();
-  globalThis.fetch = (url, init = {}) => {
+  globalThis.fetch = (url, _init = {}) => {
     const path = new URL(url).pathname;
     const jobID = path.split("/")[3];
     return new Promise(resolve => {
