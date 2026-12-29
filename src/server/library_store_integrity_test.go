@@ -690,3 +690,28 @@ func TestStoreIntegrityCombinedMetadata(t *testing.T) {
 		t.Fatalf("combined facets = categories=%+v channels=%+v", page.Categories, page.Channels)
 	}
 }
+
+func TestLibraryLogicalBytesIncludesSubtitleWhenMediaSizeMissing(t *testing.T) {
+	s := newPersistenceTestServer(t)
+	created := "2026-09-24T12:00:00Z"
+	storeIntegritySaveJob(t, s.store, s.cfg.root, "subtitle-logical-job", created, time.Now(),
+		mediaFile{
+			ID: "subtitle-logical-file", Name: "video.mp4", Size: 100, MimeType: "video/mp4", Title: "Video",
+			Author: "Channel A", Category: "Videos", MediaType: "video", OutputName: "video.mp4",
+			OutputPath: filepath.Join(s.cfg.root, "Channel", "video.mp4"), OutputRelativePath: "Channel/video.mp4",
+			SourceItemIndex: 1,
+			Subtitle: &subtitleFile{LanguageCode: "en", Format: "vtt", Name: "video.en.vtt", Size: 20,
+				OutputPath: filepath.Join(s.cfg.root, "Channel", "video.en.vtt"), OutputRelativePath: "Channel/video.en.vtt"},
+		},
+	)
+	if _, err := s.store.db.Exec(`UPDATE library_items SET file_json=json_remove(file_json,'$.size') WHERE file_id=?`, "subtitle-logical-file"); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.store.loadLibraryFilePage(10, libraryFileCursor{}, libraryFileQuery{Sort: "recent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Stats.LogicalBytes != 20 {
+		t.Fatalf("logical bytes with missing media size = %d, want subtitle size 20: %+v", page.Stats.LogicalBytes, page.Stats)
+	}
+}

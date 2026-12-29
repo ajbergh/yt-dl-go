@@ -197,6 +197,11 @@ func TestLibraryImportRejectsUnsafeOrIncompatibleArchiveWithoutMutation(t *testi
 	if _, _, err := parseLibraryImportArchive(makeLibraryImportArchive(t, wrongVersion, records)); err == nil {
 		t.Fatal("unsupported archive version was accepted")
 	}
+	inconsistentStatus := append([]libraryExportRecord(nil), records...)
+	inconsistentStatus[1].Status = "failed"
+	if _, _, err := parseLibraryImportArchive(makeLibraryImportArchive(t, manifest, inconsistentStatus)); err == nil {
+		t.Fatal("inconsistent status for one imported job was accepted")
+	}
 	if _, _, err := parseLibraryImportArchive([]byte("not a ZIP archive")); err == nil {
 		t.Fatal("invalid ZIP bytes were accepted")
 	}
