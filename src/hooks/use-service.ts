@@ -117,6 +117,16 @@ function libraryPagePath(query: LibraryQuery, cursor?: string): string {
   return `/api/library/files?${params.toString()}`;
 }
 
+type ActiveLibraryRefresh = {
+  id: number;
+  queryVersion: number;
+  queryKey: string;
+  controller: AbortController;
+  dirty: boolean;
+  superseded: boolean;
+  promise: Promise<DownloadJob[]>;
+};
+
 const emptyLibraryPage: LibraryPageResponse = {
   mediaCounts: { video: 0, audio: 0, favorites: 0, playlists: 0 },
   jobs: [], totalJobs: 0, totalFiles: 0, categories: [], channels: [],
@@ -258,8 +268,11 @@ export function useService() {
   const libraryQueryVersion = useRef(0);
   const libraryRefreshSequence = useRef(0);
   const libraryLoadMoreSequence = useRef(0);
-  const libraryRefreshing = useRef(0);
+  const libraryRefresh = useRef<ActiveLibraryRefresh | null>(null);
   const libraryLoadedPages = useRef(1);
+  const skipReadyLibraryRefresh = useRef<number | null>(null);
+  const skipInitialSnapshotRefresh = useRef(false);
+  const [libraryRefreshing, setLibraryRefreshing] = useState(false);
 
   const setLibraryQuery = useCallback((query: LibraryQuery) => {
     // Applying the identical default/sort/filter query must not reset an
@@ -270,31 +283,53 @@ export function useService() {
     libraryQueryVersion.current += 1;
     libraryRefreshSequence.current += 1;
     libraryLoadMoreSequence.current += 1;
+    const active = libraryRefresh.current;
+    if (active) {
+      active.superseded = true;
+      active.controller.abort();
+    }
     setLoadingLibraryMore(false);
     setLibraryQueryState(query);
   }, []);
 
   // Reload the previously loaded depth, deduplicating job:file identities.
-  // Refresh supersedes any pending append; a newer refresh or query change
-  // invalidates the entire pending refresh.
-  const refreshLibrary = useCallback(async () => {
+  // Concurrent requests for the same query coalesce into one in-flight refresh
+  // plus at most one trailing pass; a query change aborts the stale request.
+  const refreshLibrary = useCallback((): Promise<DownloadJob[]> => {
+    const query = libraryQueryRef.current;
+    const queryVersion = libraryQueryVersion.current;
+    const queryKey = JSON.stringify(query);
+    const active = libraryRefresh.current;
+    if (active && !active.superseded && active.queryVersion === queryVersion && active.queryKey === queryKey) {
+      active.dirty = true;
+      return active.promise;
+    }
+    if (active) {
+      active.superseded = true;
+      active.controller.abort();
+    }
     const requestID = ++libraryRefreshSequence.current;
     libraryLoadMoreSequence.current += 1;
-    libraryRefreshing.current += 1;
-    const queryVersion = libraryQueryVersion.current;
-    const query = libraryQueryRef.current;
-    const pages = libraryLoadedPages.current;
-    const jobs: DownloadJob[] = [];
-    const known = new Set<string>();
-    let result: LibraryPageResponse | undefined;
-    let cursor: string | undefined;
-    let loadedPages = 0;
-    try {
+    const controller = new AbortController();
+    const entry: ActiveLibraryRefresh = {
+      id: requestID, queryVersion, queryKey, controller, dirty: false, superseded: false,
+      promise: Promise.resolve([]),
+    };
+    libraryRefresh.current = entry;
+    setLibraryRefreshing(true);
+
+    const fetchSnapshot = async (): Promise<DownloadJob[] | null> => {
+      const pages = libraryLoadedPages.current;
+      const jobs: DownloadJob[] = [];
+      const known = new Set<string>();
+      let result: LibraryPageResponse | undefined;
+      let cursor: string | undefined;
+      let loadedPages = 0;
       do {
         const response = await api<LibraryPageResponse>(connection, libraryPagePath(query, cursor), {
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
         });
-        if (requestID !== libraryRefreshSequence.current || queryVersion !== libraryQueryVersion.current || query !== libraryQueryRef.current) return [];
+        if (entry.superseded || requestID !== libraryRefreshSequence.current || queryVersion !== libraryQueryVersion.current || query !== libraryQueryRef.current) return null;
         result = normalizeLibraryPage(response);
         for (const job of result.jobs) {
           const files = job.files.filter(file => {
@@ -308,25 +343,50 @@ export function useService() {
         loadedPages++;
         cursor = result.nextCursor || undefined;
       } while (cursor && loadedPages < pages);
-      if (result && requestID === libraryRefreshSequence.current && queryVersion === libraryQueryVersion.current && query === libraryQueryRef.current) {
+      if (result && !entry.superseded && requestID === libraryRefreshSequence.current && queryVersion === libraryQueryVersion.current && query === libraryQueryRef.current) {
         libraryLoadedPages.current = loadedPages;
         setLoadingLibraryMore(false);
         setLibraryJobs(jobs);
         setLibraryPage(result);
         setLibraryAppliedQuery(query);
+        return jobs;
+      }
+      return null;
+    };
+
+    const run = async (): Promise<DownloadJob[]> => {
+      let jobs: DownloadJob[] = [];
+      try {
+        for (;;) {
+          entry.dirty = false;
+          const result = await fetchSnapshot();
+          if (result) jobs = result;
+          if (entry.superseded || controller.signal.aborted || queryVersion !== libraryQueryVersion.current || query !== libraryQueryRef.current) break;
+          if (!result || !entry.dirty) break;
+        }
+      } catch (error) {
+        if (entry.superseded || controller.signal.aborted) return jobs;
+        if (error instanceof DOMException && error.name === "AbortError") return jobs;
+        throw error;
       }
       return jobs;
-    } finally {
-      libraryRefreshing.current = Math.max(0, libraryRefreshing.current - 1);
-      if (requestID === libraryRefreshSequence.current) setLoadingLibraryMore(false);
-    }
+    };
+
+    entry.promise = run().finally(() => {
+      if (libraryRefresh.current === entry) {
+        libraryRefresh.current = null;
+        setLibraryRefreshing(false);
+        setLoadingLibraryMore(false);
+      }
+    });
+    return entry.promise;
   }, [connection]);
 
   // Append one file page only if no refresh superseded it and the query remains
   // current. A refresh in flight cancels append work rather than racing it.
   const loadMoreLibrary = useCallback(async () => {
     const cursor = libraryPage.nextCursor;
-    if (!cursor || loadingLibraryMore || libraryRefreshing.current > 0) return;
+    if (!cursor || loadingLibraryMore || libraryRefresh.current !== null) return;
     const query = libraryQueryRef.current;
     const refreshToken = libraryRefreshSequence.current;
     const requestID = ++libraryLoadMoreSequence.current;
@@ -360,7 +420,13 @@ export function useService() {
   }, [connection, libraryPage.nextCursor, loadingLibraryMore]);
 
   useEffect(() => {
-    if (serviceReady) void refreshLibrary().catch(error => setPollError(errorMessage(error)));
+    if (!serviceReady) return;
+    // initialize() already loaded this exact query/page before flipping ready.
+    if (skipReadyLibraryRefresh.current !== null && skipReadyLibraryRefresh.current === libraryQueryVersion.current) {
+      skipReadyLibraryRefresh.current = null;
+      return;
+    }
+    void refreshLibrary().catch(error => setPollError(errorMessage(error)));
   }, [libraryQuery, refreshLibrary, serviceReady]);
 
   useEffect(() => {
@@ -432,6 +498,8 @@ export function useService() {
         setRuntimeSettingSources(settingResult.sources ?? {});
         setRuntimeSettingValues(settingResult.effective ?? {});
         setServiceError("");
+        skipReadyLibraryRefresh.current = libraryQueryVersion.current;
+        skipInitialSnapshotRefresh.current = true;
         setServiceReady(true);
         void api<UpdateStatus>(connection, "/api/update", {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
@@ -498,7 +566,11 @@ export function useService() {
         if (event.jobs) {
           for (const job of event.jobs) maybeNotifyTerminal(job);
           setJobs(previous => reconcileQueueJobs(previous, event.jobs!));
-          void refreshLibrary().catch(error => setPollError(errorMessage(error)));
+          if (skipInitialSnapshotRefresh.current) {
+            skipInitialSnapshotRefresh.current = false;
+          } else {
+            void refreshLibrary().catch(error => setPollError(errorMessage(error)));
+          }
         }
         if (event.settings) {
           applyServerSettings(event.settings);
@@ -591,6 +663,7 @@ export function useService() {
     refreshLibrary,
     loadMoreLibrary,
     loadingLibraryMore,
+    libraryRefreshing,
     settings,
     setSettings,
     applySavedSettings,

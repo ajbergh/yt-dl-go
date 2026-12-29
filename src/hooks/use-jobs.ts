@@ -55,7 +55,8 @@ type UseJobsOptions = {
 export function useJobs({
   connection, serviceReady, jobs, setJobs, queuedJobsOrdered, setNotice, refreshLibrary,
 }: UseJobsOptions) {
-  const [busyAction, setBusyAction] = useState("");
+  const [busyKeys, setBusyKeys] = useState<string[]>([]);
+  const busyCounts = useRef(new Map<string, number>());
   const [actionError, setActionError] = useState("");
   const [preview, setPreview] = useState<{ title: string; url: string; mimeType: string; chapters: NonNullable<DownloadFile["chapters"]> } | null>(null);
   const [clearedQueueItems, setClearedQueueItems] = useState<string[]>(() => {
@@ -70,6 +71,20 @@ export function useJobs({
 
   const confirmationPending = useRef(false);
   const bulkPending = useRef(false);
+  const anyBusy = () => busyCounts.current.size > 0;
+  const beginBusy = (key: string) => {
+    const counts = busyCounts.current;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    setBusyKeys([...counts.keys()]);
+  };
+  const endBusy = (key: string) => {
+    const counts = busyCounts.current;
+    const remaining = (counts.get(key) ?? 0) - 1;
+    if (remaining > 0) counts.set(key, remaining);
+    else counts.delete(key);
+    setBusyKeys([...counts.keys()]);
+  };
+  const busyAction = busyKeys[0] ?? "";
 
   async function confirmJobAction(message: string): Promise<boolean> {
     if (confirmationPending.current) return false;
@@ -98,7 +113,7 @@ export function useJobs({
     if (action === "forget-history" && !(await confirmJobAction("Remove finished job history from the Queue? Vault items and media files will remain available."))) return;
     if (action === "delete-all" && !(await confirmJobAction("Permanently delete ALL files belonging to this download, including media on Vault pages you have not loaded? Files and Vault history will be removed. This cannot be undone."))) return;
 
-    setBusyAction(job.id);
+    beginBusy(job.id);
     setActionError("");
     try {
       if (action === "remove-library-item" || action === "delete-library-file") {
@@ -136,7 +151,7 @@ export function useJobs({
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
-      setBusyAction("");
+      endBusy(job.id);
     }
   }
 
@@ -147,9 +162,10 @@ export function useJobs({
     const unique = [...new Map(items.filter(item => item.jobId && item.fileId).map(item => [
       item.jobId + ":" + item.fileId, item,
     ])).values()];
-    if (!serviceReady || busyAction || unique.length === 0 || unique.length > 100) return null;
+    if (!serviceReady || anyBusy() || unique.length === 0 || unique.length > 100) return null;
     if (!(await confirmJobAction(`Forget ${unique.length} selected Vault file${unique.length === 1 ? "" : "s"}? Only their Vault index entries will be removed. Downloaded files and job history remain on disk. This cannot be undone in the Vault without reimporting.`))) return null;
-    setBusyAction("bulk-library");
+    const key = "bulk-library";
+    beginBusy(key);
     setActionError("");
     const removed: string[] = [];
     const failed: string[] = [];
@@ -176,14 +192,14 @@ export function useJobs({
       }
       return removed;
     } finally {
-      setBusyAction("");
+      endBusy(key);
     }
   }
 
   async function retryPlaylistItem(job: DownloadJob, item: QueueItem) {
     if (!serviceReady || job.kind !== "playlist" || (item.status !== "failed" && item.status !== "cancelled")) return;
     const key = `${job.id}:retry-item:${item.index}`;
-    setBusyAction(key);
+    beginBusy(key);
     setActionError("");
     try {
       const updated = await api<DownloadJob>(connection, `/api/jobs/${encodeURIComponent(job.id)}/retry-item`, {
@@ -197,14 +213,15 @@ export function useJobs({
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
-      setBusyAction("");
+      endBusy(key);
     }
   }
 
   async function retryAllFailedItems(job: DownloadJob) {
     if (!serviceReady || job.kind !== "playlist" || !["partial", "failed", "cancelled"].includes(job.status)) return;
     if (!(await confirmJobAction("Retry every failed or cancelled playlist item? Confirm that you own the content or have permission to download it."))) return;
-    setBusyAction(`${job.id}:retry-failed`);
+    const key = `${job.id}:retry-failed`;
+    beginBusy(key);
     setActionError("");
     try {
       const updated = await api<DownloadJob>(connection, `/api/jobs/${encodeURIComponent(job.id)}/retry-failed`, {
@@ -218,13 +235,14 @@ export function useJobs({
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
-      setBusyAction("");
+      endBusy(key);
     }
   }
 
   async function updateJobConfiguration(job: DownloadJob, patch: JobConfigurationPatch) {
     if (!serviceReady || (job.status !== "queued" && job.status !== "paused")) return;
-    setBusyAction(`${job.id}:configuration`);
+    const key = `${job.id}:configuration`;
+    beginBusy(key);
     setActionError("");
     try {
       const updated = await api<DownloadJob>(connection, `/api/jobs/${encodeURIComponent(job.id)}/configuration`, {
@@ -238,7 +256,7 @@ export function useJobs({
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
-      setBusyAction("");
+      endBusy(key);
     }
   }
 
@@ -247,13 +265,14 @@ export function useJobs({
   // or the outer operation failed. "delete" preserves downloaded files.
   async function bulkJobAction(action: "pause" | "resume" | "cancel" | "delete", jobIds: string[]): Promise<string[] | null> {
     const uniqueIDs = [...new Set(jobIds)];
-    if (!serviceReady || busyAction || bulkPending.current || uniqueIDs.length === 0) return null;
+    if (!serviceReady || anyBusy() || bulkPending.current || uniqueIDs.length === 0) return null;
     bulkPending.current = true;
     let started = false;
+    const key = "bulk";
     try {
       if (action === "cancel" && !(await confirmJobAction(`Cancel ${uniqueIDs.length} selected job${uniqueIDs.length === 1 ? "" : "s"}?`))) return null;
       if (action === "delete" && !(await confirmJobAction(`Remove ${uniqueIDs.length} selected job${uniqueIDs.length === 1 ? "" : "s"} from the Vault? History will be removed; downloaded files will remain.`))) return null;
-      setBusyAction("bulk");
+      beginBusy(key);
       started = true;
       setActionError("");
       const deleted = new Set<string>();
@@ -293,7 +312,7 @@ export function useJobs({
       setActionError(errorMessage(error));
       return null;
     } finally {
-      if (started) setBusyAction("");
+      if (started) endBusy(key);
       bulkPending.current = false;
     }
   }
@@ -302,7 +321,7 @@ export function useJobs({
   async function previewFile(job: DownloadJob, file: DownloadFile) {
     if (!serviceReady || file.publishedAvailable === false) return;
     const key = `${job.id}:${file.id}:preview`;
-    setBusyAction(key);
+    beginBusy(key);
     setActionError("");
     try {
       const ticket = await api<{ path: string }>(connection, `/api/jobs/${encodeURIComponent(job.id)}/ticket`, {
@@ -320,7 +339,7 @@ export function useJobs({
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
-      setBusyAction("");
+      endBusy(key);
     }
   }
 
@@ -329,7 +348,7 @@ export function useJobs({
   async function saveFile(job: DownloadJob, fileId?: string | string[]) {
     if (!serviceReady) return;
     const key = `${job.id}:${fileId ?? "zip"}`;
-    setBusyAction(key);
+    beginBusy(key);
     setActionError("");
     try {
       const ticket = await api<{ path: string }>(connection, `/api/jobs/${encodeURIComponent(job.id)}/ticket`, {
@@ -356,14 +375,14 @@ export function useJobs({
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
-      setBusyAction("");
+      endBusy(key);
     }
   }
 
   async function filesystemAction(job: DownloadJob, fileId: string, action: "copy-path" | "reveal" | "open-folder") {
     if (!serviceReady) return;
     const key = `${job.id}:${fileId}:${action}`;
-    setBusyAction(key);
+    beginBusy(key);
     setActionError("");
     try {
       const result = await api<{ path: string }>(connection, `/api/jobs/${encodeURIComponent(job.id)}/filesystem`, {
@@ -384,7 +403,7 @@ export function useJobs({
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
-      setBusyAction("");
+      endBusy(key);
     }
   }
 
@@ -394,14 +413,15 @@ export function useJobs({
   }
 
   async function reorderQueuedJobs(event: DragEndEvent) {
-    if (!event.over || event.active.id === event.over.id || busyAction) return;
+    if (!event.over || event.active.id === event.over.id || anyBusy()) return;
     const activeID = String(event.active.id).replace(/^job:/, "");
     const overID = String(event.over.id).replace(/^job:/, "");
     const oldIndex = queuedJobsOrdered.findIndex(job => job.id === activeID);
     const newIndex = queuedJobsOrdered.findIndex(job => job.id === overID);
     if (oldIndex < 0 || newIndex < 0) return;
     const reordered = arrayMove(queuedJobsOrdered, oldIndex, newIndex);
-    setBusyAction("queue-order");
+    const key = "queue-order";
+    beginBusy(key);
     setActionError("");
     try {
       const result = await api<{ jobs: DownloadJob[] }>(connection, "/api/queue/order", {
@@ -414,13 +434,14 @@ export function useJobs({
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
-      setBusyAction("");
+      endBusy(key);
     }
   }
 
   async function downloadNext(job: DownloadJob) {
     if (job.status !== "queued") return;
-    setBusyAction(`${job.id}:next`);
+    const key = `${job.id}:next`;
+    beginBusy(key);
     setActionError("");
     try {
       const result = await api<{ jobs: DownloadJob[] }>(connection, `/api/jobs/${encodeURIComponent(job.id)}/next`, {
@@ -432,12 +453,12 @@ export function useJobs({
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
-      setBusyAction("");
+      endBusy(key);
     }
   }
 
   async function reorderPlaylistItems(job: DownloadJob, event: DragEndEvent) {
-    if (!event.over || event.active.id === event.over.id || job.status !== "queued" || busyAction) return;
+    if (!event.over || event.active.id === event.over.id || job.status !== "queued" || anyBusy()) return;
     const items = job.items ?? [];
     const activeIndex = Number(String(event.active.id).split(":").at(-1));
     const overIndex = Number(String(event.over.id).split(":").at(-1));
@@ -445,7 +466,8 @@ export function useJobs({
     const newIndex = items.findIndex(item => item.playlistIndex === overIndex);
     if (oldIndex < 0 || newIndex < 0) return;
     const reordered = arrayMove(items, oldIndex, newIndex);
-    setBusyAction(`${job.id}:items`);
+    const key = `${job.id}:items`;
+    beginBusy(key);
     setActionError("");
     try {
       const updated = await api<DownloadJob>(connection, `/api/jobs/${encodeURIComponent(job.id)}/items`, {
@@ -458,12 +480,12 @@ export function useJobs({
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
-      setBusyAction("");
+      endBusy(key);
     }
   }
 
   async function batchAction(action: "pause" | "resume") {
-    if (bulkPending.current || busyAction) return;
+    if (bulkPending.current || anyBusy()) return;
     const eligible = jobs.filter(job => action === "pause"
       ? job.status === "queued" || job.status === "downloading" || job.status === "processing"
       : job.status === "paused");
@@ -486,6 +508,7 @@ export function useJobs({
 
   return {
     busyAction,
+    busyActions: busyKeys,
     actionError,
     preview,
     setPreview,

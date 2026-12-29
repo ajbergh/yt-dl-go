@@ -2,6 +2,8 @@
  * Pure selection helpers for the visible, already loaded Library page.
  * These operations never mutate downloaded files or create hidden selections.
  */
+import { isValidLibraryItemKey, maxLibraryItemKeys } from "./library-collections";
+
 export type SelectionModifiers = { range?: boolean; additive?: boolean };
 
 /** Restrict selection to orderedKeys, then apply single, additive, or anchored range selection. */
@@ -42,8 +44,8 @@ export function setFavoriteBatch(favorites: string[], selectedKeys: string[], ad
   const next = [...favorites];
   const seen = new Set(favorites);
   for (const key of selected) {
-    if (!key || seen.has(key)) continue;
-    if (next.length >= 10000) return favorites;
+    if (!isValidLibraryItemKey(key) || seen.has(key)) continue;
+    if (next.length >= maxLibraryItemKeys) return favorites;
     seen.add(key);
     next.push(key);
   }
@@ -65,8 +67,8 @@ export function setCollectionBatch(
   const next = [...itemKeys];
   const seen = new Set(itemKeys);
   for (const key of selected) {
-    if (!key || seen.has(key)) continue;
-    if (next.length >= 10000) return itemKeys;
+    if (!isValidLibraryItemKey(key) || seen.has(key)) continue;
+    if (next.length >= maxLibraryItemKeys) return itemKeys;
     seen.add(key);
     next.push(key);
   }

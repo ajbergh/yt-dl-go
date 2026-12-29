@@ -18,7 +18,7 @@ import {
   api, parseYouTubeURL,
   type DownloadJob, type Inspection, type LibraryQuery, type Quality,
 } from "../lib/downloader";
-import { libraryJobMatchesQuery } from "../lib/library-search";
+import { libraryFilterValueAllowed, libraryJobMatchesQuery } from "../lib/library-search";
 import { isPlaylistCatalogQuery, playlistSourcesFromJobs, type PlaylistSource } from "../lib/library-catalog";
 
 import {
@@ -31,9 +31,23 @@ export function HomePage() {
   const pageRef = useRef<HTMLDivElement | null>(null);
   const previewMedia = useRef<HTMLMediaElement | null>(null);
   const previewDialog = useRef<HTMLDivElement | null>(null);
+  // Callback refs receive null during unmount/remount. Stop audio/video previews
+  // there so a closed dialog never keeps playback or its ticket transfer alive.
+  const setPreviewMedia = useCallback((element: HTMLMediaElement | null) => {
+    if (element) {
+      previewMedia.current = element;
+      return;
+    }
+    const previous = previewMedia.current;
+    previewMedia.current = null;
+    if (!previous) return;
+    previous.pause();
+    previous.removeAttribute("src");
+    previous.load();
+  }, []);
   const [tab, setTab] = useState<Tab>("queue");
   const {
-    connection, serviceReady, jobs, setJobs, libraryJobs, libraryPage, libraryAppliedQuery, setLibraryQuery, loadMoreLibrary, loadingLibraryMore, refreshLibrary, settings, setSettings, applySavedSettings, runtimeSettingSources, setRuntimeSettingSources, runtimeSettingValues, setRuntimeSettingValues, mp3Supported,
+    connection, serviceReady, jobs, setJobs, libraryJobs, libraryPage, libraryAppliedQuery, setLibraryQuery, loadMoreLibrary, loadingLibraryMore, libraryRefreshing, refreshLibrary, settings, setSettings, applySavedSettings, runtimeSettingSources, setRuntimeSettingSources, runtimeSettingValues, setRuntimeSettingValues, mp3Supported,
     buildInfo, updateStatus, updateError, checkingUpdates, checkForUpdates,
     serviceError, setServiceError, pollError, storageWarnings,
   } = useService();
@@ -81,7 +95,7 @@ export function HomePage() {
   );
 
   const {
-    busyAction, actionError, preview, setPreview, clearedQueueItems, jobAction,
+    busyAction, busyActions, actionError, preview, setPreview, clearedQueueItems, jobAction,
     retryPlaylistItem, retryAllFailedItems, updateJobConfiguration, bulkJobAction, bulkForgetLibraryItems, previewFile, saveFile, filesystemAction, reorderQueuedJobs,
     downloadNext, reorderPlaylistItems, batchAction, clearCompleted,
   } = useJobs({
@@ -152,18 +166,18 @@ export function HomePage() {
     () => queueRows.filter(row => row.item.status !== "completed" || !clearedQueueItems.includes(queueItemKey(row))),
     [queueRows, clearedQueueItems],
   );
-  const activeCount = visibleQueueRows.filter(({ item }) => item.status === "downloading" || item.status === "processing").length;
-  const queuedCount = visibleQueueRows.filter(({ item }) => item.status === "queued").length;
-  const completedQueueCount = visibleQueueRows.filter(({ item }) => item.status === "completed").length;
-  const totalCurrentSpeed = queueRows.reduce((sum, { item }) => sum + ((item.status === "downloading" || item.status === "processing") ? item.speedBytesPerSec : 0), 0);
-  const libraryCategories = useMemo(() => libraryPage.categories.map(facet => [facet.value, facet.count] as [string, number]), [libraryPage.categories]);
-  const libraryChannels = useMemo(() => libraryPage.channels.map(facet => [facet.value, facet.count] as [string, number]), [libraryPage.channels]);
+  const activeCount = useMemo(() => visibleQueueRows.filter(({ item }) => item.status === "downloading" || item.status === "processing").length, [visibleQueueRows]);
+  const queuedCount = useMemo(() => visibleQueueRows.filter(({ item }) => item.status === "queued").length, [visibleQueueRows]);
+  const completedQueueCount = useMemo(() => visibleQueueRows.filter(({ item }) => item.status === "completed").length, [visibleQueueRows]);
+  const totalCurrentSpeed = useMemo(() => queueRows.reduce((sum, { item }) => sum + ((item.status === "downloading" || item.status === "processing") ? item.speedBytesPerSec : 0), 0), [queueRows]);
+  const libraryCategories = useMemo(() => libraryPage.categories.filter(facet => libraryFilterValueAllowed(facet.value)).map(facet => [facet.value, facet.count] as [string, number]), [libraryPage.categories]);
+  const libraryChannels = useMemo(() => libraryPage.channels.filter(facet => libraryFilterValueAllowed(facet.value)).map(facet => [facet.value, facet.count] as [string, number]), [libraryPage.channels]);
   const libraryStats = libraryPage.stats;
   const desiredLibraryQuery = useMemo<LibraryQuery>(() => ({
     q: librarySearch.trim() || undefined,
     type: libraryFilter === "all" ? undefined : libraryFilter,
-    category: libraryCategory === "all" ? undefined : libraryCategory,
-    channel: libraryChannel === "all" ? undefined : libraryChannel,
+    category: libraryCategory === "all" || !libraryFilterValueAllowed(libraryCategory) ? undefined : libraryCategory,
+    channel: libraryChannel === "all" || !libraryFilterValueAllowed(libraryChannel) ? undefined : libraryChannel,
     ...libraryView,
   }), [librarySearch, libraryFilter, libraryCategory, libraryChannel, libraryView]);
   const libraryQuerySettled = JSON.stringify(libraryAppliedQuery) === JSON.stringify(desiredLibraryQuery);
@@ -191,7 +205,7 @@ export function HomePage() {
   const [playlistSources, setPlaylistSources] = useState<PlaylistSource[]>([]);
   useEffect(() => {
     if (!isPlaylistCatalogQuery(libraryAppliedQuery)) return;
-    const next = playlistSourcesFromJobs(libraryJobs);
+    const next = playlistSourcesFromJobs(libraryJobs).filter(source => libraryFilterValueAllowed(source.id));
     void Promise.resolve().then(() => {
       setPlaylistSources(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
     });
@@ -376,29 +390,31 @@ export function HomePage() {
   const stableFilesystemAction = useCallback<typeof filesystemAction>((job, fileId, action) => latestLibraryActions.current.filesystemAction(job, fileId, action), []);
   const stableJobAction = useCallback<typeof jobAction>((job, action, fileId) => latestLibraryActions.current.jobAction(job, action as Parameters<typeof jobAction>[1], fileId), []);
   const stableBulkForgetLibraryItems = useCallback<typeof bulkForgetLibraryItems>(items => latestLibraryActions.current.bulkForgetLibraryItems(items), []);
+  const [libraryError, setLibraryError] = useState("");
   const handleOrganizationSaved = useCallback(() => {
-    void refreshLibrary().catch(error => setServiceError(errorMessage(error)));
-  }, [refreshLibrary, setServiceError]);
+    void refreshLibrary().then(() => setLibraryError("")).catch(error => setLibraryError(errorMessage(error)));
+  }, [refreshLibrary]);
   const handleLoadMoreLibrary = useCallback(() => {
-    void loadMoreLibrary().catch(error => setServiceError(errorMessage(error)));
-  }, [loadMoreLibrary, setServiceError]);
+    void loadMoreLibrary().then(() => setLibraryError("")).catch(error => setLibraryError(errorMessage(error)));
+  }, [loadMoreLibrary]);
   const handleLibraryImported = useCallback(async () => {
     try {
       await refreshLibrary();
+      setLibraryError("");
     } catch (error) {
-      setServiceError(errorMessage(error));
+      setLibraryError(errorMessage(error));
     }
     setLibraryOrganizationVersion(value => value + 1);
-  }, [refreshLibrary, setServiceError]);
+  }, [refreshLibrary]);
 
-  const filteredQueue = visibleQueueRows.filter(({ job, item }) => {
+  const filteredQueue = useMemo(() => visibleQueueRows.filter(({ job, item }) => {
     const query = search.trim().toLowerCase();
     if (query && !`${item.title} ${item.author ?? ""} ${job.title} ${job.url}`.toLowerCase().includes(query)) return false;
     if (queueFilter === "active") return item.status === "downloading" || item.status === "processing";
     if (queueFilter === "queued") return item.status === "queued";
     if (queueFilter === "completed") return item.status === "completed";
     return true;
-  });
+  }), [visibleQueueRows, search, queueFilter]);
 
   return (
     <div ref={pageRef} className="dark min-h-screen bg-[#0c0d10] text-neutral-100 selection:bg-rose-600 selection:text-white">
@@ -445,6 +461,7 @@ export function HomePage() {
         {storageWarnings.map(warning => <div key={warning.path} role="alert" className="flex items-start gap-2 rounded-xl border border-amber-800/60 bg-amber-950/40 px-4 py-3 text-sm text-amber-200"><HardDrive className="mt-0.5 size-4 shrink-0" aria-hidden="true" /><span className="min-w-0 break-words">Low disk space: {warning.path} has less than 5% free. Downloads will continue. Free up space on this disk.</span></div>)}
         {pollError && <div role="alert" className="flex items-start gap-2 rounded-xl border border-amber-800/60 bg-amber-950/40 px-4 py-3 text-sm text-amber-200"><AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />{pollError}</div>}
         {actionError && <div role="alert" className="flex items-start gap-2 rounded-xl border border-red-900 bg-red-950/40 px-4 py-3 text-sm text-red-200"><X className="mt-0.5 size-4 shrink-0" aria-hidden="true" />{actionError}</div>}
+        {libraryError && <div role="alert" className="flex items-start gap-2 rounded-xl border border-amber-800/60 bg-amber-950/40 px-4 py-3 text-sm text-amber-200"><AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />{libraryError}</div>}
 
         {tab === "queue" && <QueuePage
           url={url}
@@ -486,6 +503,7 @@ export function HomePage() {
           reorderQueuedJobs={reorderQueuedJobs}
           reorderPlaylistItems={reorderPlaylistItems}
           busyAction={busyAction}
+          busyActions={busyActions}
           downloadNext={downloadNext}
           queueFilter={queueFilter}
           setQueueFilter={setQueueFilter}
@@ -528,9 +546,11 @@ export function HomePage() {
           onViewChange={setLibraryView}
           hasMoreLibrary={Boolean(libraryPage.nextCursor)}
           loadingLibraryMore={loadingLibraryMore}
+          refreshingLibrary={libraryRefreshing}
           loadMoreLibrary={handleLoadMoreLibrary}
           connection={connection}
           busyAction={busyAction}
+          busyActions={busyActions}
           previewFile={stablePreviewFile}
           filesystemAction={stableFilesystemAction}
           jobAction={stableJobAction}
@@ -568,9 +588,9 @@ export function HomePage() {
         <div className="w-full max-w-4xl overflow-hidden rounded-2xl border border-neutral-700 bg-neutral-950 shadow-2xl">
           <div className="flex items-center justify-between gap-3 border-b border-neutral-800 px-4 py-3"><div className="min-w-0"><p className="text-xs font-bold uppercase tracking-wider text-rose-400">Local preview</p><h2 id="media-preview-title" className="truncate text-sm font-semibold text-white">{preview.title}</h2></div><button type="button" className={button} onClick={() => setPreview(null)} aria-label="Close media preview"><X className="size-4" aria-hidden="true" />Close</button></div>
           <div className="bg-black p-3 sm:p-5">
-            {preview.mimeType === "audio/mpeg" ? <MP3Preview key={preview.url} url={preview.url} mediaRef={element => { previewMedia.current = element; }} />
-              : preview.mimeType.startsWith("audio/") ? <audio ref={element => { previewMedia.current = element; }} controls preload="metadata" src={preview.url} className="w-full">This audio format cannot be played here.</audio>
-              : <video ref={element => { previewMedia.current = element; }} controls preload="metadata" src={preview.url} className="max-h-[70vh] w-full rounded-lg bg-black">This video format cannot be played here.</video>}
+            {preview.mimeType === "audio/mpeg" ? <MP3Preview key={preview.url} url={preview.url} mediaRef={setPreviewMedia} />
+              : preview.mimeType.startsWith("audio/") ? <audio key={preview.url} ref={setPreviewMedia} controls preload="metadata" src={preview.url} className="w-full">This audio format cannot be played here.</audio>
+              : <video key={preview.url} ref={setPreviewMedia} controls preload="metadata" src={preview.url} className="max-h-[70vh] w-full rounded-lg bg-black">This video format cannot be played here.</video>}
             {preview.chapters.length > 0 && <div className="mt-4 max-h-48 overflow-y-auto rounded-lg border border-neutral-800 p-2">
               <h3 className="px-2 pb-2 text-xs font-semibold text-neutral-300">Chapters</h3>
               <div className="grid gap-1 sm:grid-cols-2">
