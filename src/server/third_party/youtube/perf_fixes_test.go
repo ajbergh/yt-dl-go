@@ -133,13 +133,13 @@ func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { ret
 
 func TestGetVisitorIdDeduplicatesConcurrentColdStarts(t *testing.T) {
 	sharedVisitorID.mu.Lock()
+	origVal, origUpdated := sharedVisitorID.value, sharedVisitorID.updated
 	sharedVisitorID.value = ""
 	sharedVisitorID.updated = time.Time{}
 	sharedVisitorID.mu.Unlock()
 	t.Cleanup(func() {
 		sharedVisitorID.mu.Lock()
-		sharedVisitorID.value = ""
-		sharedVisitorID.updated = time.Time{}
+		sharedVisitorID.value, sharedVisitorID.updated = origVal, origUpdated
 		sharedVisitorID.mu.Unlock()
 	})
 
@@ -183,7 +183,6 @@ func TestGetVisitorIdDeduplicatesConcurrentColdStarts(t *testing.T) {
 		}()
 	}
 	<-started
-	time.Sleep(20 * time.Millisecond)
 	close(release)
 	wg.Wait()
 	close(errs)
@@ -360,5 +359,3 @@ func TestRound3CompiledGojaProgramAndEffectiveClientName(t *testing.T) {
 		t.Fatalf("EffectiveClientName = %q, want %q", video.EffectiveClientName, EmbeddedClient.Name)
 	}
 }
-
-

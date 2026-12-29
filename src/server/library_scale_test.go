@@ -214,12 +214,30 @@ func BenchmarkLibraryAPIAt10100Files(b *testing.B) {
 		b.Fatal(err)
 	}
 
+	// Capture a valid file-cursor from the first page so cursor pagination is
+	// benchmarked without recomputing the cursor inside the timed loop.
+	firstResp := httptest.NewRecorder()
+	s.ServeHTTP(firstResp, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/library/files?limit=100", nil))
+	if firstResp.Code != http.StatusOK {
+		b.Fatalf("GET first library files page returned %d: %s", firstResp.Code, firstResp.Body.String())
+	}
+	var firstPage struct {
+		NextCursor string `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(firstResp.Body.Bytes(), &firstPage); err != nil || firstPage.NextCursor == "" {
+		b.Fatalf("first library files page cursor missing: err=%v cursor=%q", err, firstPage.NextCursor)
+	}
+
 	for _, benchmark := range []struct {
 		name string
 		path string
 	}{
 		{name: "first-page-100-groups", path: "/api/library?limit=100"},
 		{name: "substring-search-one-group", path: "/api/library?limit=100&q=needle"},
+		{name: "files-first-page", path: "/api/library/files?limit=100"},
+		{name: "files-next-cursor", path: "/api/library/files?limit=100&cursor=" + firstPage.NextCursor},
+		{name: "files-category-filter", path: "/api/library/files?limit=100&category=Scale%20A"},
+		{name: "files-type-filter", path: "/api/library/files?limit=100&type=audio"},
 	} {
 		b.Run(benchmark.name, func(b *testing.B) {
 			b.ReportAllocs()
