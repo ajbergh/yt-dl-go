@@ -332,9 +332,12 @@ func (s *server) handleJobConfiguration(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
+	revision := job.persistenceRevision + 1
 	job.Job = updated
 	if err := s.persistJobSnapshotLocked(job, "save queued job configuration"); err != nil {
-		job.Job = previous
+		if job.persistenceRevision == revision {
+			job.Job = previous
+		}
 		fail(w, http.StatusInternalServerError, "Could not persist job configuration")
 		return
 	}

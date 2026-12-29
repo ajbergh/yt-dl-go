@@ -25,8 +25,9 @@ func (s *server) orderedQueuedJobsLocked() []*jobState {
 		if left.QueuePosition != right.QueuePosition {
 			return left.QueuePosition < right.QueuePosition
 		}
-		if left.CreatedAt != right.CreatedAt {
-			return left.CreatedAt < right.CreatedAt
+		leftCreated, rightCreated := normalizeLibraryTimestamp(left.CreatedAt), normalizeLibraryTimestamp(right.CreatedAt)
+		if leftCreated != rightCreated {
+			return leftCreated < rightCreated
 		}
 		return left.ID < right.ID
 	})
@@ -172,6 +173,10 @@ func (s *server) handleDownloadNext(w http.ResponseWriter, r *http.Request, jobI
 		fail(w, http.StatusNotFound, "Job not found")
 		return
 	}
+	if target.deleting || target.jobRemovalPending {
+		fail(w, http.StatusConflict, "This job is being removed or updated")
+		return
+	}
 	if target.Status != "queued" {
 		fail(w, http.StatusConflict, "Only queued jobs can be moved next")
 		return
@@ -203,6 +208,10 @@ func (s *server) handleItemOrder(w http.ResponseWriter, r *http.Request, jobID s
 	job := s.jobs[jobID]
 	if job == nil {
 		fail(w, http.StatusNotFound, "Job not found")
+		return
+	}
+	if job.deleting || job.jobRemovalPending {
+		fail(w, http.StatusConflict, "This job is being removed or updated")
 		return
 	}
 	if job.Status != "queued" || job.Kind != "playlist" {

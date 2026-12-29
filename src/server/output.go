@@ -328,9 +328,17 @@ func (s *server) finalizeLibraryOutput(j *jobState, file *mediaFile, moveSource 
 	folder := j.DownloadLocation
 	switch j.SubfolderSorting {
 	case "channel":
-		folder = filepath.Join(folder, sanitizePathComponent(channel))
+		component := sanitizePathComponent(channel)
+		if component == "" {
+			component = "Unknown Channel"
+		}
+		folder = filepath.Join(folder, component)
 	case "category":
-		folder = filepath.Join(folder, sanitizePathComponent(category))
+		component := sanitizePathComponent(category)
+		if component == "" {
+			component = "General"
+		}
+		folder = filepath.Join(folder, component)
 	case "flat":
 	default:
 		return errors.New("job contains an unsupported folder sorting rule")
@@ -426,13 +434,14 @@ func (s *server) finalizeLibraryOutput(j *jobState, file *mediaFile, moveSource 
 				return fmt.Errorf("publish download output: %w", err)
 			}
 		}
+		relative, relativeErr := filepath.Rel(j.DownloadLocation, destination)
+		if relativeErr != nil || unsafeRelativeOutputPath(relative) || filepath.Base(destination) != name {
+			return errors.New("output destination escapes the download directory")
+		}
 		file.OutputName = name
 		file.OutputPath = destination
-		file.OutputRelativePath = filepath.ToSlash(filepath.Join(filepath.Base(folder), name))
+		file.OutputRelativePath = filepath.ToSlash(relative)
 		file.PublishedAvailable = true
-		if j.SubfolderSorting == "flat" {
-			file.OutputRelativePath = name
-		}
 		return nil
 	}
 	return errors.New("could not choose an unused output filename")
