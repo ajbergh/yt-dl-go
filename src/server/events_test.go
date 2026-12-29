@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -126,14 +127,17 @@ func TestSSEInitialSnapshotAndFraming(t *testing.T) {
 
 func TestSSEPublishesCreatedJobSnapshot(t *testing.T) {
 	s := testServer(t, fixtureClient(1), nil)
-	ch := s.events.subscribe()
-	defer s.events.unsubscribe(ch)
+	sub := s.events.subscribe()
+	defer s.events.unsubscribe(sub)
 	created := createJob(t, s, testVideo)
 
 	deadline := time.After(time.Second)
 	for {
-		select {
-		case event := <-ch:
+		for {
+			event, ok := sub.pop()
+			if !ok {
+				break
+			}
 			if event.Type != "job-created" {
 				continue
 			}
@@ -141,39 +145,46 @@ func TestSSEPublishesCreatedJobSnapshot(t *testing.T) {
 				t.Fatalf("job-created SSE payload = %+v", event)
 			}
 			return
+		}
+		select {
+		case <-sub.notify:
 		case <-deadline:
 			t.Fatal("job-created SSE event was not published")
 		}
 	}
 }
 
-func drainTestEvents(ch chan serviceEvent) []serviceEvent {
+func drainTestEvents(sub *eventSubscription) []serviceEvent {
 	var events []serviceEvent
 	for {
-		select {
-		case event := <-ch:
-			events = append(events, event)
-		default:
+		event, ok := sub.pop()
+		if !ok {
 			return events
 		}
+		events = append(events, event)
 	}
 }
 
-func receiveTestEvent(t *testing.T, ch chan serviceEvent) serviceEvent {
+func receiveTestEvent(t *testing.T, sub *eventSubscription) serviceEvent {
 	t.Helper()
-	select {
-	case event := <-ch:
-		return event
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for SSE event")
-		return serviceEvent{}
+	deadline := time.After(time.Second)
+	for {
+		if event, ok := sub.pop(); ok {
+			return event
+		}
+		select {
+		case <-sub.notify:
+		case <-deadline:
+			t.Fatal("timed out waiting for SSE event")
+			return serviceEvent{}
+		}
 	}
 }
 
 func TestJobProgressEventIsCompactDeltaWithoutFullJobSnapshot(t *testing.T) {
 	s := &server{events: newEventBroker()}
-	ch := s.events.subscribe()
-	defer s.events.unsubscribe(ch)
+	sub := s.events.subscribe()
+	defer s.events.unsubscribe(sub)
 	items := make([]queueItem, 50)
 	for index := range items {
 		items[index] = queueItem{Index: index + 1, Status: "downloading", Title: strings.Repeat("x", 64)}
@@ -184,7 +195,7 @@ func TestJobProgressEventIsCompactDeltaWithoutFullJobSnapshot(t *testing.T) {
 		Failures: []itemFailure{{Index: 2, Error: "fixture failure"}},
 	}}
 	s.updateProgress(j, 1, 500, 1000)
-	event := receiveTestEvent(t, ch)
+	event := receiveTestEvent(t, sub)
 	if event.Type != "job-progress" || event.JobID != j.ID || event.Job != nil || event.JobProgress == nil {
 		t.Fatalf("progress event carried a full job snapshot or missing delta: %+v", event)
 	}
@@ -216,34 +227,34 @@ func TestJobProgressEventIsCompactDeltaWithoutFullJobSnapshot(t *testing.T) {
 
 func TestUpdateProgressStillThrottlesAt200ms(t *testing.T) {
 	s := &server{events: newEventBroker()}
-	ch := s.events.subscribe()
-	defer s.events.unsubscribe(ch)
+	sub := s.events.subscribe()
+	defer s.events.unsubscribe(sub)
 	j := &jobState{Job: Job{ID: "throttle-job", Status: "downloading", Items: []queueItem{{Index: 1, Status: "downloading"}}}}
 	s.updateProgress(j, 1, 100, 10000)
-	if event := receiveTestEvent(t, ch); event.Type != "job-progress" {
+	if event := receiveTestEvent(t, sub); event.Type != "job-progress" {
 		t.Fatalf("first progress event = %+v", event)
 	}
 	s.updateProgress(j, 1, 200, 10000)
-	if events := drainTestEvents(ch); len(events) != 0 {
+	if events := drainTestEvents(sub); len(events) != 0 {
 		t.Fatalf("progress was not throttled within 200ms: %+v", events)
 	}
 	s.mu.Lock()
 	j.progressEventAt = time.Now().Add(-201 * time.Millisecond)
 	s.mu.Unlock()
 	s.updateProgress(j, 1, 300, 10000)
-	if event := receiveTestEvent(t, ch); event.JobProgress == nil || event.JobProgress.Item == nil || event.JobProgress.Item.DownloadedBytes != 300 {
+	if event := receiveTestEvent(t, sub); event.JobProgress == nil || event.JobProgress.Item == nil || event.JobProgress.Item.DownloadedBytes != 300 {
 		t.Fatalf("post-throttle progress event = %+v", event)
 	}
 	s.updateProgress(j, 1, 10000, 10000)
-	if event := receiveTestEvent(t, ch); event.JobProgress == nil || event.JobProgress.Item == nil || event.JobProgress.Item.Progress == nil || *event.JobProgress.Item.Progress != 100 {
+	if event := receiveTestEvent(t, sub); event.JobProgress == nil || event.JobProgress.Item == nil || event.JobProgress.Item.Progress == nil || *event.JobProgress.Item.Progress != 100 {
 		t.Fatalf("completion progress was throttled: %+v", event)
 	}
 }
 
 func TestSlowClientRetainsStateEventsAndCoalescesProgress(t *testing.T) {
 	b := newEventBroker()
-	ch := b.subscribe()
-	defer b.unsubscribe(ch)
+	sub := b.subscribe()
+	defer b.unsubscribe(sub)
 	for value := 0; value < 130; value++ {
 		progress := float64(value)
 		b.publish(serviceEvent{Type: "job-progress", JobID: "job-a", JobProgress: &jobProgressEvent{JobID: "job-a", Progress: &progress, DownloadedBytes: int64(value)}})
@@ -252,7 +263,7 @@ func TestSlowClientRetainsStateEventsAndCoalescesProgress(t *testing.T) {
 	for _, eventType := range stateTypes {
 		b.publish(serviceEvent{Type: eventType, JobID: "state-" + eventType, Job: &Job{ID: "state-" + eventType}})
 	}
-	events := drainTestEvents(ch)
+	events := drainTestEvents(sub)
 	seenState := map[string]bool{}
 	seenStateOrder := make([]string, 0, len(stateTypes))
 	progressCount, latestProgress := 0, int64(-1)
@@ -285,8 +296,8 @@ func TestSlowClientRetainsStateEventsAndCoalescesProgress(t *testing.T) {
 	}
 
 	b2 := newEventBroker()
-	ch2 := b2.subscribe()
-	defer b2.unsubscribe(ch2)
+	sub2 := b2.subscribe()
+	defer b2.unsubscribe(sub2)
 	for index := 0; index < 120; index++ {
 		b2.publish(serviceEvent{Type: "job-status", JobID: fmt.Sprintf("state-%03d", index)})
 	}
@@ -295,7 +306,7 @@ func TestSlowClientRetainsStateEventsAndCoalescesProgress(t *testing.T) {
 		jobID := fmt.Sprintf("job-%d", index%2)
 		b2.publish(serviceEvent{Type: "job-progress", JobID: jobID, JobProgress: &jobProgressEvent{JobID: jobID, Progress: &progress}})
 	}
-	events2 := drainTestEvents(ch2)
+	events2 := drainTestEvents(sub2)
 	stateCount, progressCount2 := 0, 0
 	for index, event := range events2 {
 		if index > 0 && event.ID <= events2[index-1].ID {
@@ -315,8 +326,8 @@ func TestSlowClientRetainsStateEventsAndCoalescesProgress(t *testing.T) {
 
 func TestSlowClientCoalescesProgressPerJobItemAndPreservesOrder(t *testing.T) {
 	b := newEventBroker()
-	ch := b.subscribe()
-	defer b.unsubscribe(ch)
+	sub := b.subscribe()
+	defer b.unsubscribe(sub)
 	for index := 0; index <= 128; index++ {
 		progress := float64(index)
 		itemIndex := 1 + index%2
@@ -325,7 +336,7 @@ func TestSlowClientCoalescesProgressPerJobItemAndPreservesOrder(t *testing.T) {
 			Item: &jobProgressItem{Index: itemIndex, Progress: &progress, DownloadedBytes: int64(index)},
 		}})
 	}
-	events := drainTestEvents(ch)
+	events := drainTestEvents(sub)
 	if len(events) == 0 {
 		t.Fatal("progress burst produced no events")
 	}
@@ -357,5 +368,121 @@ func TestSlowClientCoalescesProgressPerJobItemAndPreservesOrder(t *testing.T) {
 	}
 	if latestJobProgress != 128 {
 		t.Fatalf("job-level progress did not keep the latest value: %v events=%+v", latestJobProgress, events)
+	}
+}
+
+func TestSlowClientConcurrentPublishAndReaderPreservesOrder(t *testing.T) {
+	b := newEventBroker()
+	sub := b.subscribe()
+	defer b.unsubscribe(sub)
+
+	const stateEvents = 20
+	const progressEvents = 500
+	expectedState := make([]string, 0, stateEvents)
+	publishDone := make(chan struct{})
+	readerDone := make(chan struct{})
+	var received []serviceEvent
+	go func() {
+		defer close(readerDone)
+		for {
+			if event, ok := sub.pop(); ok {
+				received = append(received, event)
+				runtime.Gosched()
+				continue
+			}
+			select {
+			case <-sub.notify:
+			case <-publishDone:
+				for {
+					event, ok := sub.pop()
+					if !ok {
+						return
+					}
+					received = append(received, event)
+				}
+			}
+		}
+	}()
+
+	for index := 0; index < progressEvents+stateEvents; index++ {
+		if index%26 == 25 && len(expectedState) < stateEvents {
+			jobID := fmt.Sprintf("state-%02d", len(expectedState))
+			expectedState = append(expectedState, jobID)
+			b.publish(serviceEvent{Type: "job-status", JobID: jobID})
+			continue
+		}
+		progress := float64(index)
+		b.publish(serviceEvent{Type: "job-progress", JobID: "job-a", JobProgress: &jobProgressEvent{JobID: "job-a", Progress: &progress, DownloadedBytes: int64(index)}})
+	}
+	close(publishDone)
+	select {
+	case <-readerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow reader did not finish")
+	}
+	if sub.isClosed() {
+		t.Fatal("slow client disconnected despite bounded state events")
+	}
+	gotState := make([]string, 0, stateEvents)
+	var latestProgress int64 = -1
+	for index, event := range received {
+		if index > 0 && event.ID <= received[index-1].ID {
+			t.Fatalf("concurrent reader received events out of order: index=%d id=%d previous=%d events=%+v", index, event.ID, received[index-1].ID, received)
+		}
+		if event.Type == "job-status" {
+			gotState = append(gotState, event.JobID)
+		}
+		if event.Type == "job-progress" && event.JobProgress != nil {
+			if event.JobProgress.DownloadedBytes > latestProgress {
+				latestProgress = event.JobProgress.DownloadedBytes
+			}
+		}
+	}
+	if len(gotState) != len(expectedState) {
+		t.Fatalf("slow client lost state events: got=%v want=%v", gotState, expectedState)
+	}
+	for index := range expectedState {
+		if gotState[index] != expectedState[index] {
+			t.Fatalf("state event order changed: got=%v want=%v", gotState, expectedState)
+		}
+	}
+	if latestProgress != 518 {
+		t.Fatalf("slow client did not retain the latest progress: got=%d want=518", latestProgress)
+	}
+}
+
+func TestSlowClientDisconnectsInsteadOfDroppingStateEvents(t *testing.T) {
+	b := newEventBroker()
+	exact := b.subscribe()
+	for index := 0; index < clientEventBuffer; index++ {
+		b.publish(serviceEvent{Type: "job-status", JobID: fmt.Sprintf("exact-%03d", index)})
+	}
+	if exact.isClosed() {
+		t.Fatal("client disconnected at exactly the state event capacity")
+	}
+	exactEvents := drainTestEvents(exact)
+	if len(exactEvents) != clientEventBuffer {
+		t.Fatalf("retained state events = %d, want %d", len(exactEvents), clientEventBuffer)
+	}
+	for index, event := range exactEvents {
+		if index > 0 && event.ID <= exactEvents[index-1].ID {
+			t.Fatalf("state events are not ordered: %+v", exactEvents)
+		}
+		if event.JobID != fmt.Sprintf("exact-%03d", index) {
+			t.Fatalf("state event %d changed order: %s", index, event.JobID)
+		}
+	}
+	b.unsubscribe(exact)
+
+	overflow := b.subscribe()
+	defer b.unsubscribe(overflow)
+	for index := 0; index < clientEventBuffer+1; index++ {
+		b.publish(serviceEvent{Type: "job-status", JobID: fmt.Sprintf("over-%03d", index)})
+	}
+	if !overflow.isClosed() {
+		t.Fatal("expected state event overflow to disconnect the slow client instead of dropping state")
+	}
+	if events := drainTestEvents(overflow); len(events) != 0 {
+		t.Fatalf("disconnected slow client retained %d events", len(events))
 	}
 }
