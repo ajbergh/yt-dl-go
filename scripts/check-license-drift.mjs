@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -37,5 +38,17 @@ if (changed.trim()) {
     encoding: "utf8",
   });
   if (noticeDiff.trim()) process.stderr.write(noticeDiff);
+  process.exitCode = 1;
+}
+
+// Keep the LGPL relinking guide pinned to the Go module version recorded in go.mod.
+const goMod = readFileSync(path.join(repoRoot, "src/server/go.mod"), "utf8");
+const goAacVersion = goMod.match(/^\s*github\.com\/tphakala\/go-aac\s+(v\S+)/m)?.[1];
+const lgplGuide = readFileSync(path.join(repoRoot, "src/server/LGPL_RELINKING.md"), "utf8");
+const documentedGoAacVersion = lgplGuide.match(/github\.com\/tphakala\/go-aac`\s+(v\d+\.\d+\.\d+)/)?.[1];
+if (!goAacVersion || documentedGoAacVersion !== goAacVersion) {
+  process.stderr.write(
+    `LGPL_RELINKING.md must reference github.com/tphakala/go-aac ${goAacVersion || "(version missing from go.mod)"}; found ${documentedGoAacVersion || "nothing"}.\n`,
+  );
   process.exitCode = 1;
 }

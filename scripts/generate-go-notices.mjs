@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,8 +17,14 @@ const ignoredPackages = [
   // Keep its tracked upstream MIT license in the generated report below.
   "github.com/kkdai/youtube/v2",
 ];
-const cacheDirectory = mkdtempSync(path.join(repoRoot, ".go-licenses-cache-"));
-const outputsDirectory = mkdtempSync(path.join(repoRoot, ".go-licenses-output-"));
+const youtubeUpstream = readFileSync(path.join(serverRoot, "third_party", "youtube", "UPSTREAM.md"), "utf8");
+const youtubeVersionMatch = youtubeUpstream.match(/Source:\s*github\.com\/kkdai\/youtube\/v2,\s*(v\d+\.\d+\.\d+)/);
+if (!youtubeVersionMatch) {
+  throw new Error("Could not determine github.com/kkdai/youtube/v2 version from third_party/youtube/UPSTREAM.md");
+}
+const youtubeVersion = youtubeVersionMatch[1];
+const cacheDirectory = mkdtempSync(path.join(os.tmpdir(), "yt-dl-go-go-licenses-cache-"));
+const outputsDirectory = mkdtempSync(path.join(os.tmpdir(), "yt-dl-go-go-licenses-output-"));
 process.on("exit", () => {
   rmSync(cacheDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   // go-licenses preserves read-only module-cache source files. Windows needs
@@ -111,7 +118,7 @@ for (const [goos, goarch] of targets) {
     if (!previous) savedFiles.set(relativePath, contents);
   }
 }
-rowByPackage.set("github.com/kkdai/youtube/v2", ["github.com/kkdai/youtube/v2", "https://pkg.go.dev/github.com/kkdai/youtube/v2@v2.10.6", "MIT"]);
+rowByPackage.set("github.com/kkdai/youtube/v2", ["github.com/kkdai/youtube/v2", `https://pkg.go.dev/github.com/kkdai/youtube/v2@${youtubeVersion}`, "MIT"]);
 savedFiles.set(
   path.join("github.com", "kkdai", "youtube", "v2", "LICENSE"),
   readFileSync(path.join(serverRoot, "third_party", "youtube", "LICENSE")),
@@ -180,7 +187,7 @@ writeFileSync(reportPath, [
   "",
   "Generated from the Go packages used by supported release targets with `go-licenses`. The CSV companion preserves package paths and license classifications; redistributed license texts and the LGPL component's source are under `licenses/go/`.",
   "",
-  "The kkdai/youtube v2.10.6 entry includes a local MIT-licensed compatibility patch. See [patch provenance and changes](third_party/youtube/UPSTREAM.md); the original license is retained with the source.",
+  `The kkdai/youtube ${youtubeVersion} entry includes a local MIT-licensed compatibility patch. See [patch provenance and changes](third_party/youtube/UPSTREAM.md); the original license is retained with the source.`,
   "",
   "| Package | Version | License | Source | Included text/source |",
   "| --- | --- | --- | --- | --- |",

@@ -1,6 +1,6 @@
 # LGPL component source and relinking
 
-The application uses `github.com/tphakala/go-aac` v0.7.0, an LGPL-2.1-or-later AAC decoder. Its complete source is included in `licenses/go/github.com/tphakala/go-aac/` in binary packages. The source also remains available as a Go module at the exact version recorded in `go.mod` and `go.sum`.
+The application uses `github.com/tphakala/go-aac` v0.7.2, an LGPL-2.1-or-later AAC decoder. Its complete source is included in `licenses/go/github.com/tphakala/go-aac/` in binary packages. The source also remains available as a Go module at the exact version recorded in `go.mod` and `go.sum`.
 
 ## Modify and rebuild
 
