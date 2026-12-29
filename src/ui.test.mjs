@@ -1647,7 +1647,7 @@ describe("Downloader UI and Go API integration", () => {
       await remount();
       await connect();
       await click(button("Vault"));
-      expect(observers.length).toBeGreaterThan(0);
+      expect(observers).toHaveLength(1);
       expect(observers[0].options.rootMargin).toBe("400px 0px");
       expect(requests.filter(item => item.path.endsWith("/thumbnail"))).toHaveLength(0);
       await act(async () => {
@@ -2199,5 +2199,122 @@ describe("Downloader UI and Go API integration", () => {
     expect(sources()).toEqual(expected);
     expect(container.textContent).toContain("Catalog Alpha clip");
     expect(container.textContent).not.toContain("Catalog Beta clip");
+  });
+
+  test("stops non-MP3 preview playback and clears the media source when closed", async () => {
+    rows = [{ ...job, status: "completed", completedCount: 1, totalCount: 1, files: [
+      { id: "video-file", name: "clip.mp4", title: "Preview clip", size: 1024, mimeType: "video/mp4", publishedAvailable: true, managedAvailable: false },
+    ] }];
+    await remount();
+    await click(button("Vault"));
+    await click(button("Preview"));
+    const video = container.querySelector('[role="dialog"] video');
+    expect(video).toBeTruthy();
+    let paused = false, loaded = false, removedSrc = false;
+    const pause = video.pause.bind(video);
+    const load = video.load.bind(video);
+    const removeAttribute = video.removeAttribute.bind(video);
+    video.pause = () => { paused = true; pause(); };
+    video.load = () => { loaded = true; load(); };
+    video.removeAttribute = name => { if (name === "src") removedSrc = true; return removeAttribute(name); };
+    await click(button("Close"));
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(paused).toBe(true);
+    expect(removedSrc).toBe(true);
+    expect(loaded).toBe(true);
+  });
+
+  test("falls back to remote artwork after a local thumbnail decode failure", async () => {
+    rows = [{ ...job, id: "thumb-fallback-job", status: "completed", completedCount: 1, totalCount: 1, files: [
+      { id: "thumb-fallback", name: "clip.mp4", title: "Thumb fallback", size: 1024,
+        thumbnailUrl: "https://i.ytimg.com/vi/fallback/hqdefault.jpg",
+        thumbnailLocalAvailable: true, thumbnailMimeType: "image/jpeg", publishedAvailable: true, managedAvailable: true },
+    ] }];
+    await remount();
+    await click(button("Vault"));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+    const localImage = container.querySelector('img[data-local-thumbnail="preferred"]');
+    expect(localImage).toBeTruthy();
+    await act(async () => { localImage.dispatchEvent(new testWindow.Event("error")); });
+    const fallback = container.querySelector('[data-media-card] img');
+    expect(fallback).toBeTruthy();
+    expect(fallback.getAttribute("src")).toBe("https://i.ytimg.com/vi/fallback/hqdefault.jpg");
+    expect(fallback.getAttribute("data-local-thumbnail")).toBeNull();
+  });
+
+  test("surfaces Vault load-more failures while the service is ready", async () => {
+    rows = [{ ...job, id: "load-more-fail", status: "completed", completedCount: 60, totalCount: 60, files: Array.from({ length: 60 }, (_, index) => ({
+      id: "fail-" + String(index).padStart(3, "0"), name: "fail-" + index + ".mp4", title: "Fail " + index, size: 1024, publishedAvailable: true,
+    })) }];
+    await remount();
+    await connect();
+    await click(button("Vault"));
+    const mockedFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === "/api/library/files" && parsed.searchParams.get("cursor")) {
+        return Response.json({ error: "Library page failed" }, { status: 500 });
+      }
+      return mockedFetch(url, init);
+    };
+    try {
+      await click(button("Load more"));
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+      expect(container.textContent).toContain("Vault page failed");
+    } finally { globalThis.fetch = mockedFetch; }
+  });
+
+  test("coalesces finalized-file Vault refreshes and disables load more while refreshing", async () => {
+    keepEventsOpen = true;
+    rows = [{ ...job, id: "coalesce-job", status: "downloading", files: Array.from({ length: 60 }, (_, index) => ({
+      id: "co-" + String(index).padStart(3, "0"), name: "co-" + index + ".mp4", title: "Co " + index, size: 1024, publishedAvailable: true,
+    })) }];
+    await remount();
+    await connect();
+    await click(button("Vault"));
+    expect(container.querySelectorAll("[data-media-card]")).toHaveLength(50);
+    const mockedFetch = globalThis.fetch;
+    const releases = [];
+    let refreshRequests = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === "/api/library/files" && !parsed.searchParams.get("cursor")) {
+        refreshRequests++;
+        return new Promise(resolve => releases.push(() => resolve(mockedFetch(url, init))));
+      }
+      return mockedFetch(url, init);
+    };
+    try {
+      await act(async () => {
+        emitLiveEvent({ type: "job-file-finalized", job: rows[0] });
+        await new Promise(resolve => setTimeout(resolve, 0));
+      });
+      expect(refreshRequests).toBe(1);
+      expect(container.textContent).toContain("Refreshing…");
+      expect(button("Load more").disabled).toBe(true);
+      await act(async () => {
+        for (let index = 0; index < 3; index++) emitLiveEvent({ type: "job-file-finalized", job: rows[0] });
+        await new Promise(resolve => setTimeout(resolve, 0));
+      });
+      expect(refreshRequests).toBe(1);
+      await act(async () => { releases[0](); await new Promise(resolve => setTimeout(resolve, 20)); });
+      expect(refreshRequests).toBe(2);
+      expect(button("Load more").disabled).toBe(true);
+      await act(async () => { releases[1](); await new Promise(resolve => setTimeout(resolve, 20)); });
+      expect(container.textContent).not.toContain("Refreshing…");
+      expect(button("Load more").disabled).toBe(false);
+    } finally { globalThis.fetch = mockedFetch; }
+  });
+
+  test("context menu triggers expose menu semantics and update expanded state", async () => {
+    rows = [{ ...job, kind: "video", title: "Menu semantics", url: "https://www.youtube.com/watch?v=abcdefghijk", status: "downloading" }];
+    await remount();
+    const trigger = container.querySelector('article[aria-label="Menu semantics"]');
+    expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    await contextMenu(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => { document.body.dispatchEvent(new testWindow.Event("pointerdown", { bubbles: true })); });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
   });
 });

@@ -3,9 +3,10 @@
  * for dirty tracking; successful saves adopt server-normalized preferences and
  * runtime metadata. Folder/notification choices remain drafts until saved.
  */
-import { useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
 import { api, type AppSettings, type RuntimeSettingSources, type RuntimeSettingValues, type ServiceConnection } from "../lib/downloader";
 import { errorMessage, notificationAPI } from "../components/downloader/view-model";
+import { mergeSettingsDraft } from "./use-service";
 
 type UseSettingsOptions = {
   connection: ServiceConnection;
@@ -27,10 +28,19 @@ export function useSettings({
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [settingsBeforeEdits, setSettingsBeforeEdits] = useState<AppSettings | null>(null);
   const settingsDirty = settingsBeforeEdits !== null && JSON.stringify(settingsBeforeEdits) !== JSON.stringify(settings);
+  const latestSettings = useRef(settings);
+  const editVersion = useRef(0);
+  useEffect(() => { latestSettings.current = settings; }, [settings]);
 
   function changeSetting<K extends keyof AppSettings>(key: K, value: AppSettings[K]) {
-    setSettingsBeforeEdits(previous => previous ?? settings);
-    setSettings(previous => ({ ...previous, [key]: value }));
+    editVersion.current += 1;
+    const baseline = latestSettings.current;
+    setSettingsBeforeEdits(previous => previous ?? baseline);
+    setSettings(previous => {
+      const next = { ...previous, [key]: value };
+      latestSettings.current = next;
+      return next;
+    });
     setSettingsSaved(false);
   }
 
@@ -61,18 +71,27 @@ export function useSettings({
     setSavingSettings(true);
     setServiceError("");
     setSettingsSaved(false);
+    const submitted = latestSettings.current;
+    const submittedEditVersion = editVersion.current;
     try {
       const result = await api<{ settings: AppSettings; sources?: RuntimeSettingSources; effective?: RuntimeSettingValues }>(connection, "/api/settings", {
         method: "PUT",
-        body: JSON.stringify(settings),
+        body: JSON.stringify(submitted),
         signal: AbortSignal.timeout(10000),
       });
-      setSettings(result.settings);
+      // Preserve any edits made while the PUT was in flight: adopt the server's
+      // normalized values for untouched fields and keep newer local fields dirty
+      // against the newly saved baseline.
+      const editedDuringSave = editVersion.current !== submittedEditVersion;
+      const currentDraft = latestSettings.current;
+      const merged = editedDuringSave ? mergeSettingsDraft(currentDraft, submitted, result.settings) : result.settings;
+      latestSettings.current = merged;
+      setSettings(merged);
       onSettingsSaved?.(result.settings);
-      setSettingsBeforeEdits(null);
+      setSettingsBeforeEdits(result.settings);
       setRuntimeSettingSources(result.sources ?? {});
       setRuntimeSettingValues(result.effective ?? {});
-      setSettingsSaved(true);
+      setSettingsSaved(!editedDuringSave || JSON.stringify(merged) === JSON.stringify(result.settings));
     } catch (error) {
       setServiceError(errorMessage(error));
     } finally {
@@ -121,13 +140,19 @@ export function useSettings({
 
   function removeCategory(category: string) {
     if (settings.userCategories.length <= 1) return;
-    setSettingsBeforeEdits(previous => previous ?? settings);
+    editVersion.current += 1;
+    const baseline = latestSettings.current;
+    setSettingsBeforeEdits(previous => previous ?? baseline);
     const remaining = settings.userCategories.filter(value => value !== category);
-    setSettings(previous => ({
-      ...previous,
-      userCategories: remaining,
-      defaultCategory: previous.defaultCategory === category ? (remaining[0] ?? "General") : previous.defaultCategory,
-    }));
+    setSettings(previous => {
+      const next = {
+        ...previous,
+        userCategories: remaining,
+        defaultCategory: previous.defaultCategory === category ? (remaining[0] ?? "General") : previous.defaultCategory,
+      };
+      latestSettings.current = next;
+      return next;
+    });
     setSettingsSaved(false);
   }
 
