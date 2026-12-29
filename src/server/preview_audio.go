@@ -19,10 +19,28 @@ import (
 )
 
 const (
-	mp3PreviewCacheMaxEntries = 4
-	mp3PreviewCacheMaxBytes   = int64(1 << 30)
-	mp3PreviewCacheStaleAge   = 10 * time.Minute
+	mp3PreviewCacheMaxEntries      = 4
+	mp3PreviewCacheMaxBytes        = int64(1 << 30)
+	mp3PreviewCacheStaleAge        = 10 * time.Minute
+	mp3PreviewMaxConcurrentDecodes = 2
+	mp3PreviewMaxSpoolBytes        = int64(512 << 20)
+	mp3PreviewCacheCleanupInterval = time.Minute
 )
+
+var mp3PreviewDecodeSlots = make(chan struct{}, mp3PreviewMaxConcurrentDecodes)
+
+func acquireMP3PreviewDecodeSlot(ctx context.Context) error {
+	select {
+	case mp3PreviewDecodeSlots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseMP3PreviewDecodeSlot() {
+	<-mp3PreviewDecodeSlots
+}
 
 type previewContextReader struct {
 	ctx    context.Context
@@ -63,7 +81,8 @@ func prepareMP3Preview(ctx context.Context, root string, source io.Reader) (resu
 		return nil, err
 	}
 	// RIFF/WAV has 32-bit size fields; this is a container bound, not a job quota.
-	const maxPCMBytes = int64(1<<32 - 1 - 36)
+	// A bounded per-preview spool also caps aggregate decode disk usage.
+	const maxPCMBytes = mp3PreviewMaxSpoolBytes
 	count, err := io.Copy(output, previewContextReader{ctx, io.LimitReader(decoder, maxPCMBytes+1)})
 	if err != nil {
 		return nil, err
@@ -116,10 +135,23 @@ type mp3PreviewFlight struct {
 }
 
 type mp3PreviewCacheState struct {
-	mu         sync.Mutex
-	entries    map[string]*mp3PreviewEntry
-	flights    map[string]*mp3PreviewFlight
-	totalBytes int64
+	mu          sync.Mutex
+	entries     map[string]*mp3PreviewEntry
+	flights     map[string]*mp3PreviewFlight
+	totalBytes  int64
+	lastCleanup map[string]time.Time
+}
+
+func (c *mp3PreviewCacheState) ensureInitializedLocked() {
+	if c.entries == nil {
+		c.entries = make(map[string]*mp3PreviewEntry)
+	}
+	if c.flights == nil {
+		c.flights = make(map[string]*mp3PreviewFlight)
+	}
+	if c.lastCleanup == nil {
+		c.lastCleanup = make(map[string]time.Time)
+	}
 }
 
 var mp3PreviewCache = &mp3PreviewCacheState{
@@ -257,8 +289,8 @@ func (c *mp3PreviewCacheState) evictLocked(required int64) {
 	}
 }
 
-func (c *mp3PreviewCacheState) cleanupStaleLocked(root string, now time.Time) {
-	active := make(map[string]struct{})
+func (c *mp3PreviewCacheState) collectStaleLocked(root string, now time.Time) (removed []string, active map[string]struct{}, scan bool) {
+	active = make(map[string]struct{})
 	for key, entry := range c.entries {
 		active[entry.path] = struct{}{}
 		if entry.root != root || entry.refs > 0 {
@@ -273,9 +305,27 @@ func (c *mp3PreviewCacheState) cleanupStaleLocked(root string, now time.Time) {
 			c.totalBytes -= entry.size
 			entry.counted = false
 		}
-		_ = os.Remove(entry.path)
+		removed = append(removed, entry.path)
 	}
-	removeStalePreviewFiles(root, active, mp3PreviewCacheStaleAge, now)
+	last, seen := c.lastCleanup[root]
+	if !seen || now.Sub(last) >= mp3PreviewCacheCleanupInterval {
+		c.lastCleanup[root] = now
+		scan = true
+	}
+	return removed, active, scan
+}
+
+func (c *mp3PreviewCacheState) cleanupStaleOutsideLock(root string, now time.Time) {
+	c.mu.Lock()
+	c.ensureInitializedLocked()
+	removed, active, scan := c.collectStaleLocked(root, now)
+	c.mu.Unlock()
+	for _, path := range removed {
+		_ = os.Remove(path)
+	}
+	if scan {
+		removeStalePreviewFiles(root, active, mp3PreviewCacheStaleAge, now)
+	}
 }
 
 func removeStalePreviewFiles(root string, active map[string]struct{}, maxAge time.Duration, now time.Time) {
@@ -310,6 +360,8 @@ func cleanupStaleMP3Previews(root string, maxAge time.Duration) {
 	c := mp3PreviewCache
 	active := make(map[string]struct{})
 	c.mu.Lock()
+	c.ensureInitializedLocked()
+	var removed []string
 	for key, entry := range c.entries {
 		if entry.root != root {
 			continue
@@ -324,9 +376,12 @@ func cleanupStaleMP3Previews(root string, maxAge time.Duration) {
 			c.totalBytes -= entry.size
 			entry.counted = false
 		}
-		_ = os.Remove(entry.path)
+		removed = append(removed, entry.path)
 	}
 	c.mu.Unlock()
+	for _, path := range removed {
+		_ = os.Remove(path)
+	}
 	removeStalePreviewFiles(root, active, maxAge, now)
 }
 
@@ -335,14 +390,15 @@ func (c *mp3PreviewCacheState) acquire(ctx context.Context, root, key, sourcePat
 		return nil, nil, err
 	}
 	now := time.Now()
+	c.cleanupStaleOutsideLock(root, now)
 	c.mu.Lock()
-	c.cleanupStaleLocked(root, now)
+	c.ensureInitializedLocked()
 	if entry := c.entries[key]; entry != nil && !entry.removed {
 		if info, err := os.Stat(entry.path); err == nil && info.Mode().IsRegular() && info.Size() == entry.size {
 			entry.lastUsed = now
 			entry.refs++
 			c.mu.Unlock()
-			return entry, releaseMP3Preview(entry), nil
+			return entry, releaseMP3Preview(c, entry), nil
 		}
 		if entry.refs == 0 {
 			delete(c.entries, key)
@@ -404,7 +460,7 @@ func waitMP3PreviewFlight(ctx context.Context, c *mp3PreviewCacheState, flight *
 	if entry == nil {
 		return nil, nil, errors.New("audio preview could not be prepared")
 	}
-	return entry, releaseMP3Preview(entry), nil
+	return entry, releaseMP3Preview(c, entry), nil
 }
 
 func finishMP3PreviewFlight(c *mp3PreviewCacheState, flight *mp3PreviewFlight, entry *mp3PreviewEntry, err error) {
@@ -430,7 +486,13 @@ func runMP3PreviewDecode(c *mp3PreviewCacheState, flight *mp3PreviewFlight, deco
 		finishMP3PreviewFlight(c, flight, nil, err)
 		return
 	}
+	if err := acquireMP3PreviewDecodeSlot(decodeCtx); err != nil {
+		_ = source.Close()
+		finishMP3PreviewFlight(c, flight, nil, err)
+		return
+	}
 	output, err := prepareMP3Preview(decodeCtx, root, source)
+	releaseMP3PreviewDecodeSlot()
 	_ = source.Close()
 	if err != nil {
 		finishMP3PreviewFlight(c, flight, nil, err)
@@ -502,9 +564,8 @@ func runMP3PreviewDecode(c *mp3PreviewCacheState, flight *mp3PreviewFlight, deco
 	}
 }
 
-func releaseMP3Preview(entry *mp3PreviewEntry) func() {
+func releaseMP3Preview(c *mp3PreviewCacheState, entry *mp3PreviewEntry) func() {
 	return func() {
-		c := mp3PreviewCache
 		var removePath string
 		c.mu.Lock()
 		if entry.refs > 0 {
@@ -529,7 +590,11 @@ func releaseMP3Preview(entry *mp3PreviewEntry) func() {
 }
 
 func (s *server) serveUncachedMP3Preview(w http.ResponseWriter, r *http.Request, source io.Reader, name string) {
+	if err := acquireMP3PreviewDecodeSlot(r.Context()); err != nil {
+		return
+	}
 	preview, err := prepareMP3Preview(r.Context(), s.cfg.root, source)
+	releaseMP3PreviewDecodeSlot()
 	if err != nil {
 		if r.Context().Err() == nil {
 			fail(w, http.StatusUnprocessableEntity, "Audio preview could not be decoded. The saved MP3 is still available.")

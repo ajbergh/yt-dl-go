@@ -27,9 +27,10 @@ type metadataFlight struct {
 	err   error
 }
 type videoMetadataCache struct {
-	mu      sync.Mutex
-	entries map[string]metadataCacheEntry
-	flights map[string]*metadataFlight
+	mu          sync.Mutex
+	entries     map[string]metadataCacheEntry
+	flights     map[string]*metadataFlight
+	generations map[string]uint64
 }
 
 var sharedVideoMetadata = &videoMetadataCache{}
@@ -61,6 +62,10 @@ func (cache *videoMetadataCache) load(ctx context.Context, key string, fetch fun
 			cache.entries = make(map[string]metadataCacheEntry)
 			cache.flights = make(map[string]*metadataFlight)
 		}
+		if cache.generations == nil {
+			cache.generations = make(map[string]uint64)
+		}
+		generation := cache.generations[key]
 		if entry, ok := cache.entries[key]; ok && time.Now().Before(entry.expires) {
 			cache.mu.Unlock()
 			var video youtube.Video
@@ -100,7 +105,7 @@ func (cache *videoMetadataCache) load(ctx context.Context, key string, fetch fun
 			err = errMetadata
 		}
 		cache.mu.Lock()
-		if err == nil && len(entry.body) <= 1024*1024 && time.Now().Before(entry.expires) {
+		if err == nil && cache.generations[key] == generation && len(entry.body) <= 1024*1024 && time.Now().Before(entry.expires) {
 			if len(cache.entries) >= 32 {
 				oldestKey := ""
 				var oldest time.Time
@@ -114,7 +119,9 @@ func (cache *videoMetadataCache) load(ctx context.Context, key string, fetch fun
 			cache.entries[key] = entry
 		}
 		flight.entry, flight.err = entry, err
-		delete(cache.flights, key)
+		if cache.flights[key] == flight {
+			delete(cache.flights, key)
+		}
 		close(flight.done)
 		cache.mu.Unlock()
 		if err != nil {
@@ -147,15 +154,30 @@ func (e *youtubeExtractor) GetVideoContext(ctx context.Context, raw string) (*yo
 }
 
 // Transfers explicitly bypass the short metadata cache after a source failure.
+func (cache *videoMetadataCache) invalidateVideoID(id string) {
+	suffix := ":" + id
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.generations == nil {
+		cache.generations = make(map[string]uint64)
+	}
+	for key := range cache.entries {
+		if strings.HasSuffix(key, suffix) {
+			delete(cache.entries, key)
+			cache.generations[key]++
+		}
+	}
+	for key := range cache.flights {
+		if strings.HasSuffix(key, suffix) {
+			delete(cache.flights, key)
+			cache.generations[key]++
+		}
+	}
+}
+
 func (e *youtubeExtractor) RefreshVideoContext(ctx context.Context, raw string) (*youtube.Video, error) {
 	if id, err := youtube.ExtractVideoID(raw); err == nil {
-		sharedVideoMetadata.mu.Lock()
-		for key := range sharedVideoMetadata.entries {
-			if strings.HasSuffix(key, ":"+id) {
-				delete(sharedVideoMetadata.entries, key)
-			}
-		}
-		sharedVideoMetadata.mu.Unlock()
+		sharedVideoMetadata.invalidateVideoID(id)
 	}
 	return e.getVideoUncached(ctx, raw)
 }

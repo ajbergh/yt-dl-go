@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,6 +29,8 @@ const (
 	maxManifestBytes        = 8 << 20
 	maxManifestSegments     = 50000
 	maxManifestPendingBytes = 64 << 20
+	maxManifestSegmentBytes = 32 << 20
+	maxManifestRangeChunks  = 1 << 20
 )
 
 type manifestSegment struct {
@@ -35,6 +38,7 @@ type manifestSegment struct {
 	rangeStart int64
 	rangeEnd   int64
 	hasRange   bool
+	init       bool
 }
 
 // manifestBudget tracks one remaining byte allowance shared by concurrent
@@ -80,6 +84,58 @@ func (b *manifestBudget) release(n int64) {
 	b.mu.Lock()
 	b.remaining += n
 	b.mu.Unlock()
+}
+
+// manifestPendingGate bounds the total number of in-flight and queued segment
+// bytes retained in memory. Bytes are reserved as a response body is read so
+// concurrent fetches cannot exceed the cap before they complete.
+type manifestPendingGate struct {
+	mu      sync.Mutex
+	pending int64
+	changed chan struct{}
+}
+
+func newManifestPendingGate() *manifestPendingGate {
+	return &manifestPendingGate{changed: make(chan struct{})}
+}
+
+func (g *manifestPendingGate) notifyLocked() {
+	close(g.changed)
+	g.changed = make(chan struct{})
+}
+
+func (g *manifestPendingGate) reserve(ctx context.Context, n int64, exempt func() bool) error {
+	if n <= 0 {
+		return nil
+	}
+	for {
+		g.mu.Lock()
+		if (exempt != nil && exempt()) || g.pending+n <= maxManifestPendingBytes {
+			g.pending += n
+			g.mu.Unlock()
+			return nil
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (g *manifestPendingGate) release(n int64) {
+	if n <= 0 {
+		return
+	}
+	g.mu.Lock()
+	g.pending -= n
+	if g.pending < 0 {
+		g.pending = 0
+	}
+	g.notifyLocked()
+	g.mu.Unlock()
 }
 
 type hlsVariant struct {
@@ -257,7 +313,13 @@ func parseHLSByteRange(spec string, prevOffset int64) (start, end, nextOffset in
 		}
 		start = prevOffset
 	}
+	if length > math.MaxInt64-start {
+		return 0, 0, prevOffset, false
+	}
 	end = start + length - 1
+	if end < start || end == math.MaxInt64 {
+		return 0, 0, prevOffset, false
+	}
 	return start, end, end + 1, true
 }
 
@@ -285,7 +347,7 @@ func parseHLSMedia(baseURL string, data []byte) (hlsMediaTrack, error) {
 			attrs := parseHLSAttributes(strings.TrimPrefix(line, "#EXT-X-MAP:"))
 			if attrs["URI"] != "" {
 				if resolved, err := resolveManifestRef(baseURL, attrs["URI"]); err == nil {
-					seg := manifestSegment{url: resolved}
+					seg := manifestSegment{url: resolved, init: true}
 					if br := attrs["BYTERANGE"]; br != "" {
 						if start, end, _, ok := parseHLSByteRange(br, 0); ok {
 							seg.rangeStart, seg.rangeEnd, seg.hasRange = start, end, true
@@ -637,6 +699,9 @@ func copyStreamWithBudget(ctx context.Context, dst io.Writer, src io.Reader, bud
 }
 
 func (s *server) downloadManifestRemainingRanges(ctx context.Context, client *http.Client, rawURL, host string, file *os.File, start, total int64, progress func(int64)) error {
+	if start < 0 || total <= start {
+		return errLength
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	remaining := total - start
@@ -648,12 +713,23 @@ func (s *server) downloadManifestRemainingRanges(ctx context.Context, client *ht
 	if remaining < int64(workers)*videoRangeMinChunkSize {
 		chunkSize = max(videoRangeMinChunkSize, (remaining+int64(workers)-1)/int64(workers))
 	}
-	numChunks := int((remaining + chunkSize - 1) / chunkSize)
-	if workers > numChunks {
-		workers = numChunks
+	if chunkSize <= 0 {
+		return errLength
 	}
-	var cursor atomic.Int64
-	cursor.Store(start)
+	numChunks := remaining / chunkSize
+	if remaining%chunkSize != 0 {
+		numChunks++
+	}
+	if numChunks <= 0 || numChunks > maxManifestRangeChunks {
+		return errLimit
+	}
+	if workers > int(numChunks) {
+		workers = int(numChunks)
+	}
+	if workers < 1 {
+		return errLength
+	}
+	var nextChunk atomic.Int64
 	var doneBytes atomic.Int64
 	doneBytes.Store(start)
 	var errOnce sync.Once
@@ -672,12 +748,24 @@ func (s *server) downloadManifestRemainingRanges(ctx context.Context, client *ht
 		go func() {
 			defer wg.Done()
 			for ctx.Err() == nil {
-				offset := cursor.Add(chunkSize) - chunkSize
-				if offset >= total {
+				chunkIndex := nextChunk.Add(1) - 1
+				if chunkIndex >= numChunks {
 					return
 				}
-				end := min(offset+chunkSize, total) - 1
+				offset := start + chunkIndex*chunkSize
+				if offset < start || offset >= total {
+					recordErr(errLength)
+					return
+				}
+				end := total - 1
+				if candidateEnd := offset + chunkSize - 1; candidateEnd >= offset && candidateEnd < end {
+					end = candidateEnd
+				}
 				expected := end - offset + 1
+				if expected <= 0 {
+					recordErr(errLength)
+					return
+				}
 				var chunkData []byte
 				var chunkErr error
 				for attempt := 0; attempt < adaptiveRangeAttempts; attempt++ {
@@ -750,7 +838,16 @@ func (s *server) downloadManifestRemainingRanges(ctx context.Context, client *ht
 		}()
 	}
 	wg.Wait()
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	if doneBytes.Load() != total {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errLength
+	}
+	return nil
 }
 
 // downloadManifestSegments fetches ordered segments in parallel using up to
@@ -762,7 +859,13 @@ func (s *server) downloadManifestSegments(ctx context.Context, segments []manife
 }
 
 func (s *server) downloadManifestSegmentsWithBudget(ctx context.Context, segments []manifestSegment, outputPath string, budget *manifestBudget, progress func(int64)) (int64, error) {
-	if len(segments) == 0 || len(segments) > maxManifestSegments {
+	mediaSegments := 0
+	for _, segment := range segments {
+		if !segment.init {
+			mediaSegments++
+		}
+	}
+	if len(segments) == 0 || mediaSegments > maxManifestSegments || len(segments) > maxManifestSegments+1 {
 		return 0, errManifest
 	}
 	client := s.rangeHTTPClient
@@ -792,8 +895,7 @@ func (s *server) downloadManifestSegmentsWithBudget(ctx context.Context, segment
 	results := make(chan segResult, windowSize)
 	var nextIdx atomic.Int64
 	var headIndex atomic.Int64
-	var pendingBytes atomic.Int64
-	pendingNotify := make(chan struct{}, 1)
+	pendingGate := newManifestPendingGate()
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
@@ -810,16 +912,7 @@ func (s *server) downloadManifestSegmentsWithBudget(ctx context.Context, segment
 					<-window
 					return
 				}
-				// Apply pending-byte backpressure only to lookahead segments;
-				// never block the head segment needed to drain pending buffers.
-				for int64(idx) > headIndex.Load() && pendingBytes.Load() >= maxManifestPendingBytes {
-					select {
-					case <-pendingNotify:
-					case <-ctx.Done():
-						<-window
-						return
-					}
-				}
+				exempt := func() bool { return int64(idx) <= headIndex.Load() }
 				var data []byte
 				var segErr error
 				for attempt := 0; attempt < adaptiveRangeAttempts; attempt++ {
@@ -829,19 +922,16 @@ func (s *server) downloadManifestSegmentsWithBudget(ctx context.Context, segment
 							break
 						}
 					}
-					data, segErr = s.fetchManifestSegment(ctx, client, segments[idx])
+					data, segErr = s.fetchManifestSegmentTracked(ctx, client, segments[idx], pendingGate, exempt)
 					if segErr == nil || ctx.Err() != nil {
 						break
 					}
-				}
-				if segErr == nil {
-					pendingBytes.Add(int64(len(data)))
 				}
 				select {
 				case results <- segResult{index: idx, data: data, err: segErr}:
 				case <-ctx.Done():
 					if segErr == nil {
-						pendingBytes.Add(-int64(len(data)))
+						pendingGate.release(int64(len(data)))
 					}
 					<-window
 					return
@@ -884,7 +974,7 @@ func (s *server) downloadManifestSegmentsWithBudget(ctx context.Context, segment
 			continue
 		}
 		if firstErr != nil {
-			pendingBytes.Add(-int64(len(res.data)))
+			pendingGate.release(int64(len(res.data)))
 			select {
 			case <-window:
 			default:
@@ -900,11 +990,7 @@ func (s *server) downloadManifestSegmentsWithBudget(ctx context.Context, segment
 			delete(pending, nextWrite)
 			nextWrite++
 			headIndex.Store(int64(nextWrite))
-			pendingBytes.Add(-int64(len(chunk)))
-			select {
-			case pendingNotify <- struct{}{}:
-			default:
-			}
+			pendingGate.release(int64(len(chunk)))
 			<-window
 			if !budget.consume(int64(len(chunk))) {
 				firstErr = errLimit
@@ -955,7 +1041,37 @@ func (s *server) downloadManifestSegmentsWithBudget(ctx context.Context, segment
 	return written, nil
 }
 
+type manifestGateReader struct {
+	reader   io.Reader
+	gate     *manifestPendingGate
+	ctx      context.Context
+	exempt   func() bool
+	reserved int64
+}
+
+func (r *manifestGateReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 {
+		if reserveErr := r.gate.reserve(r.ctx, int64(n), r.exempt); reserveErr != nil {
+			return 0, reserveErr
+		}
+		r.reserved += int64(n)
+	}
+	return n, err
+}
+
 func (s *server) fetchManifestSegment(ctx context.Context, client *http.Client, seg manifestSegment) ([]byte, error) {
+	return s.fetchManifestSegmentTracked(ctx, client, seg, nil, nil)
+}
+
+func (s *server) fetchManifestSegmentTracked(ctx context.Context, client *http.Client, seg manifestSegment, gate *manifestPendingGate, exempt func() bool) (data []byte, err error) {
+	var tracked *manifestGateReader
+	defer func() {
+		if err != nil && gate != nil && tracked != nil && tracked.reserved > 0 {
+			gate.release(tracked.reserved)
+			tracked.reserved = 0
+		}
+	}()
 	parsed, err := url.Parse(seg.url)
 	if err != nil {
 		return nil, errRead
@@ -996,14 +1112,19 @@ func (s *server) fetchManifestSegment(ctx context.Context, client *http.Client, 
 		return nil, errRead
 	}
 	reader := s.bandwidthReader(ctx, newIdleDeadlineReader(resp.Body, transferIdleTimeout, func() { _ = resp.Body.Close() }))
-	data, err := io.ReadAll(io.LimitReader(reader, maxSABRPartBytes+1))
+	source := reader
+	if gate != nil {
+		tracked = &manifestGateReader{reader: reader, gate: gate, ctx: ctx, exempt: exempt}
+		source = tracked
+	}
+	data, err = io.ReadAll(io.LimitReader(source, maxManifestSegmentBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, errRead
 	}
-	if len(data) == 0 || len(data) > maxSABRPartBytes {
+	if len(data) == 0 || len(data) > maxManifestSegmentBytes {
 		return nil, errRead
 	}
 	if seg.hasRange {
@@ -1012,10 +1133,26 @@ func (s *server) fetchManifestSegment(ctx context.Context, client *http.Client, 
 			if seg.rangeStart >= int64(len(data)) || seg.rangeEnd >= int64(len(data)) {
 				return nil, errRead
 			}
-			data = append([]byte(nil), data[seg.rangeStart:seg.rangeEnd+1]...)
+			trimmed := append([]byte(nil), data[seg.rangeStart:seg.rangeEnd+1]...)
+			if gate != nil && tracked.reserved > int64(len(trimmed)) {
+				gate.release(tracked.reserved - int64(len(trimmed)))
+				tracked.reserved = int64(len(trimmed))
+			}
+			data = trimmed
 		} else if int64(len(data)) != expected {
 			return nil, errRead
 		}
+	}
+	if gate != nil && tracked.reserved != int64(len(data)) {
+		if tracked.reserved > int64(len(data)) {
+			gate.release(tracked.reserved - int64(len(data)))
+		} else {
+			// Keep the accounting exact if the response was shorter than the read reservation.
+			if reserveErr := gate.reserve(ctx, int64(len(data))-tracked.reserved, exempt); reserveErr != nil {
+				return nil, reserveErr
+			}
+		}
+		tracked.reserved = int64(len(data))
 	}
 	return data, nil
 }
@@ -1254,13 +1391,14 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 			if err != nil {
 				return nil, err
 			}
-			segs = append(segs, manifestSegment{url: initURL})
+			segs = append(segs, manifestSegment{url: initURL, init: true})
 		}
+		mediaCount := 0
 		for _, seg := range rep.SegmentList.SegmentURLs {
 			if seg.Media == "" {
 				continue
 			}
-			if len(segs) >= maxManifestSegments {
+			if mediaCount >= maxManifestSegments {
 				return nil, errManifest
 			}
 			u, err := resolveManifestRef(effectiveBase, seg.Media)
@@ -1268,6 +1406,7 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 				return nil, err
 			}
 			segs = append(segs, manifestSegment{url: u})
+			mediaCount++
 		}
 		return segs, nil
 	}
@@ -1283,8 +1422,9 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 			if err != nil {
 				return nil, err
 			}
-			segs = append(segs, manifestSegment{url: initURL})
+			segs = append(segs, manifestSegment{url: initURL, init: true})
 		}
+		initCount := len(segs)
 		num := tmpl.StartNumber
 		if num <= 0 {
 			num = 1
@@ -1299,7 +1439,7 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 				return nil, errManifest
 			}
 			for r := int64(0); r <= repeats; r++ {
-				if len(segs) >= maxManifestSegments {
+				if len(segs)-initCount >= maxManifestSegments {
 					return nil, errManifest
 				}
 				ref := expandDASHTemplate(tmpl.Media, rep.ID, rep.Bandwidth, num, curTime)
@@ -1334,14 +1474,15 @@ func resolveDASHTrackSegments(baseURL string, set dashAdaptationSet, rep dashRep
 			if err != nil {
 				return nil, err
 			}
-			segs = append(segs, manifestSegment{url: initURL})
+			segs = append(segs, manifestSegment{url: initURL, init: true})
 		}
+		initCount := len(segs)
 		num := tmpl.StartNumber
 		if num <= 0 {
 			num = 1
 		}
 		for i := 0; i < count; i++ {
-			if len(segs) >= maxManifestSegments {
+			if len(segs)-initCount >= maxManifestSegments {
 				return nil, errManifest
 			}
 			ref := expandDASHTemplate(tmpl.Media, rep.ID, rep.Bandwidth, num+int64(i), int64(i)*tmpl.Duration)

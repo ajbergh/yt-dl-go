@@ -993,7 +993,7 @@ func encodeEBMLSizeWidth(value uint64, width int) ([]byte, error) {
 	if width < 1 || width > 8 {
 		return nil, errMux
 	}
-	maximum := uint64(1<<(width*7)) - 2
+	maximum := (uint64(1) << (uint(width) * 7)) - 2
 	if value > maximum {
 		return nil, errMux
 	}
@@ -1174,6 +1174,9 @@ func rewriteWebMContainer(ctx context.Context, source *os.File, destination *os.
 		segmentVintWidth := int(layout.segmentDataStart - layout.segmentStart - segmentIDLen)
 		updatedSegSize, encErr := encodeEBMLSizeWidth(layout.segmentSize+shift, segmentVintWidth)
 		if encErr != nil {
+			// Growing the Segment size VINT shifts both the segment data start
+			// and all children by the same amount, so relative Cues/SeekHead
+			// positions remain valid with only the metadata shift applied.
 			updatedSegSize, encErr = encodeEBMLSize(layout.segmentSize + shift)
 			if encErr != nil {
 				return errMux
