@@ -13,7 +13,7 @@ import type { DownloadFile, DownloadJob, LibraryPageResponse, LibraryQuery, Serv
 import { userFacingMessage } from "../lib/messages";
 import { confirmAction } from "../lib/desktop";
 import { ContextMenuArea, type ContextMenuItem } from "../components/context-menu";
-import { addCollection, collectionNameIsAvailable, removeCollection, renameCollection, toggleCollectionItem, type MediaCollection } from "../lib/library-collections";
+import { addCollection, collectionNameIsAvailable, maxCollections, removeCollection, renameCollection, toggleCollectionItem, type MediaCollection } from "../lib/library-collections";
 import { useLibraryOrganization } from "../hooks/use-library-organization";
 import { clampLibrarySearch, maxLibrarySearchLength } from "../lib/library-search";
 import type { PlaylistSource } from "../lib/library-catalog";
@@ -58,9 +58,11 @@ type LibraryPageProps = {
   organizationRefreshKey?: number;
   hasMoreLibrary: boolean;
   loadingLibraryMore: boolean;
+  refreshingLibrary?: boolean;
   loadMoreLibrary: () => void;
   connection: ServiceConnection;
   busyAction: string;
+  busyActions?: string[];
   previewFile: (job: DownloadJob, file: DownloadFile) => void | Promise<void>;
   filesystemAction: (job: DownloadJob, fileId: string, action: "copy-path" | "reveal" | "open-folder") => void | Promise<void>;
   jobAction: (job: DownloadJob, action: LibraryJobAction, fileId?: string) => void | Promise<void>;
@@ -106,8 +108,17 @@ function mediaFormat(file: DownloadFile): string {
   const extension = fileName.split(".").pop();
   return extension && extension !== fileName ? extension.toUpperCase() : (file.mimeType || "Media");
 }
-function actionDisabled(item: MediaItem, busyAction: string, action: string): boolean {
-  return !item.available || busyAction === item.job.id + ":" + item.file.id + ":" + action;
+function actionDisabled(item: MediaItem, busyKey: (key: string) => boolean, action: string): boolean {
+  return !item.available || busyKey(item.job.id + ":" + item.file.id + ":" + action);
+}
+
+function sameMediaItem(left: MediaItem, right: MediaItem): boolean {
+  if (left.key !== right.key || left.title !== right.title || left.channel !== right.channel
+    || left.mediaType !== right.mediaType || left.available !== right.available || left.job.id !== right.job.id) return false;
+  const a = left.file, b = right.file;
+  return a.id === b.id && a.thumbnailUrl === b.thumbnailUrl && a.thumbnailLocalAvailable === b.thumbnailLocalAvailable
+    && a.durationSeconds === b.durationSeconds && a.height === b.height && a.size === b.size
+    && a.name === b.name && a.outputName === b.outputName && a.mimeType === b.mimeType && a.mediaType === b.mediaType;
 }
 function stoppedJob(job: DownloadJob): boolean {
   return ["completed", "partial", "failed", "cancelled"].includes(job.status);
@@ -185,17 +196,24 @@ const MediaCard = memo(function MediaCard({
       </button>
     </div>
   </ContextMenuArea>;
-});
+}, (previous, next) =>
+  previous.active === next.active && previous.index === next.index && previous.favorite === next.favorite
+  && previous.favoriteDisabled === next.favoriteDisabled && previous.layout === next.layout
+  && previous.connection === next.connection && previous.onChoose === next.onChoose && previous.onOpen === next.onOpen
+  && previous.onToggleFavorite === next.onToggleFavorite && previous.onKeyDown === next.onKeyDown
+  && previous.onOpenContext === next.onOpenContext && previous.getMenu === next.getMenu
+  && sameMediaItem(previous.item, next.item));
 
 export const LibraryPage = memo(function LibraryPage({
   serviceReady, previewOpen = false, libraryJobs, visibleLibraryJobs, libraryTotalJobs, libraryTotalFiles, view, onViewChange, librarySearch, setLibrarySearch,
   libraryFilter, setLibraryFilter, libraryCategory, setLibraryCategory,
   libraryChannel, setLibraryChannel, libraryCategories, libraryChannels,
-  libraryLayout, setLibraryLayout, libraryStats, mediaCounts: counts, playlistSources, onOrganizationSaved, organizationRefreshKey = 0, hasMoreLibrary, loadingLibraryMore,
-  loadMoreLibrary, connection, busyAction, previewFile, filesystemAction, jobAction, bulkForgetLibraryItems,
+  libraryLayout, setLibraryLayout, libraryStats, mediaCounts: counts, playlistSources, onOrganizationSaved, organizationRefreshKey = 0, hasMoreLibrary, loadingLibraryMore, refreshingLibrary = false,
+  loadMoreLibrary, connection, busyAction, busyActions, previewFile, filesystemAction, jobAction, bulkForgetLibraryItems,
 }: LibraryPageProps) {
   const [section, setSection] = useState<LibrarySection>(() => view.favorites ? "favorites" : view.recent ? "recent" : view.playlists ? "playlists" : "all");
-  const { favorites, collections, ready: organizationReady, writable: organizationWritable, error: organizationError, toggleFavorite, setFavoritesForKeys, setCollections, reload: reloadOrganization } = useLibraryOrganization(connection, onOrganizationSaved, serviceReady);
+  const { favorites, collections, ready: organizationReady, writable: organizationWritable, error: organizationError, validationError: organizationValidationError, toggleFavorite, setFavoritesForKeys, setCollections, reload: reloadOrganization } = useLibraryOrganization(connection, onOrganizationSaved, serviceReady);
+  const busyKey = useCallback((key: string) => busyAction === key || Boolean(busyActions?.includes(key)), [busyAction, busyActions]);
   const canOrganize = organizationReady && organizationWritable;
   const [sort, setSort] = useState<SortMode>(storedSort);
   const [selectedKey, setSelectedKey] = useState("");
@@ -298,11 +316,17 @@ export const LibraryPage = memo(function LibraryPage({
   function updateSelectedCollection(add: boolean) {
     if (!canOrganize || !selectedCollection || !bulkKeys.length) return;
     if (add && !canAddToCollection) return;
-    setCollections(previous => previous.map(collection => {
-      if (collection.id !== selectedCollection.id) return collection;
-      const itemKeys = setCollectionBatch(collection.itemKeys, bulkKeys, add);
-      return itemKeys === collection.itemKeys ? collection : { ...collection, itemKeys };
-    }));
+    setCollections(previous => {
+      let changed = false;
+      const next = previous.map(collection => {
+        if (collection.id !== selectedCollection.id) return collection;
+        const itemKeys = setCollectionBatch(collection.itemKeys, bulkKeys, add);
+        if (itemKeys === collection.itemKeys) return collection;
+        changed = true;
+        return { ...collection, itemKeys };
+      });
+      return changed ? next : previous;
+    });
   }
   // Remove only successful file keys from selection so partial failures can be retried.
   async function forgetSelectedMedia() {
@@ -388,12 +412,21 @@ export const LibraryPage = memo(function LibraryPage({
       setCollectionError("Vault organization is not ready for changes. Reload and try again.");
       return;
     }
+    if (collections.length >= maxCollections) {
+      setCollectionError(`You can save up to ${maxCollections} collections.`);
+      return;
+    }
     if (!collectionNameIsAvailable(collections, newCollectionName)) {
       setCollectionError("Choose a unique collection name (up to 80 characters).");
       return;
     }
     const id = "c_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
-    setCollections(previous => addCollection(previous, id, newCollectionName));
+    const next = addCollection(collections, id, newCollectionName);
+    if (next === collections) {
+      setCollectionError(`You can save up to ${maxCollections} collections.`);
+      return;
+    }
+    setCollections(next);
     browseCollection(id);
     setNewCollectionName("");
     setCollectionError("");
@@ -477,7 +510,17 @@ export const LibraryPage = memo(function LibraryPage({
         return {
           label: `${add ? "Add selection to" : "Remove selection from"}: ${collection.name}`,
           disabled: !canOrganize || (add && collection.itemKeys.length + bulkKeys.filter(key => !memberKeys?.has(key)).length > 10000),
-          action: () => setCollections(previous => previous.map(value => value.id === collection.id ? { ...value, itemKeys: setCollectionBatch(value.itemKeys, bulkKeys, add) } : value)),
+          action: () => setCollections(previous => {
+            let changed = false;
+            const next = previous.map(value => {
+              if (value.id !== collection.id) return value;
+              const itemKeys = setCollectionBatch(value.itemKeys, bulkKeys, add);
+              if (itemKeys === value.itemKeys) return value;
+              changed = true;
+              return { ...value, itemKeys };
+            });
+            return changed ? next : previous;
+          }),
         };
       })),
       { label: `Forget ${bulkSelected.length} selected items`, disabled: Boolean(busyAction) || !canForgetBulk, danger: true, action: forgetSelectedMedia },
@@ -605,6 +648,9 @@ export const LibraryPage = memo(function LibraryPage({
           {organizationError && <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-amber-700/60 bg-amber-950/40 px-4 py-3 text-xs text-amber-200">
             <span>Could not load or save your media organization: {organizationError}. Changes are paused to prevent overwriting another window.</span>
             <button type="button" className={button} onClick={reloadOrganization}>Reload organization</button>
+          </div>}
+          {organizationValidationError && <div role="alert" className="rounded-xl border border-amber-700/60 bg-amber-950/40 px-4 py-3 text-xs text-amber-200">
+            {organizationValidationError}
           </div>}
           {!organizationReady && !organizationError && <p role="status" className="text-xs text-neutral-400">Loading saved collections and favorites…</p>}
           <div className="flex flex-wrap gap-2 rounded-xl border border-neutral-800 bg-neutral-900 p-2 lg:hidden">
@@ -794,10 +840,11 @@ export const LibraryPage = memo(function LibraryPage({
               })}
             </div>
           )}
-          {hasMoreLibrary && <div className="flex justify-center py-3">
-            <button type="button" className={button} onClick={loadMoreLibrary} disabled={loadingLibraryMore}>
+          {hasMoreLibrary && <div className="flex items-center justify-center gap-2 py-3">
+            <button type="button" className={button} onClick={loadMoreLibrary} disabled={loadingLibraryMore || refreshingLibrary} aria-busy={loadingLibraryMore || refreshingLibrary}>
               {loadingLibraryMore ? "Loading…" : "Load more (" + Math.max(0, libraryTotalFiles - libraryJobs.length) + " media remaining)"}
             </button>
+            {refreshingLibrary && !loadingLibraryMore && <span role="status" className="text-xs text-neutral-400">Refreshing…</span>}
           </div>}
         </div>
 
@@ -845,17 +892,17 @@ export const LibraryPage = memo(function LibraryPage({
           </div>
           <div className="mt-5 space-y-2 border-t border-neutral-800 pt-4">
             <button type="button" className="flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 text-sm font-bold text-white hover:bg-rose-500 disabled:opacity-40"
-              disabled={actionDisabled(selected, busyAction, "preview")} onClick={() => openItem(selected)}>
+              disabled={actionDisabled(selected, busyKey, "preview")} onClick={() => openItem(selected)}>
               <Play className="size-4" />Preview
             </button>
             <div className="grid grid-cols-2 gap-2">
-              <button type="button" className={button} disabled={actionDisabled(selected, busyAction, "reveal") || !selected.file.outputRelativePath}
+              <button type="button" className={button} disabled={actionDisabled(selected, busyKey, "reveal") || !selected.file.outputRelativePath}
                 onClick={() => fileAction(selected, "reveal")}><FolderOpen className="size-3.5" />Reveal</button>
-              <button type="button" className={button} disabled={actionDisabled(selected, busyAction, "copy-path") || !selected.file.outputRelativePath}
+              <button type="button" className={button} disabled={actionDisabled(selected, busyKey, "copy-path") || !selected.file.outputRelativePath}
                 onClick={() => fileAction(selected, "copy-path")}><Copy className="size-3.5" />Copy path</button>
-              <button type="button" className={button} disabled={actionDisabled(selected, busyAction, "open-folder") || !selected.file.outputRelativePath}
+              <button type="button" className={button} disabled={actionDisabled(selected, busyKey, "open-folder") || !selected.file.outputRelativePath}
                 onClick={() => fileAction(selected, "open-folder")}><FolderOpen className="size-3.5" />Open folder</button>
-              <button type="button" className={button} disabled={busyAction === selected.job.id || !stoppedJob(selected.job)}
+              <button type="button" className={button} disabled={busyKey(selected.job.id) || !stoppedJob(selected.job)}
                 title="Remove only this file from the vault index; keep the downloaded file"
                 onClick={() => void jobAction(selected.job, "remove-library-item", selected.file.id)}><X className="size-3.5" />Forget item</button>
             </div>
@@ -863,20 +910,20 @@ export const LibraryPage = memo(function LibraryPage({
             <p className="text-xs font-semibold text-red-300">Permanent deletion</p>
             <button type="button" className={button + " min-h-11 w-full border-red-900/70 text-red-300 hover:border-red-700 hover:bg-red-950/40"}
               title="Permanently delete only the selected file"
-              disabled={busyAction === selected.job.id || !stoppedJob(selected.job) || !selected.available || !selected.file.outputRelativePath}
+              disabled={busyKey(selected.job.id) || !stoppedJob(selected.job) || !selected.available || !selected.file.outputRelativePath}
               onClick={() => void jobAction(selected.job, "delete-library-file", selected.file.id)}>
               <Trash2 className="size-4" />Delete selected file
             </button>
             <button type="button" className={button + " min-h-11 w-full border-red-900/70 text-red-300 hover:border-red-700 hover:bg-red-950/40"}
               title="Permanently delete every file belonging to this download job"
-              disabled={busyAction === selected.job.id || !stoppedJob(selected.job)} onClick={() => void jobAction(selected.job, "delete-all")}>
+              disabled={busyKey(selected.job.id) || !stoppedJob(selected.job)} onClick={() => void jobAction(selected.job, "delete-all")}>
               <Trash2 className="size-4" />Delete entire download
             </button>
             <p className="text-xs text-amber-300">Deleting the selected file affects only that file. Deleting the entire download removes every file from that source, including media on unloaded Vault pages. Both actions require confirmation and cannot be undone.</p>
             </div>
             {!stoppedJob(selected.job) && <p className="text-xs text-neutral-400">Finished files are ready to preview. Stop the download before deleting or forgetting files.</p>}
             {(selected.job.status === "partial" || selected.job.status === "failed" || selected.job.status === "cancelled") &&
-              <button type="button" className={button + " w-full"} disabled={busyAction === selected.job.id} onClick={() => void jobAction(selected.job, "retry")}>
+              <button type="button" className={button + " w-full"} disabled={busyKey(selected.job.id)} onClick={() => void jobAction(selected.job, "retry")}>
                 <RefreshCw className="size-4" />Retry job
               </button>}
           </div>

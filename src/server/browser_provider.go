@@ -91,6 +91,26 @@ type browserRangeCapture struct {
 	targetURL string
 	done      chan browserStreamResult
 	claimed   bool
+	release   *browserRangeLock
+}
+
+// browserRangeLock tracks ownership of chromeBrowserProvider.openMu across
+// OpenRange cancellation and orphaned stream cleanup. Both paths can race to
+// release the lock, so the underlying unlock runs at most once.
+type browserRangeLock struct {
+	once   sync.Once
+	unlock func()
+}
+
+func (l *browserRangeLock) Release() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		if l.unlock != nil {
+			l.unlock()
+		}
+	})
 }
 
 type browserStreamResult struct {
@@ -1286,7 +1306,11 @@ func (p *chromeBrowserProvider) handleFetchEvent(event interface{}) {
 			go p.capturePausedResponse(paused, pending)
 			return
 		}
-		if paused.ResponseErrorReason != "" || paused.ResponseStatusCode >= 400 {
+		// Any intercepted response that is not a successful media response
+		// (redirects, 1xx, 4xx/5xx, or a network error) is terminal for this
+		// range so OpenRange can fail fast instead of holding openMu until the
+		// caller deadline.
+		if paused.ResponseStatusCode > 0 || paused.ResponseErrorReason != "" {
 			pending.claimed = true
 			p.pendingMu.Unlock()
 			go p.capturePausedFailure(paused, pending)
@@ -1329,13 +1353,17 @@ func (p *chromeBrowserProvider) capturePausedResponse(paused *fetch.EventRequest
 		pending.done <- browserStreamResult{err: err}
 		return
 	}
+	onClose := p.openMu.Unlock
+	if pending.release != nil {
+		onClose = pending.release.Release
+	}
 	readCtx, cancel := context.WithCancel(execCtx)
 	stream := &cdpBrowserStream{
 		handle:     streamResult.Stream,
 		readCtx:    readCtx,
 		readCancel: cancel,
 		browserCtx: execCtx,
-		onClose:    func() { p.openMu.Unlock() },
+		onClose:    onClose,
 	}
 	pending.done <- browserStreamResult{stream: stream, length: contentLength(paused.ResponseHeaders)}
 }
@@ -1361,17 +1389,18 @@ func (p *chromeBrowserProvider) OpenRange(ctx context.Context, _ string, format 
 		return nil, 0, errBrowserUnavailable
 	}
 	p.openMu.Lock()
+	lock := &browserRangeLock{unlock: p.openMu.Unlock}
 	locked := true
 	defer func() {
 		if locked {
-			p.openMu.Unlock()
+			lock.Release()
 		}
 	}()
 	targetURL, err := rangeURL(format.URL, start, end)
 	if err != nil {
 		return nil, 0, errBrowserUnavailable
 	}
-	pending := &browserRangeCapture{targetURL: targetURL, done: make(chan browserStreamResult, 1)}
+	pending := &browserRangeCapture{targetURL: targetURL, done: make(chan browserStreamResult, 1), release: lock}
 	p.pendingMu.Lock()
 	p.pending = pending
 	p.pendingMu.Unlock()

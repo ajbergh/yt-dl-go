@@ -320,10 +320,13 @@ export function parseYouTubeURL(value: string): { canonical: string; kind: "vide
   }
   const short = url.hostname === "youtu.be" || url.hostname === "www.youtu.be";
   const parts = url.pathname.split("/").filter(Boolean);
+  // Mirror the server's canonical URL trimming so /watch/ and /playlist/
+  // resolve to the same forms as the Go validator.
+  const path = url.pathname.replace(/\/+$/, "") || "/";
   const show = !short && parts.length === 2 && parts[0] === "show";
   const pathAllowed = short
     ? parts.length === 1
-    : url.pathname === "/watch" || url.pathname === "/playlist" || show || (parts.length === 2 && ["shorts", "live", "embed"].includes(parts[0]));
+    : path === "/watch" || path === "/playlist" || show || (parts.length === 2 && ["shorts", "live", "embed", "v"].includes(parts[0]));
   if (!pathAllowed) throw new Error("Paste a video or playlist link, not a channel or search page.");
   if (show) {
     const list = parts[1].startsWith("VL") ? parts[1].slice(2) : "";
@@ -335,7 +338,7 @@ export function parseYouTubeURL(value: string): { canonical: string; kind: "vide
     if (!playlistID.test(list)) throw new Error("This playlist ID is not valid.");
     return { canonical: `https://www.youtube.com/playlist?list=${encodeURIComponent(list)}`, kind: "playlist" };
   }
-  const id = short ? parts[0] : url.pathname === "/watch" ? url.searchParams.get("v") : parts[1];
+  const id = short ? parts[0] : path === "/watch" ? url.searchParams.get("v") : parts[1];
   if (!id || !videoID.test(id)) throw new Error("This link does not contain a valid video or playlist ID.");
   return { canonical: `https://www.youtube.com/watch?v=${id}`, kind: "video" };
 }

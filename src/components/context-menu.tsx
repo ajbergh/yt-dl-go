@@ -79,7 +79,10 @@ export function ContextMenuArea({ label, items, children, onOpen }: {
   const nativeTarget = (target: EventTarget) => (target as HTMLElement).closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), video, audio');
   const Surface = children.type;
   return <>
-    <Surface {...children.props} onContextMenu={(event: React.MouseEvent<HTMLElement>) => {
+    <Surface {...children.props}
+      aria-haspopup={children.props["aria-haspopup"] ?? "menu"}
+      aria-expanded={position !== null}
+      onContextMenu={(event: React.MouseEvent<HTMLElement>) => {
     children.props.onContextMenu?.(event);
     if (event.defaultPrevented) return;
     if (nativeTarget(event.target) || !resolveItems().length) return;
@@ -110,10 +113,14 @@ export function ContextMenuArea({ label, items, children, onOpen }: {
           return;
         }
         const buttons = [...(menu.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') || [])];
+        if (!buttons.length) {
+          if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) event.preventDefault();
+          return;
+        }
         const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
         let next: HTMLButtonElement | undefined;
-        if (event.key === "ArrowDown") next = buttons[(index + 1) % buttons.length];
-        else if (event.key === "ArrowUp") next = buttons[(index - 1 + buttons.length) % buttons.length];
+        if (event.key === "ArrowDown") next = index < 0 ? buttons[0] : buttons[(index + 1) % buttons.length];
+        else if (event.key === "ArrowUp") next = index < 0 ? buttons.at(-1) : buttons[(index - 1 + buttons.length) % buttons.length];
         else if (event.key === "Home") next = buttons[0];
         else if (event.key === "End") next = buttons.at(-1);
         else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && event.key !== " ") {

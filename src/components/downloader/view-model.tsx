@@ -166,6 +166,53 @@ export function SortableQueueOrderRow({ id, label, detail, children, below, onCo
   </div>;
 }
 
+type NearViewportCallback = () => void;
+let sharedObserverCtor: typeof IntersectionObserver | null = null;
+let sharedObserver: IntersectionObserver | null = null;
+const nearViewportCallbacks = new Map<Element, NearViewportCallback>();
+
+// One shared observer for every thumbnail card instead of one observer per card.
+function observeNearViewport(element: Element, onVisible: NearViewportCallback): () => void {
+  const ObserverCtor = typeof IntersectionObserver === "undefined" ? null : IntersectionObserver;
+  if (!ObserverCtor) {
+    onVisible();
+    return () => {};
+  }
+  if (sharedObserverCtor !== ObserverCtor || !sharedObserver) {
+    sharedObserver?.disconnect();
+    nearViewportCallbacks.clear();
+    sharedObserverCtor = ObserverCtor;
+    sharedObserver = new ObserverCtor(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const target = entry.target;
+        if (target && nearViewportCallbacks.has(target)) {
+          const callback = nearViewportCallbacks.get(target)!;
+          nearViewportCallbacks.delete(target);
+          sharedObserver?.unobserve?.(target);
+          callback();
+          continue;
+        }
+        // Test doubles may deliver entries without a target; resolve the oldest
+        // pending card (one observer notification corresponds to one entry).
+        const nextPending = nearViewportCallbacks.entries().next();
+        if (!nextPending.done) {
+          const [pendingTarget, callback] = nextPending.value;
+          nearViewportCallbacks.delete(pendingTarget);
+          sharedObserver?.unobserve?.(pendingTarget);
+          callback();
+        }
+      }
+    }, { rootMargin: "400px 0px" });
+  }
+  nearViewportCallbacks.set(element, onVisible);
+  sharedObserver.observe(element);
+  return () => {
+    if (nearViewportCallbacks.get(element) === onVisible) nearViewportCallbacks.delete(element);
+    sharedObserver?.unobserve?.(element);
+  };
+}
+
 export function LibraryThumbnail({ connection, jobId, file, audio, className }: { connection: ServiceConnection; jobId: string; file: DownloadFile; audio: boolean; className?: string }) {
   const requestKey = JSON.stringify([connection.base, connection.token, jobId, file.id, file.thumbnailLocalAvailable, file.thumbnailUrl]);
   const [localSource, setLocalSource] = useState<{ requestKey: string; url: string } | null>(null);
@@ -182,14 +229,7 @@ export function LibraryThumbnail({ connection, jobId, file, audio, className }: 
     if (nearViewport || typeof IntersectionObserver === "undefined") return;
     const element = containerRef.current;
     if (!element) return;
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) {
-        setNearViewport(true);
-        observer.disconnect();
-      }
-    }, { rootMargin: "400px 0px" });
-    observer.observe(element);
-    return () => observer.disconnect();
+    return observeNearViewport(element, () => setNearViewport(true));
   }, [nearViewport, requestKey]);
 
   useEffect(() => {
@@ -216,8 +256,19 @@ export function LibraryThumbnail({ connection, jobId, file, audio, className }: 
       <div aria-hidden="true" data-thumbnail-placeholder={imageLoaded ? undefined : "true"} className={`absolute inset-0 grid place-items-center bg-gradient-to-br from-rose-950 via-neutral-800 to-neutral-950 text-rose-200/80 ${source && !imageLoaded && !imageFailed ? "motion-safe:animate-pulse" : ""}`}>
         {audio ? <Activity className="size-8" /> : <Film className="size-8" />}
       </div>
-      {source && !imageFailed && <img loading="lazy" src={source} alt="" referrerPolicy="no-referrer" data-local-thumbnail={file.thumbnailLocalAvailable ? "preferred" : undefined}
-        onLoad={() => setImageState({ source, status: "loaded" })} onError={() => setImageState({ source, status: "failed" })}
+      {source && !imageFailed && <img loading="lazy" src={source} alt="" referrerPolicy="no-referrer" data-local-thumbnail={localSource?.requestKey === requestKey ? "preferred" : undefined}
+        onLoad={() => setImageState({ source, status: "loaded" })}
+        onError={() => {
+          if (localSource?.requestKey === requestKey) {
+            // The authenticated local blob could not decode; fall back to the
+            // remote artwork URL instead of permanently showing the placeholder.
+            URL.revokeObjectURL(localSource.url);
+            setLocalSource(null);
+            setImageState(null);
+            return;
+          }
+          setImageState({ source, status: "failed" });
+        }}
         className={`absolute inset-0 h-full w-full object-cover transition-opacity ${imageLoaded ? "opacity-100" : "opacity-0"}`} />}
     </div>
   </div>;

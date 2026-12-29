@@ -5,7 +5,7 @@
  */
 import { useSensor, useSensors, KeyboardSensor, PointerSensor, DndContext, closestCenter, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { memo, useCallback, useLayoutEffect, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
 import {
   AlertCircle, ArrowDownToLine, ChevronDown, CircleHelp, DownloadCloud, Film, Layers, ListVideo,
   LoaderCircle, Pause, Play, RefreshCw, Search, Trash2, X,
@@ -62,6 +62,7 @@ type QueuePageProps = {
   reorderQueuedJobs: (event: DragEndEvent) => void | Promise<void>;
   reorderPlaylistItems: (job: DownloadJob, event: DragEndEvent) => void | Promise<void>;
   busyAction: string;
+  busyActions?: string[];
   downloadNext: (job: DownloadJob) => void | Promise<void>;
   queueFilter: QueueFilter;
   setQueueFilter: Dispatch<SetStateAction<QueueFilter>>;
@@ -82,7 +83,7 @@ export function QueuePage({
   applyAudioBitrateToAll, applyCategoryToAll, updatePlaylistSelection, togglePlaylistEntry,
   rightsConfirmed, setRightsConfirmed, startPaused, setStartPaused, submitting, addDownloads, visibleQueueRows, activeCount,
   totalCurrentSpeed, completedQueueCount, queuedCount, jobs, batchAction, clearCompleted,
-  queuedJobsOrdered, reorderQueuedJobs, reorderPlaylistItems, busyAction, downloadNext: downloadNextInput, queueFilter,
+  queuedJobsOrdered, reorderQueuedJobs, reorderPlaylistItems, busyAction, busyActions, downloadNext: downloadNextInput, queueFilter,
   setQueueFilter, search, setSearch, filteredQueue, retryPlaylistItem: retryPlaylistItemInput, retryAllFailedItems: retryAllFailedItemsInput, updateJobConfiguration: updateJobConfigurationInput,
   bulkJobAction, saveFile: saveFileInput, jobAction: jobActionInput,
 }: QueuePageProps) {
@@ -94,19 +95,18 @@ export function QueuePage({
   const downloadNext = useQueueCommand(downloadNextInput);
   const draftTaskCount = drafts.reduce((count, draft) => count + (draft.kind === "playlist" ? selectedPlaylistEntries(draft).length : 1), 0);
   const [selectedJobIDs, setSelectedJobIDs] = useState<string[]>([]);
-  const visibleJobIDs = new Set(filteredQueue.map(row => row.job.id));
-  const selectedVisibleJobIDs = selectedJobIDs.filter(id => visibleJobIDs.has(id));
+  const visibleJobIDs = useMemo(() => new Set(filteredQueue.map(row => row.job.id)), [filteredQueue]);
+  const selectedVisibleJobIDs = useMemo(() => selectedJobIDs.filter(id => visibleJobIDs.has(id)), [selectedJobIDs, visibleJobIDs]);
   const [editingJobID, setEditingJobID] = useState("");
-  const firstVisibleItems = new Map<string, number>();
-  for (const { job, item } of filteredQueue) if (!firstVisibleItems.has(job.id)) firstVisibleItems.set(job.id, item.index);
-  const queueSensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
-  );
+  const firstVisibleItems = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const { job, item } of filteredQueue) if (!map.has(job.id)) map.set(job.id, item.index);
+    return map;
+  }, [filteredQueue]);
+  const queuedFirstId = queuedJobsOrdered[0]?.id ?? "";
+  const busyKey = (key: string) => busyAction === key || Boolean(busyActions?.includes(key));
 
-  // Include lifecycle commands for the job and save/retry commands for an
-  // optional item. Work-order rows omit item commands; callbacks own mutations.
-  function jobMenu(job: DownloadJob, item?: QueueItem): ContextMenuItem[] {
+  function orderJobMenu(job: DownloadJob): ContextMenuItem[] {
     const disabled = !serviceReady || Boolean(busyAction);
     const batch = job.kind === "playlist";
     const entries: ContextMenuItem[] = [];
@@ -114,24 +114,21 @@ export function QueuePage({
     if (["queued", "downloading", "processing"].includes(job.status)) command(batch ? "Pause playlist" : "Pause", "pause");
     if (job.status === "paused") command(batch ? "Resume playlist" : "Resume", "resume");
     if (isActive(job) || job.status === "paused") command(batch ? "Cancel playlist" : "Cancel", "cancel", true);
-    if (job.status === "queued") entries.push({ label: "Download next", action: () => downloadNext(job), disabled: disabled || queuedJobsOrdered[0]?.id === job.id });
+    if (job.status === "queued") entries.push({ label: "Download next", action: () => downloadNext(job), disabled: disabled || queuedFirstId === job.id });
     if (job.status === "queued" || job.status === "paused") entries.push({ label: "Edit queued settings", disabled, action: () => {
       setEditingJobID(job.id);
       window.requestAnimationFrame(() => document.getElementById(`queue-job-${job.id}`)?.scrollIntoView({ block: "nearest" }));
     } });
-    if (item?.status === "completed" && (item.fileIds?.length || item.fileId)) entries.push({
-      label: (item.fileIds?.length ?? 0) > 1 ? "Save chapters" : "Save file", disabled,
-      action: () => saveFile(job, (item.fileIds?.length ?? 0) > 1 ? item.fileIds : item.fileId),
-    });
     if (["failed", "cancelled", ...(batch ? ["partial"] : [])].includes(job.status)) command(batch ? "Retry playlist" : "Retry", "retry");
-    if (batch && ["partial", "failed", "cancelled"].includes(job.status)) {
-      if (item && ["failed", "cancelled"].includes(item.status)) entries.push({ label: item.retryRequested ? "Retry queued" : "Retry item", disabled: disabled || item.retryRequested, action: () => retryPlaylistItem(job, item) });
-      if (job.items?.some(value => value.status === "failed" || value.status === "cancelled")) entries.push({ label: "Retry failed items", disabled, action: () => retryAllFailedItems(job) });
-    }
     if (["completed", "partial", "failed", "cancelled"].includes(job.status)) command("Forget history", "forget-history", true);
     if (job.status === "failed" && !batch) command("Remove", "remove", true);
     return entries;
   }
+  const queueSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+
 
   return (
 <>
@@ -354,8 +351,8 @@ export function QueuePage({
                               </SortableContext>
                             </DndContext>
                           : undefined;
-                        return <ContextMenuArea key={job.id} label={`Queue order: ${job.title}`} items={jobMenu(job)}><SortableQueueOrderRow id={`job:${job.id}`} label={job.title} detail={`Queue #${jobIndex + 1} · ${job.kind === "playlist" ? `${job.items?.length ?? 0} selected items` : "single video"}`} below={nested}>
-                          <button type="button" className={button} disabled={jobIndex === 0 || busyAction === `${job.id}:next`} onClick={() => void downloadNext(job)}>Download next</button>
+                        return <ContextMenuArea key={job.id} label={`Queue order: ${job.title}`} items={orderJobMenu(job)}><SortableQueueOrderRow id={`job:${job.id}`} label={job.title} detail={`Queue #${jobIndex + 1} · ${job.kind === "playlist" ? `${job.items?.length ?? 0} selected items` : "single video"}`} below={nested}>
+                          <button type="button" className={button} disabled={jobIndex === 0 || busyKey(`${job.id}:next`)} onClick={() => void downloadNext(job)}>Download next</button>
                         </SortableQueueOrderRow></ContextMenuArea>;
                       })}
                     </div>
@@ -380,10 +377,7 @@ export function QueuePage({
               </div> : <div className="space-y-2.5">
                 {filteredQueue.map(({ job, item }) => {
                   const firstVisible = firstVisibleItems.get(job.id) === item.index;
-                  const menu = jobMenu(job, item);
-                  const metadata = Object.fromEntries(Object.entries(job).filter(([key]) => !["items", "files", "failures", "progress", "downloadedBytes", "totalBytes", "speedBytesPerSec", "etaSeconds", "currentItem"].includes(key)));
-                  const rowVersion = JSON.stringify([metadata, item, firstVisible, busyAction, firstVisible && editingJobID === job.id, selectedJobIDs.includes(job.id), settings.userCategories, job.items?.length, job.items?.some(value => value.status === "failed" || value.status === "cancelled"), menu.map(entry => [entry.label, entry.disabled, entry.danger])]);
-                  return <QueueDownloadRow key={`${job.id}:${item.index}`} rowVersion={rowVersion} job={job} item={item} firstVisible={firstVisible} menu={menu} busyAction={busyAction} editingJobID={editingJobID} setEditingJobID={setEditingJobID} selectedJobIDs={selectedJobIDs} setSelectedJobIDs={setSelectedJobIDs} settings={settings} jobAction={jobAction} saveFile={saveFile} retryPlaylistItem={retryPlaylistItem} retryAllFailedItems={retryAllFailedItems} updateJobConfiguration={updateJobConfiguration} />;
+                  return <QueueDownloadRow key={`${job.id}:${item.index}`} job={job} item={item} firstVisible={firstVisible} serviceReady={serviceReady} queuedFirstId={queuedFirstId} busyAction={busyAction} busyActions={busyActions} editing={firstVisible && editingJobID === job.id} selected={selectedJobIDs.includes(job.id)} busyEditing={busyKey(`${job.id}:configuration`)} setEditingJobID={setEditingJobID} setSelectedJobIDs={setSelectedJobIDs} settings={settings} jobAction={jobAction} saveFile={saveFile} retryPlaylistItem={retryPlaylistItem} retryAllFailedItems={retryAllFailedItems} downloadNext={downloadNext} updateJobConfiguration={updateJobConfiguration} />;
                 })}
               </div>}
             </section></ContextMenuArea>
@@ -391,12 +385,39 @@ export function QueuePage({
   );
 }
 
-type QueueDownloadRowProps = Pick<QueuePageProps, "settings" | "busyAction" | "jobAction" | "saveFile" | "retryPlaylistItem" | "retryAllFailedItems" | "updateJobConfiguration"> & {
- rowVersion: string; job: DownloadJob; item: QueueItem; firstVisible: boolean; menu: ContextMenuItem[];
- editingJobID: string; setEditingJobID: Dispatch<SetStateAction<string>>;
- selectedJobIDs: string[]; setSelectedJobIDs: Dispatch<SetStateAction<string[]>>;
+type QueueDownloadRowProps = Pick<QueuePageProps, "settings" | "busyAction" | "busyActions" | "jobAction" | "saveFile" | "retryPlaylistItem" | "retryAllFailedItems" | "downloadNext" | "updateJobConfiguration"> & {
+ job: DownloadJob; item: QueueItem; firstVisible: boolean; serviceReady: boolean; queuedFirstId: string;
+ editing: boolean; selected: boolean; busyEditing: boolean;
+ setEditingJobID: Dispatch<SetStateAction<string>>;
+ setSelectedJobIDs: Dispatch<SetStateAction<string[]>>;
 };
-const QueueDownloadRow = memo(function QueueDownloadRow({ job, item, firstVisible, menu, busyAction, editingJobID, setEditingJobID, selectedJobIDs, setSelectedJobIDs, settings, jobAction, saveFile, retryPlaylistItem, retryAllFailedItems, updateJobConfiguration }: QueueDownloadRowProps) {
+const QueueDownloadRow = memo(function QueueDownloadRow({ job, item, firstVisible, serviceReady, queuedFirstId, busyAction, busyActions, editing, selected, busyEditing, setEditingJobID, setSelectedJobIDs, settings, jobAction, saveFile, retryPlaylistItem, retryAllFailedItems, downloadNext, updateJobConfiguration }: QueueDownloadRowProps) {
+                  const busyKey = (key: string) => busyAction === key || Boolean(busyActions?.includes(key));
+                  // Include lifecycle commands for the job and save/retry commands for an
+                  // optional item. Work-order rows omit item commands; callbacks own mutations.
+                  const menuDisabled = !serviceReady || Boolean(busyAction);
+                  const batch = job.kind === "playlist";
+                  const menu: ContextMenuItem[] = [];
+                  const command = (label: string, action: QueueJobAction, danger = false) => menu.push({ label, action: () => jobAction(job, action), disabled: menuDisabled, danger });
+                  if (["queued", "downloading", "processing"].includes(job.status)) command(batch ? "Pause playlist" : "Pause", "pause");
+                  if (job.status === "paused") command(batch ? "Resume playlist" : "Resume", "resume");
+                  if (isActive(job) || job.status === "paused") command(batch ? "Cancel playlist" : "Cancel", "cancel", true);
+                  if (job.status === "queued") menu.push({ label: "Download next", action: () => downloadNext(job), disabled: menuDisabled || queuedFirstId === job.id });
+                  if (job.status === "queued" || job.status === "paused") menu.push({ label: "Edit queued settings", disabled: menuDisabled, action: () => {
+                    setEditingJobID(job.id);
+                    window.requestAnimationFrame(() => document.getElementById(`queue-job-${job.id}`)?.scrollIntoView({ block: "nearest" }));
+                  } });
+                  if (item.status === "completed" && (item.fileIds?.length || item.fileId)) menu.push({
+                    label: (item.fileIds?.length ?? 0) > 1 ? "Save chapters" : "Save file", disabled: menuDisabled,
+                    action: () => saveFile(job, (item.fileIds?.length ?? 0) > 1 ? item.fileIds : item.fileId),
+                  });
+                  if (["failed", "cancelled", ...(batch ? ["partial"] : [])].includes(job.status)) command(batch ? "Retry playlist" : "Retry", "retry");
+                  if (batch && ["partial", "failed", "cancelled"].includes(job.status)) {
+                    if (["failed", "cancelled"].includes(item.status)) menu.push({ label: item.retryRequested ? "Retry queued" : "Retry item", disabled: menuDisabled || item.retryRequested, action: () => retryPlaylistItem(job, item) });
+                    if (job.items?.some(value => value.status === "failed" || value.status === "cancelled")) menu.push({ label: "Retry failed items", disabled: menuDisabled, action: () => retryAllFailedItems(job) });
+                  }
+                  if (["completed", "partial", "failed", "cancelled"].includes(job.status)) command("Forget history", "forget-history", true);
+                  if (job.status === "failed" && !batch) command("Remove", "remove", true);
                   const itemActive = item.status === "downloading" || item.status === "processing";
                   // Older saved jobs may still contain the retired format explainer.
                   const jobNote = job.note?.replace(/^Download videos as MP4 or WebM[\s\S]*?Live streams and streaming-only sources are not supported\.\s*/, "").trim();
@@ -422,28 +443,41 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ job, item, firstVisibl
                         {(itemActive || item.status === "paused" || item.status === "completed") && <div className="mt-2 h-2 overflow-hidden rounded-full bg-neutral-800"><div className={`h-full rounded-full transition-[width] ${item.status === "completed" ? "bg-emerald-500" : "bg-rose-500"} ${item.waitingToConvert ? "opacity-60" : ""} ${itemActive && item.progress === null ? "w-1/3 animate-pulse" : ""}`} style={itemActive && item.progress === null ? undefined : { width: `${Math.max(0, Math.min(100, item.progress ?? 0))}%` }} /></div>}
                       </div>
                       <div className="flex w-full shrink-0 flex-wrap items-center gap-2 border-t border-neutral-800 pt-3 sm:w-auto sm:border-0 sm:pt-0">
-                        {firstVisible && <input type="checkbox" aria-label={`Select ${job.title}`} checked={selectedJobIDs.includes(job.id)} onChange={event => setSelectedJobIDs(previous => event.target.checked ? [...new Set([...previous, job.id])] : previous.filter(id => id !== job.id))} className="size-4 accent-rose-600" />}
-                        {job.kind === "video" && (job.status === "downloading" || job.status === "processing" || job.status === "queued") && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "pause")} aria-label={`Pause ${item.title}`}><Pause className="size-3.5" aria-hidden="true" /><span>Pause</span></button>}
-                        {job.kind === "video" && job.status === "paused" && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "resume")} aria-label={`Resume ${item.title}`}><Play className="size-3.5" aria-hidden="true" /><span>Resume</span></button>}
-                        {job.kind === "video" && (isActive(job) || job.status === "paused") && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "cancel")} aria-label={`Cancel ${item.title}`}><X className="size-3.5" aria-hidden="true" /><span>Cancel</span></button>}
-                        {batchControls && (isActive(job) || job.status === "queued") && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "pause")} aria-label={`Pause playlist ${job.title}`}><Pause className="size-3.5" aria-hidden="true" /><span>Pause batch</span></button>}
-                        {batchControls && job.status === "paused" && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "resume")} aria-label={`Resume playlist ${job.title}`}><Play className="size-3.5" aria-hidden="true" /><span>Resume batch</span></button>}
-                        {batchControls && (isActive(job) || job.status === "paused" || job.status === "queued") && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "cancel")} aria-label={`Cancel playlist ${job.title}`}><X className="size-3.5" aria-hidden="true" /></button>}
-                        {item.status === "completed" && (item.fileIds?.length ?? 0) > 1 ? <button type="button" className={button} disabled={busyAction === `${job.id}:${item.fileIds?.join(",")}`} onClick={() => void saveFile(job, item.fileIds)} aria-label={`Save chapter files for ${item.title}`}><ArrowDownToLine className="size-3.5" aria-hidden="true" /><span>Save chapters</span></button> : item.status === "completed" && item.fileId && <button type="button" className={button} disabled={busyAction === `${job.id}:${item.fileId}`} onClick={() => void saveFile(job, item.fileId)} aria-label={`Save ${item.title}`}><ArrowDownToLine className="size-3.5" aria-hidden="true" /><span>Save</span></button>}
-                        {job.kind === "video" && (job.status === "failed" || job.status === "cancelled") && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "retry")} aria-label={`Retry ${item.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /></button>}
-                        {batchControls && (job.status === "failed" || job.status === "partial" || job.status === "cancelled") && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "retry")} aria-label={`Retry playlist ${job.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /><span>Retry batch</span></button>}
-                        {job.kind === "playlist" && (job.status === "partial" || job.status === "failed" || job.status === "cancelled") && (item.status === "failed" || item.status === "cancelled") && <button type="button" className={button} disabled={busyAction === `${job.id}:retry-item:${item.index}` || item.retryRequested === true} onClick={() => void retryPlaylistItem(job, item)} aria-label={`Retry item ${item.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /><span>{item.retryRequested ? "Retry queued" : "Retry item"}</span></button>}
-                        {batchControls && job.kind === "playlist" && ["partial", "failed", "cancelled"].includes(job.status) && (job.items ?? []).some(value => value.status === "failed" || value.status === "cancelled") && <button type="button" className={button} disabled={busyAction === `${job.id}:retry-failed`} onClick={() => void retryAllFailedItems(job)} aria-label={`Retry all failed items in ${job.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /><span>Retry failed</span></button>}
-                        {firstVisible && (job.status === "queued" || job.status === "paused") && <button type="button" className={button} onClick={() => setEditingJobID(current => current === job.id ? "" : job.id)} aria-expanded={editingJobID === job.id} aria-label={`Edit queued settings for ${job.title}`}>Edit</button>}
-                        {firstVisible && ["completed", "partial", "failed", "cancelled"].includes(job.status) && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "forget-history")} aria-label={`Forget history for ${job.title}`}><Trash2 className="size-3.5" aria-hidden="true" /><span>Forget history</span></button>}
-                        {item.status === "failed" && job.kind === "video" && <button type="button" className={button} disabled={busyAction === job.id} onClick={() => void jobAction(job, "remove")} aria-label={`Remove ${item.title}`}><Trash2 className="size-3.5" aria-hidden="true" /></button>}
+                        {firstVisible && <input type="checkbox" aria-label={`Select ${job.title}`} checked={selected} onChange={event => setSelectedJobIDs(previous => event.target.checked ? [...new Set([...previous, job.id])] : previous.filter(id => id !== job.id))} className="size-4 accent-rose-600" />}
+                        {job.kind === "video" && (job.status === "downloading" || job.status === "processing" || job.status === "queued") && <button type="button" className={button} disabled={busyKey(job.id)} onClick={() => void jobAction(job, "pause")} aria-label={`Pause ${item.title}`}><Pause className="size-3.5" aria-hidden="true" /><span>Pause</span></button>}
+                        {job.kind === "video" && job.status === "paused" && <button type="button" className={button} disabled={busyKey(job.id)} onClick={() => void jobAction(job, "resume")} aria-label={`Resume ${item.title}`}><Play className="size-3.5" aria-hidden="true" /><span>Resume</span></button>}
+                        {job.kind === "video" && (isActive(job) || job.status === "paused") && <button type="button" className={button} disabled={busyKey(job.id)} onClick={() => void jobAction(job, "cancel")} aria-label={`Cancel ${item.title}`}><X className="size-3.5" aria-hidden="true" /><span>Cancel</span></button>}
+                        {batchControls && (isActive(job) || job.status === "queued") && <button type="button" className={button} disabled={busyKey(job.id)} onClick={() => void jobAction(job, "pause")} aria-label={`Pause playlist ${job.title}`}><Pause className="size-3.5" aria-hidden="true" /><span>Pause batch</span></button>}
+                        {batchControls && job.status === "paused" && <button type="button" className={button} disabled={busyKey(job.id)} onClick={() => void jobAction(job, "resume")} aria-label={`Resume playlist ${job.title}`}><Play className="size-3.5" aria-hidden="true" /><span>Resume batch</span></button>}
+                        {batchControls && (isActive(job) || job.status === "paused" || job.status === "queued") && <button type="button" className={button} disabled={busyKey(job.id)} onClick={() => void jobAction(job, "cancel")} aria-label={`Cancel playlist ${job.title}`}><X className="size-3.5" aria-hidden="true" /></button>}
+                        {item.status === "completed" && (item.fileIds?.length ?? 0) > 1 ? <button type="button" className={button} disabled={busyKey(`${job.id}:${item.fileIds?.join(",")}`)} onClick={() => void saveFile(job, item.fileIds)} aria-label={`Save chapter files for ${item.title}`}><ArrowDownToLine className="size-3.5" aria-hidden="true" /><span>Save chapters</span></button> : item.status === "completed" && item.fileId && <button type="button" className={button} disabled={busyKey(`${job.id}:${item.fileId}`)} onClick={() => void saveFile(job, item.fileId)} aria-label={`Save ${item.title}`}><ArrowDownToLine className="size-3.5" aria-hidden="true" /><span>Save</span></button>}
+                        {job.kind === "video" && (job.status === "failed" || job.status === "cancelled") && <button type="button" className={button} disabled={busyKey(job.id)} onClick={() => void jobAction(job, "retry")} aria-label={`Retry ${item.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /></button>}
+                        {batchControls && (job.status === "failed" || job.status === "partial" || job.status === "cancelled") && <button type="button" className={button} disabled={busyKey(job.id)} onClick={() => void jobAction(job, "retry")} aria-label={`Retry playlist ${job.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /><span>Retry batch</span></button>}
+                        {job.kind === "playlist" && (job.status === "partial" || job.status === "failed" || job.status === "cancelled") && (item.status === "failed" || item.status === "cancelled") && <button type="button" className={button} disabled={busyKey(`${job.id}:retry-item:${item.index}`) || item.retryRequested === true} onClick={() => void retryPlaylistItem(job, item)} aria-label={`Retry item ${item.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /><span>{item.retryRequested ? "Retry queued" : "Retry item"}</span></button>}
+                        {batchControls && job.kind === "playlist" && ["partial", "failed", "cancelled"].includes(job.status) && (job.items ?? []).some(value => value.status === "failed" || value.status === "cancelled") && <button type="button" className={button} disabled={busyKey(`${job.id}:retry-failed`)} onClick={() => void retryAllFailedItems(job)} aria-label={`Retry all failed items in ${job.title}`}><RefreshCw className="size-3.5" aria-hidden="true" /><span>Retry failed</span></button>}
+                        {firstVisible && (job.status === "queued" || job.status === "paused") && <button type="button" className={button} onClick={() => setEditingJobID(current => current === job.id ? "" : job.id)} aria-expanded={editing} aria-label={`Edit queued settings for ${job.title}`}>Edit</button>}
+                        {firstVisible && ["completed", "partial", "failed", "cancelled"].includes(job.status) && <button type="button" className={button} disabled={busyKey(job.id)} onClick={() => void jobAction(job, "forget-history")} aria-label={`Forget history for ${job.title}`}><Trash2 className="size-3.5" aria-hidden="true" /><span>Forget history</span></button>}
+                        {item.status === "failed" && job.kind === "video" && <button type="button" className={button} disabled={busyKey(job.id)} onClick={() => void jobAction(job, "remove")} aria-label={`Remove ${item.title}`}><Trash2 className="size-3.5" aria-hidden="true" /></button>}
                       </div>
                     </div>
-                    {firstVisible && editingJobID === job.id && <JobConfigurationEditor key={job.id} job={job} categories={settings.userCategories} busy={busyAction === `${job.id}:configuration`} onSave={patch => void updateJobConfiguration(job, patch)} />}
+                    {editing && <JobConfigurationEditor key={job.id} job={job} categories={settings.userCategories} busy={busyEditing} onSave={patch => void updateJobConfiguration(job, patch)} />}
                     {itemError && item.status === "failed" && <p className="mt-3 flex items-start gap-1.5 text-xs text-red-300"><AlertCircle className="mt-0.5 size-3 shrink-0" aria-hidden="true" />{userFacingMessage(itemError)}</p>}
                     {jobNote && firstVisible && <p className="mt-3 text-xs leading-relaxed text-amber-300/80">{userFacingMessage(jobNote)}</p>}
                   </article></ContextMenuArea>;
-}, (previous, next) => previous.rowVersion === next.rowVersion);
+}, (previous, next) => {
+  if (previous.item !== next.item || previous.firstVisible !== next.firstVisible || previous.serviceReady !== next.serviceReady || previous.queuedFirstId !== next.queuedFirstId || previous.editing !== next.editing || previous.selected !== next.selected || previous.busyEditing !== next.busyEditing || previous.settings !== next.settings) return false;
+  if (previous.busyAction !== next.busyAction && previous.busyActions === next.busyActions) return false;
+  if (previous.busyActions !== next.busyActions && (previous.busyActions?.join("\u0000") ?? "") !== (next.busyActions?.join("\u0000") ?? "")) return false;
+  if (previous.busyAction !== next.busyAction && (previous.busyActions === undefined || next.busyActions === undefined)) return false;
+  const left = previous.job, right = next.job;
+  if (left === right) return true;
+  return left.id === right.id && left.status === right.status && left.kind === right.kind && left.quality === right.quality
+    && left.mediaType === right.mediaType && left.audioFormat === right.audioFormat && left.audioBitrate === right.audioBitrate
+    && left.videoStrategy === right.videoStrategy && left.title === right.title && left.url === right.url && left.category === right.category
+    && left.note === right.note && left.error === right.error && left.totalCount === right.totalCount
+    && (left.items?.length ?? 0) === (right.items?.length ?? 0)
+    && Boolean(left.items?.some(value => value.status === "failed" || value.status === "cancelled")) === Boolean(right.items?.some(value => value.status === "failed" || value.status === "cancelled"));
+});
 
 function useQueueCommand<Args extends unknown[], Result>(command: (...args: Args) => Result): (...args: Args) => Result {
  const latest = useRef(command);

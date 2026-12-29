@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -273,11 +274,12 @@ func (s *server) reconcileLibraryJob(job Job) (resultErr error) {
 			return err
 		}
 	}
-	// The new paths are durable. Cleanup failures must never roll them back.
+	// The new paths are durable. Cleanup failures must never roll them back or
+	// prevent startup; a locked leftover copy can be retried by a future run.
 	created = nil
 	for _, path := range obsolete {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			log.Printf("could not remove obsolete library copy %s: %v", path, err)
 		}
 	}
 	return nil

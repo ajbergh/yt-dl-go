@@ -6,7 +6,10 @@
 import { userFacingMessage } from "../lib/messages";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { api, type ServiceConnection } from "../lib/downloader";
-import { libraryCollectionsKey, normalizeCollections, readCollections, type MediaCollection } from "../lib/library-collections";
+import {
+  isValidLibraryItemKey, libraryCollectionsKey, maxLibraryItemKeys, normalizeCollections,
+  organizationPayloadError, readCollections, type MediaCollection,
+} from "../lib/library-collections";
 import { setFavoriteBatch } from "../lib/library-selection";
 
 const favoritesStorageKey = "yt-dl-go:library-favorites-v2";
@@ -21,7 +24,7 @@ function readLegacyFavorites(): string[] {
   try {
     const stored: unknown = JSON.parse(window.localStorage.getItem(favoritesStorageKey) || "[]");
     return Array.isArray(stored)
-      ? [...new Set(stored.filter((value): value is string => typeof value === "string" && value.length > 0 && value.length <= 256))]
+      ? [...new Set(stored.filter(isValidLibraryItemKey))].slice(0, maxLibraryItemKeys)
       : [];
   } catch {
     return [];
@@ -31,7 +34,9 @@ function readLegacyFavorites(): string[] {
 function normalizeOrganization(input: LibraryOrganization): LibraryOrganization {
   return {
     revision: input.revision,
-    favorites: Array.isArray(input.favorites) ? [...new Set(input.favorites.filter(value => typeof value === "string"))] : [],
+    favorites: Array.isArray(input.favorites)
+      ? [...new Set(input.favorites.filter(isValidLibraryItemKey))].slice(0, maxLibraryItemKeys)
+      : [],
     collections: normalizeCollections(input.collections),
   };
 }
@@ -61,6 +66,7 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
   ready: boolean;
   writable: boolean;
   error: string;
+  validationError: string;
   toggleFavorite: (key: string) => void;
   setFavoritesForKeys: (keys: string[], favorite: boolean) => void;
   setCollections: Dispatch<SetStateAction<MediaCollection[]>>;
@@ -72,6 +78,7 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
   const [ready, setReady] = useState(false);
   const [writableReady, setWritableReady] = useState(false);
   const [error, setError] = useState("");
+  const [validationError, setValidationError] = useState("");
   const current = useRef(organization);
   const revision = useRef(0);
   const desiredChange = useRef(0);
@@ -93,12 +100,23 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
         // revision means the server has already been initialized, even if empty.
         const oldFavorites = readLegacyFavorites();
         const oldCollections = readCollections();
-        if (oldFavorites.length || oldCollections.length) {
-          data = normalizeOrganization(await api<LibraryOrganization>(connection, "/api/library/organization", {
-            method: "PUT",
-            body: JSON.stringify({ revision: 0, favorites: oldFavorites, collections: oldCollections }),
-            signal: AbortSignal.timeout(10000),
-          }));
+        if ((oldFavorites.length || oldCollections.length) && !organizationPayloadError(oldFavorites, oldCollections, 0)) {
+          const emptyServerOrganization = data;
+          try {
+            data = normalizeOrganization(await api<LibraryOrganization>(connection, "/api/library/organization", {
+              method: "PUT",
+              body: JSON.stringify({ revision: 0, favorites: oldFavorites, collections: oldCollections }),
+              signal: AbortSignal.timeout(10000),
+            }));
+          } catch (reason) {
+            if (generation !== requestGeneration.current) return;
+            // Transient connectivity failures keep the local cache for a retry.
+            if (reason instanceof TypeError) throw reason;
+            // A rejected legacy snapshot must not lock the Vault's organization
+            // controls forever: keep the empty server document and clear the
+            // incompatible legacy cache so the next load does not retry it.
+            data = emptyServerOrganization;
+          }
         }
       }
       if (generation !== requestGeneration.current) return;
@@ -108,6 +126,7 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
       savedChange.current = 0;
       setOrganization(data);
       mirrorLegacyCache(data);
+      setValidationError("");
       setError("");
       writable.current = true;
       setWritableReady(true);
@@ -158,6 +177,7 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
         revision.current = updated.revision;
         savedChange.current = change;
         mirrorLegacyCache(snapshot);
+        setValidationError("");
         setError("");
         onSaved?.();
       }
@@ -181,6 +201,12 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
     }
     const next = fn(current.current);
     if (next === current.current) return;
+    const problem = organizationPayloadError(next.favorites, next.collections, revision.current);
+    if (problem) {
+      setValidationError(problem);
+      return;
+    }
+    setValidationError("");
     current.current = next;
     setOrganization(next);
     desiredChange.current += 1;
@@ -200,16 +226,17 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
   }), [update]);
 
   const setCollections: Dispatch<SetStateAction<MediaCollection[]>> = useCallback(updater => {
-    update(previous => ({
-      ...previous,
-      collections: typeof updater === "function" ? updater(previous.collections) : updater,
-    }));
+    update(previous => {
+      const collections = typeof updater === "function" ? updater(previous.collections) : updater;
+      return collections === previous.collections ? previous : { ...previous, collections };
+    });
   }, [update]);
 
   const reload = useCallback(() => {
     setReady(false);
     setWritableReady(false);
     writable.current = false;
+    setValidationError("");
     setError("");
     void load();
   }, [load]);
@@ -220,6 +247,7 @@ export function useLibraryOrganization(connection: ServiceConnection, onSaved?: 
     ready: ready && writableReady,
     writable: ready && writableReady && !error,
     error,
+    validationError,
     toggleFavorite,
     setFavoritesForKeys,
     setCollections,

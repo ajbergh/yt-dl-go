@@ -21,8 +21,12 @@ registerHooks({
   load(url, context, next) {
     if (url.startsWith("file:") && /\.tsx?$/.test(url) && !url.includes("node_modules")) {
       let source = readFileSync(fileURLToPath(url), "utf8");
-      if (url.endsWith("/pages/queue.tsx")) source = source.replace("  const itemActive =", "  globalThis.__reviewRows.push(job.id + ':' + item.index); const itemActive =");
-      if (url.endsWith("/pages/library.tsx")) source = source.replace("}: LibraryPageProps) {", "}: LibraryPageProps) {\n  globalThis.__reviewLibraryRenders = (globalThis.__reviewLibraryRenders || 0) + 1;");
+      function instrument(target, replacement) {
+        if (!source.includes(target)) throw new Error(`review instrumentation target missing in ${url}: ${target}`);
+        return source.replace(target, replacement);
+      }
+      if (url.endsWith("/pages/queue.tsx")) source = instrument("  const itemActive =", "  globalThis.__reviewRows.push(job.id + ':' + item.index); const itemActive =");
+      if (url.endsWith("/pages/library.tsx")) source = instrument("}: LibraryPageProps) {", "}: LibraryPageProps) {\n  globalThis.__reviewLibraryRenders = (globalThis.__reviewLibraryRenders || 0) + 1;");
       return { format: "module", shortCircuit: true, source: ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText };
     }
     return next(url, context);
@@ -35,14 +39,20 @@ for (const name of ["window", "document", "HTMLElement", "Element", "Node", "Eve
 Object.defineProperty(globalThis, "navigator", { value: window.navigator, configurable: true });
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 globalThis.__reviewRows = [];
-const { createElement, act } = await import("react");
+const { createElement, act, useState } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { QueuePage } = await import("../src/pages/queue.tsx");
 const { LibraryPage } = await import("../src/pages/library.tsx");
 const { applyJobProgress, mergeSettingsDraft, reconcileQueueJobs } = await import("../src/hooks/use-service.ts");
 const { useLibraryOrganization } = await import("../src/hooks/use-library-organization.ts");
-const { libraryJobMatchesQuery, clampLibrarySearch, foldLibraryText } = await import("../src/lib/library-search.ts");
+const { useSettings } = await import("../src/hooks/use-settings.ts");
+const { useJobs } = await import("../src/hooks/use-jobs.ts");
+const { libraryJobMatchesQuery, clampLibrarySearch, foldLibraryText, libraryFilterValueAllowed } = await import("../src/lib/library-search.ts");
 const { isPlaylistCatalogQuery, playlistSourcesFromJobs } = await import("../src/lib/library-catalog.ts");
+const { parseYouTubeURL } = await import("../src/lib/downloader.ts");
+const {
+  addCollection, isValidLibraryItemKey, libraryCollectionsKey, normalizeCollections, organizationPayloadError,
+} = await import("../src/lib/library-collections.ts");
 
 test("reconnection preserves dirty fields and adopts unrelated server settings", () => {
   const baseline = { defaultQuality: "720", downloadSlots: 4, userCategories: ["General"] };
@@ -385,5 +395,230 @@ test("selected-job bulk buttons disable during any in-flight busy action", async
       assert.ok(target, label);
       assert.equal(target.disabled, true, label);
     }
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+
+
+test("accepts /v/ links and trailing-slash watch/playlist URLs like the Go server", () => {
+  assert.deepEqual(parseYouTubeURL("https://www.youtube.com/v/abcdefghijk"), { canonical: "https://www.youtube.com/watch?v=abcdefghijk", kind: "video" });
+  assert.deepEqual(parseYouTubeURL("https://www.youtube.com/watch/?v=abcdefghijk"), { canonical: "https://www.youtube.com/watch?v=abcdefghijk", kind: "video" });
+  assert.deepEqual(parseYouTubeURL("https://www.youtube.com/playlist/?list=PL_example"), { canonical: "https://www.youtube.com/playlist?list=PL_example", kind: "playlist" });
+});
+
+test("category/channel filter values respect the server's 200-byte UTF-8 limit", () => {
+  assert.equal(libraryFilterValueAllowed("a".repeat(200)), true);
+  assert.equal(libraryFilterValueAllowed("a".repeat(201)), false);
+  assert.equal(libraryFilterValueAllowed("é".repeat(100)), true);
+  assert.equal(libraryFilterValueAllowed("é".repeat(101)), false);
+});
+
+test("legacy organization data rejects control characters and enforces server collection limits", () => {
+  assert.equal(isValidLibraryItemKey("job:file"), true);
+  assert.equal(isValidLibraryItemKey("job\nfile"), false);
+  assert.equal(isValidLibraryItemKey("job\u0000file"), false);
+  assert.equal(isValidLibraryItemKey("x".repeat(257)), false);
+  assert.equal(isValidLibraryItemKey("é".repeat(129)), false);
+  assert.deepEqual(normalizeCollections([
+    { id: "c_a", name: "Bad\nName", itemKeys: ["ok"] },
+    { id: "c_b", name: "Valid", itemKeys: ["ok", "bad\nkey", "ok"] },
+  ]), [{ id: "c_b", name: "Valid", itemKeys: ["ok"] }]);
+  const full = Array.from({ length: 200 }, (_, index) => ({ id: `c_${index}`, name: `Collection ${index}`, itemKeys: [] }));
+  assert.equal(addCollection(full, "c_new", "New collection"), full);
+  assert.match(organizationPayloadError(Array.from({ length: 10001 }, (_, index) => `job:${index}`), [], 1), /favorites/);
+  assert.match(organizationPayloadError([], Array.from({ length: 201 }, (_, index) => ({ id: `c_${index}`, name: `Collection ${index}`, itemKeys: [] })), 1), /collections/);
+  const manyFavorites = Array.from({ length: 4000 }, (_, index) => `${String(index).padStart(6, "0")}:` + "x".repeat(180));
+  assert.match(organizationPayloadError(manyFavorites, [], 1), /512 KiB/);
+});
+
+test("failed legacy organization migration recovers with the empty server document", async () => {
+  const originalFetch = globalThis.fetch;
+  const previousFavorites = window.localStorage.getItem("yt-dl-go:library-favorites-v2");
+  const previousCollections = window.localStorage.getItem(libraryCollectionsKey);
+  let putCalls = 0;
+  globalThis.fetch = async (_url, init = {}) => {
+    if (init.method === "PUT") {
+      putCalls++;
+      return Response.json({ error: "legacy organization rejected" }, { status: 400 });
+    }
+    return Response.json({ revision: 0, favorites: [], collections: [] });
+  };
+  window.localStorage.setItem("yt-dl-go:library-favorites-v2", JSON.stringify(["legacy:file"]));
+  window.localStorage.setItem(libraryCollectionsKey, JSON.stringify([{ id: "c_legacy", name: "Legacy", itemKeys: ["legacy:file"] }]));
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  const connection = { base: "http://127.0.0.1:8080", token: "" };
+  function Harness() {
+    const organization = useLibraryOrganization(connection, undefined, true);
+    return createElement("div", null, `${organization.ready}|${organization.writable}|${organization.error}`);
+  }
+  try {
+    await act(async () => {
+      root.render(createElement(Harness));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.equal(putCalls, 1);
+    assert.equal(container.textContent, "true|true|");
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(libraryCollectionsKey)), []);
+    assert.deepEqual(JSON.parse(window.localStorage.getItem("yt-dl-go:library-favorites-v2")), []);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    globalThis.fetch = originalFetch;
+    if (previousFavorites === null) window.localStorage.removeItem("yt-dl-go:library-favorites-v2");
+    else window.localStorage.setItem("yt-dl-go:library-favorites-v2", previousFavorites);
+    if (previousCollections === null) window.localStorage.removeItem(libraryCollectionsKey);
+    else window.localStorage.setItem(libraryCollectionsKey, previousCollections);
+  }
+});
+
+test("organization validation errors block the change without disabling editing or issuing a PUT", async () => {
+  const originalFetch = globalThis.fetch;
+  let putCalls = 0;
+  globalThis.fetch = async (_url, init = {}) => {
+    if (init.method === "PUT") {
+      putCalls++;
+      const body = JSON.parse(init.body);
+      return Response.json({ revision: body.revision + 1, favorites: body.favorites, collections: body.collections });
+    }
+    return Response.json({ revision: 1, favorites: [], collections: [{ id: "c_a", name: "Alpha", itemKeys: [] }] });
+  };
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  const connection = { base: "http://127.0.0.1:8080", token: "" };
+  let hook;
+  function Harness() {
+    hook = useLibraryOrganization(connection, undefined, true);
+    return createElement("div", null, `${hook.writable}|${hook.validationError}`);
+  }
+  try {
+    await act(async () => {
+      root.render(createElement(Harness));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await act(async () => { hook.setCollections(previous => previous); });
+    assert.equal(putCalls, 0);
+    await act(async () => {
+      hook.setCollections(Array.from({ length: 201 }, (_, index) => ({ id: `c_${index}`, name: `Collection ${index}`, itemKeys: [] })));
+    });
+    assert.equal(putCalls, 0);
+    assert.match(hook.validationError, /200 collections/);
+    assert.equal(hook.collections.length, 1);
+    assert.equal(hook.writable, true);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("settings edits made while a save is pending are preserved as dirty", async () => {
+  const originalFetch = globalThis.fetch;
+  const baseSettings = {
+    defaultQuality: "best", defaultVideoStrategy: "best", allow360pFallback: false, maxConcurrentDownloads: 3,
+    bandwidthLimitBytesPerSec: 0, notificationsEnabled: false, downloadLocation: "C:\\A",
+    namingPattern: "{title}", subfolderSorting: "channel", outputFileMode: "0600", outputFolderMode: "0700",
+    defaultCategory: "General", userCategories: ["General"], retention: "never", jobTimeout: "none", chromePath: "", downloadSlots: 4,
+  };
+  let releasePut;
+  let submitted;
+  globalThis.fetch = async (_url, init = {}) => {
+    submitted = JSON.parse(init.body);
+    return new Promise(resolve => { releasePut = () => resolve(Response.json({ settings: submitted })); });
+  };
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  const connection = { base: "http://127.0.0.1:8080", token: "" };
+  let hook;
+  let latestSettings;
+  let savedSettings;
+  function Harness() {
+    const [settings, setSettings] = useState(baseSettings);
+    const [, setSources] = useState({});
+    const [, setValues] = useState({});
+    const [, setError] = useState("");
+    const [, setNotice] = useState("");
+    latestSettings = settings;
+    hook = useSettings({
+      connection, serviceReady: true, settings, setSettings,
+      setRuntimeSettingSources: setSources, setRuntimeSettingValues: setValues, setServiceError: setError, setNotice,
+      onSettingsSaved: value => { savedSettings = value; },
+    });
+    return null;
+  }
+  try {
+    await act(async () => { root.render(createElement(Harness)); });
+    await act(async () => { hook.changeSetting("downloadLocation", "C:\\B"); });
+    let savePromise;
+    await act(async () => { savePromise = hook.savePreferences({ preventDefault() {} }); });
+    await act(async () => { hook.changeSetting("downloadLocation", "C:\\C"); });
+    await act(async () => { releasePut(); await savePromise; });
+    assert.equal(submitted.downloadLocation, "C:\\B");
+    assert.equal(savedSettings.downloadLocation, "C:\\B");
+    assert.equal(latestSettings.downloadLocation, "C:\\C");
+    assert.equal(hook.settingsSaved, false);
+    assert.equal(hook.settingsDirty, true);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("concurrent job actions keep the newer busy state after an older action settles", async () => {
+  const originalFetch = globalThis.fetch;
+  const releases = new Map();
+  globalThis.fetch = (url, init = {}) => {
+    const path = new URL(url).pathname;
+    const jobID = path.split("/")[3];
+    return new Promise(resolve => {
+      releases.set(jobID, () => resolve(Response.json({ id: jobID, title: jobID, status: "paused", files: [] })));
+    });
+  };
+  const makeJob = id => ({ id, title: id, url: "https://www.youtube.com/watch?v=abcdefghijk", kind: "video", quality: "best", mediaType: "video", status: "queued", files: [] });
+  const jobA = makeJob("job-a"), jobB = makeJob("job-b");
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  const connection = { base: "http://127.0.0.1:8080", token: "" };
+  let hook;
+  function Harness() {
+    const [jobs, setJobs] = useState([jobA, jobB]);
+    const [, setNotice] = useState("");
+    hook = useJobs({ connection, serviceReady: true, jobs, setJobs, queuedJobsOrdered: [], setNotice, refreshLibrary: async () => [] });
+    return null;
+  }
+  try {
+    await act(async () => { root.render(createElement(Harness)); });
+    let first, second;
+    await act(async () => {
+      first = hook.jobAction(jobA, "pause");
+      second = hook.jobAction(jobB, "pause");
+    });
+    assert.deepEqual([...hook.busyActions].sort(), ["job-a", "job-b"]);
+    await act(async () => { releases.get("job-a")(); await first; });
+    assert.deepEqual(hook.busyActions, ["job-b"]);
+    assert.equal(hook.busyAction, "job-b");
+    await act(async () => { releases.get("job-b")(); await second; });
+    assert.deepEqual(hook.busyActions, []);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("QueuePage disables rows for every concurrent busy action", async () => {
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  try {
+    const rows = [row("first"), row("second")];
+    const props = queueProps(rows);
+    await act(async () => root.render(createElement(QueuePage, { ...props, busyAction: "first", busyActions: ["first", "second"] })));
+    assert.equal(container.querySelector('[aria-label="Pause first"]').disabled, true);
+    assert.equal(container.querySelector('[aria-label="Pause second"]').disabled, true);
+    await act(async () => root.render(createElement(QueuePage, { ...props, busyAction: "second", busyActions: ["second"] })));
+    assert.equal(container.querySelector('[aria-label="Pause first"]').disabled, false);
+    assert.equal(container.querySelector('[aria-label="Pause second"]').disabled, true);
   } finally { await act(async () => root.unmount()); container.remove(); }
 });

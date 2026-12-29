@@ -184,7 +184,7 @@ func decodeStrictJSON(data []byte, destination any) error {
 
 func validatePortableRecords(records []libraryExportRecord) error {
 	type sourceShape struct {
-		url, kind, mediaType, title, category, createdAt string
+		url, kind, mediaType, title, category, createdAt, status string
 	}
 	sources := make(map[string]sourceShape)
 	items := make(map[string]struct{}, len(records))
@@ -224,7 +224,7 @@ func validatePortableRecords(records []libraryExportRecord) error {
 			}
 			createdAt = parsed.UTC().Format(libraryTimestampLayout)
 		}
-		shape := sourceShape{record.URL, record.Kind, record.MediaType, record.Title, record.Category, createdAt}
+		shape := sourceShape{record.URL, record.Kind, record.MediaType, record.Title, record.Category, createdAt, record.Status}
 		if previous, ok := sources[record.JobID]; ok && previous != shape {
 			return badLibraryImport("Library metadata has inconsistent source details for one job")
 		}

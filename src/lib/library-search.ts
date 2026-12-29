@@ -9,6 +9,11 @@ import type { DownloadJob } from "./downloader";
 export const maxLibrarySearchLength = 200;
 const utf8Encoder = new TextEncoder();
 
+/** Category/channel/source filter values share the server's 200-byte limit. */
+export function libraryFilterValueAllowed(value: string): boolean {
+  return utf8Encoder.encode(value).length <= maxLibrarySearchLength;
+}
+
 export function foldLibraryText(value: string): string {
   return value.normalize("NFKC").toLowerCase().replace(/ß/g, "ss").replace(/ς/g, "σ");
 }
