@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 )
 
@@ -57,8 +58,20 @@ func (w *persistenceWriter) run() {
 		w.queue[0] = persistenceRequest{}
 		w.queue = w.queue[1:]
 		w.mu.Unlock()
-		request.done <- request.storeFn(w.store)
+		request.done <- runPersistenceRequest(w.store, request.storeFn)
 	}
+}
+
+// runPersistenceRequest isolates a panicking store operation so one bad write
+// cannot permanently kill the persistence writer or leave callers blocked on
+// their result channel.
+func runPersistenceRequest(store *jobStore, storeFn func(*jobStore) error) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("persistence operation panicked: %v", recovered)
+		}
+	}()
+	return storeFn(store)
 }
 
 func (w *persistenceWriter) close() {
@@ -83,13 +96,24 @@ func cloneJobStateForPersistence(source *jobState) *jobState {
 		value := *source.TotalCount
 		clone.TotalCount = &value
 	}
-	clone.fileItems = make(map[int]mediaFile, len(source.fileItems))
-	for index, file := range source.fileItems {
-		clone.fileItems[index] = cloneMediaFile(file)
+	// Preserve nil index maps so legacy/flat jobs represented only by Files
+	// keep using the groupedJobFiles fallback; an initialized empty map means
+	// every recorded group was intentionally removed.
+	if source.fileItems != nil {
+		clone.fileItems = make(map[int]mediaFile, len(source.fileItems))
+		for index, file := range source.fileItems {
+			clone.fileItems[index] = cloneMediaFile(file)
+		}
+	} else {
+		clone.fileItems = nil
 	}
-	clone.fileGroups = make(map[int][]mediaFile, len(source.fileGroups))
-	for index, files := range source.fileGroups {
-		clone.fileGroups[index] = cloneMediaFiles(files)
+	if source.fileGroups != nil {
+		clone.fileGroups = make(map[int][]mediaFile, len(source.fileGroups))
+		for index, files := range source.fileGroups {
+			clone.fileGroups[index] = cloneMediaFiles(files)
+		}
+	} else {
+		clone.fileGroups = nil
 	}
 	if source.librarySignatures != nil {
 		clone.librarySignatures = make(map[string][32]byte, len(source.librarySignatures))

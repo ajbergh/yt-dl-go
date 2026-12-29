@@ -77,6 +77,8 @@ func (path mediaAuthFile) read() ([]mediaGrant, error) {
 
 // loadGrants revalidates the cached file metadata on every lookup, but only
 // re-reads, re-checks privacy/ACL and decodes the JSON when the file changes.
+// Filesystem stat/open/ACL work runs outside the cache mutex so concurrent
+// downloads do not serialize behind one global lock.
 func (path mediaAuthFile) loadGrants() ([]mediaGrant, error) {
 	if path == "" {
 		return nil, nil
@@ -85,28 +87,37 @@ func (path mediaAuthFile) loadGrants() ([]mediaGrant, error) {
 	if !filepath.IsAbs(name) || strings.HasPrefix(filepath.ToSlash(name), "//") {
 		return nil, errMediaAuthFile
 	}
-	mediaAuthCache.mu.Lock()
-	defer mediaAuthCache.mu.Unlock()
 	info, err := os.Lstat(name)
 	if err != nil {
+		mediaAuthCache.mu.Lock()
 		delete(mediaAuthCache.entries, name)
+		mediaAuthCache.mu.Unlock()
 		return nil, fmt.Errorf("%w: cannot stat media authorization file: %v", errMediaAuthFile, err)
 	}
-	if entry := mediaAuthCache.entries[name]; entry != nil && mediaAuthCacheEntryMatches(entry.info, info) {
+	mediaAuthCache.mu.Lock()
+	entry := mediaAuthCache.entries[name]
+	mediaAuthCache.mu.Unlock()
+	if entry != nil && mediaAuthCacheEntryMatches(entry.info, info) {
 		// Windows security descriptors can change without changing FileInfo
 		// metadata, so revalidate the ACL/privacy on every cache hit.
 		if err := checkPrivateDataDirACL(name); err != nil {
+			mediaAuthCache.mu.Lock()
 			delete(mediaAuthCache.entries, name)
+			mediaAuthCache.mu.Unlock()
 			return nil, fmt.Errorf("%w: media authorization file ACL is not private: %v", errMediaAuthFile, err)
 		}
 		return entry.grants, nil
 	}
-	delete(mediaAuthCache.entries, name)
 	grants, validatedInfo, err := readValidatedMediaAuthFile(name, info)
 	if err != nil {
+		mediaAuthCache.mu.Lock()
+		delete(mediaAuthCache.entries, name)
+		mediaAuthCache.mu.Unlock()
 		return nil, err
 	}
+	mediaAuthCache.mu.Lock()
 	mediaAuthCache.entries[name] = &mediaAuthCacheEntry{info: validatedInfo, grants: grants}
+	mediaAuthCache.mu.Unlock()
 	return grants, nil
 }
 

@@ -540,7 +540,7 @@ func runBrowserApplicationArgs(args []string) {
 		defer tracker.end()
 		s.ServeHTTP(w, r)
 	})
-	h := &http.Server{Addr: c.addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}
+	h := &http.Server{Addr: c.addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}
 	h.RegisterOnShutdown(s.events.close)
 	s.start()
 	stopping, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

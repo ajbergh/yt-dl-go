@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -27,6 +28,7 @@ type desktopService struct {
 	connection desktopConnection
 	server     *server
 	http       *http.Server
+	tracker    *requestTracker
 	once       sync.Once
 }
 
@@ -46,14 +48,21 @@ func newDesktopService(c config) (*desktopService, error) {
 		_ = listener.Close()
 		return nil, err
 	}
+	tracker := newRequestTracker()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !tracker.begin() {
+			http.Error(w, "Downloader service is stopping", http.StatusServiceUnavailable)
+			return
+		}
+		defer tracker.end()
 		if c.hosts[r.Host] && c.origins[r.Header.Get("Origin")] {
 			w.Header().Set("Access-Control-Allow-Private-Network", "true")
 		}
 		s.ServeHTTP(w, r)
 	})
-	h := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}
-	service := &desktopService{connection: desktopConnection{Base: "http://" + c.addr, Token: c.token}, server: s, http: h}
+	h := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}
+	h.RegisterOnShutdown(s.events.close)
+	service := &desktopService{connection: desktopConnection{Base: "http://" + c.addr, Token: c.token}, server: s, http: h, tracker: tracker}
 	s.start()
 	go func() { _ = h.Serve(listener) }()
 	return service, nil
@@ -61,8 +70,11 @@ func newDesktopService(c config) (*desktopService, error) {
 
 func (d *desktopService) close() {
 	d.once.Do(func() {
-		// Cancel long-lived event streams before draining the workers/store.
-		_ = d.http.Close()
+		// Stop accepting requests, cancel long-lived event streams and workers,
+		// and drain active handlers before closing storage.
+		if err := shutdownHTTPServer(d.http, d.tracker, d.server.cancelService, 5*time.Second, 3*time.Second); err != nil {
+			log.Printf("desktop HTTP shutdown: %v", err)
+		}
 		d.server.stop()
 	})
 }

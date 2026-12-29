@@ -85,27 +85,72 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		fail(w, 429, "Too many active downloads")
 		return
 	}
+	ticketKey := strings.TrimPrefix(r.URL.Path, "/api/downloads/")
 	s.mu.Lock()
-	t, ok := s.tickets[strings.TrimPrefix(r.URL.Path, "/api/downloads/")]
+	t, ok := s.tickets[ticketKey]
 	if !ok || !time.Now().Before(t.expires) {
 		s.mu.Unlock()
 		fail(w, 404, "Download ticket is invalid or expired")
 		return
 	}
-	j, hydrated, loadErr := s.hydrateTerminalJobLocked(t.jobID)
+	s.mu.Unlock()
+
+	j, hydrated, loadErr := s.hydrateTerminalJob(t.jobID)
 	if loadErr == nil && j == nil {
-		j, hydrated, loadErr = s.hydrateLibraryJobLocked(t.jobID)
-	}
-	if loadErr == nil && j != nil && !j.deleting && terminal(j.Status) {
-		loadErr = s.mergeRetainedLibraryFilesLocked(j)
+		j, hydrated, loadErr = s.hydrateLibraryJob(t.jobID)
 	}
 	if loadErr != nil {
-		s.mu.Unlock()
 		fail(w, http.StatusInternalServerError, "Could not load the saved download")
 		return
 	}
-	if j == nil || (!terminal(j.Status) && t.fileID == "") || j.deleting {
+	evictHydrated := func() {
+		if !hydrated || j == nil {
+			return
+		}
+		s.mu.Lock()
+		if s.jobs[j.ID] == j {
+			s.evictTerminalJobLocked(j)
+		}
 		s.mu.Unlock()
+	}
+	if j == nil {
+		fail(w, 404, "Download ticket is invalid or expired")
+		return
+	}
+	// Pin the job before loading retained Library rows so eviction or deletion
+	// cannot replace it while the unlocked database/filesystem work runs.
+	s.mu.Lock()
+	current, stillValid := s.tickets[ticketKey]
+	if !stillValid || !time.Now().Before(current.expires) || current.jobID != t.jobID ||
+		s.jobs[j.ID] != j || j.removed || j.deleting || (!terminal(j.Status) && t.fileID == "") {
+		s.mu.Unlock()
+		evictHydrated()
+		fail(w, 404, "Download ticket is invalid or expired")
+		return
+	}
+	mergeNeeded := terminal(j.Status)
+	if mergeNeeded {
+		j.activeRequests++
+	}
+	s.mu.Unlock()
+	if mergeNeeded {
+		loadErr = s.mergeRetainedLibraryFiles(j)
+		s.mu.Lock()
+		j.activeRequests--
+		s.mu.Unlock()
+		if loadErr != nil {
+			evictHydrated()
+			fail(w, http.StatusInternalServerError, "Could not load the saved download")
+			return
+		}
+	}
+
+	s.mu.Lock()
+	current, stillValid = s.tickets[ticketKey]
+	if !stillValid || !time.Now().Before(current.expires) || current.jobID != t.jobID ||
+		s.jobs[j.ID] != j || j.removed || j.deleting || (!terminal(j.Status) && t.fileID == "") {
+		s.mu.Unlock()
+		evictHydrated()
 		fail(w, 404, "Download ticket is invalid or expired")
 		return
 	}

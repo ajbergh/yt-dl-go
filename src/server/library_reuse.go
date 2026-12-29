@@ -49,42 +49,55 @@ func (s *jobStore) findPublishedAudio(job *jobState, id string) (mediaFile, bool
 			query += ` AND (li.created_at < ? OR (li.created_at = ? AND li.file_id < ?))`
 			queryArgs = append(queryArgs, cursorCreatedAt, cursorCreatedAt, cursorFileID)
 		}
-		query += ` ORDER BY li.created_at DESC,li.file_id DESC LIMIT 1`
+		query += ` ORDER BY li.created_at DESC,li.file_id DESC LIMIT 32`
 		rows, err := s.db.Query(query, queryArgs...)
 		if err != nil {
 			return mediaFile{}, false
 		}
-		if !rows.Next() {
-			_ = rows.Close()
-			return mediaFile{}, false
+		scanned := 0
+		found := false
+		var result mediaFile
+		for rows.Next() {
+			var data string
+			var path sql.NullString
+			var createdAt int64
+			var fileID string
+			if scanErr := rows.Scan(&data, &path, &createdAt, &fileID); scanErr != nil {
+				_ = rows.Close()
+				return mediaFile{}, false
+			}
+			scanned++
+			haveCursor, cursorCreatedAt, cursorFileID = true, createdAt, fileID
+			var file mediaFile
+			if json.Unmarshal([]byte(data), &file) != nil || !pattern.MatchString(file.Name) || !file.PublishedAvailable {
+				continue
+			}
+			if path.String != "" {
+				file.OutputPath = path.String
+			}
+			if file.OutputPath == "" || file.Size <= 0 {
+				continue
+			}
+			existing, openErr := openLibraryMedia(job, file)
+			if openErr != nil {
+				continue
+			}
+			if existing.Close() != nil {
+				continue
+			}
+			result, found = file, true
+			break
 		}
-		var data string
-		var path sql.NullString
-		var createdAt int64
-		var fileID string
-		scanErr := rows.Scan(&data, &path, &createdAt, &fileID)
+		rowsErr := rows.Err()
 		_ = rows.Close()
-		if scanErr != nil {
+		if rowsErr != nil {
 			return mediaFile{}, false
 		}
-		haveCursor, cursorCreatedAt, cursorFileID = true, createdAt, fileID
-		var file mediaFile
-		if json.Unmarshal([]byte(data), &file) != nil || !pattern.MatchString(file.Name) || !file.PublishedAvailable {
-			continue
+		if found {
+			return result, true
 		}
-		if path.String != "" {
-			file.OutputPath = path.String
+		if scanned < 32 {
+			return mediaFile{}, false
 		}
-		if file.OutputPath == "" || file.Size <= 0 {
-			continue
-		}
-		existing, openErr := openLibraryMedia(job, file)
-		if openErr != nil {
-			continue
-		}
-		if existing.Close() != nil {
-			continue
-		}
-		return file, true
 	}
 }

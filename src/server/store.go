@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -13,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -31,11 +31,21 @@ type jobStore struct {
 	corruptionMu      sync.Mutex
 	corruptionBackup  bool
 	migrationBackup   bool
-	queueItemsCache   map[string]map[string][]byte
-	jobFilesCache     map[string]map[int][]byte
+	queueItemsCache   map[string]map[string]cachedQueueItem
+	jobFilesCache     map[string]map[int]cachedFileGroup
 	jobFailuresCache  map[string]map[int]string
 	libraryItemsCache map[string]map[string][32]byte
 	readOnly          bool
+}
+
+type cachedQueueItem struct {
+	item    queueItem
+	encoded []byte
+}
+
+type cachedFileGroup struct {
+	files   []mediaFile
+	encoded []byte
 }
 
 type CorruptionDiagnostic struct {
@@ -967,7 +977,56 @@ func (s *jobStore) loadQueueItemsQuery(where string, args []any) (map[string][]q
 	return result, nil
 }
 
-func saveChangedQueueItems(tx *sql.Tx, jobID string, items []queueItem, cached map[string][]byte) (map[string][]byte, error) {
+func cloneQueueItemValue(item queueItem) queueItem {
+	item.FileIDs = append([]string(nil), item.FileIDs...)
+	if item.Progress != nil {
+		value := *item.Progress
+		item.Progress = &value
+	}
+	return item
+}
+
+func queueItemsEqual(a, b queueItem) bool {
+	if a.Index != b.Index || a.PlaylistIndex != b.PlaylistIndex || a.VideoID != b.VideoID ||
+		a.Title != b.Title || a.Author != b.Author || a.DurationSeconds != b.DurationSeconds ||
+		a.ThumbnailURL != b.ThumbnailURL || a.Status != b.Status || a.DownloadedBytes != b.DownloadedBytes ||
+		a.TotalBytes != b.TotalBytes || a.SpeedBytesPerSec != b.SpeedBytesPerSec || a.ETASeconds != b.ETASeconds ||
+		a.Error != b.Error || a.FileID != b.FileID || a.RetryRequested != b.RetryRequested ||
+		a.WaitingToConvert != b.WaitingToConvert {
+		return false
+	}
+	if (a.Progress == nil) != (b.Progress == nil) {
+		return false
+	}
+	if a.Progress != nil && *a.Progress != *b.Progress {
+		return false
+	}
+	if len(a.FileIDs) != len(b.FileIDs) {
+		return false
+	}
+	for index := range a.FileIDs {
+		if a.FileIDs[index] != b.FileIDs[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func mediaFileGroupsEqual(a, b []mediaFile) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for index := range a {
+		if !reflect.DeepEqual(a[index], b[index]) {
+			return false
+		}
+	}
+	return true
+}
+
+// saveChangedQueueItems only marshals items that differ from the cached value
+// snapshot, avoiding O(N) JSON encoding of every queue item on every save.
+func saveChangedQueueItems(tx *sql.Tx, jobID string, items []queueItem, cached map[string]cachedQueueItem) (map[string]cachedQueueItem, error) {
 	existing := make(map[string]struct{}, len(cached))
 	for key := range cached {
 		existing[key] = struct{}{}
@@ -993,18 +1052,19 @@ func saveChangedQueueItems(tx *sql.Tx, jobID string, items []queueItem, cached m
 			return nil, err
 		}
 	}
-	updated := make(map[string][]byte, len(items))
+	updated := make(map[string]cachedQueueItem, len(items))
 	for position, item := range items {
 		key := queueItemKey(item)
+		delete(existing, key)
+		if previous, ok := cached[key]; ok && queueItemsEqual(previous.item, item) {
+			updated[key] = previous
+			continue
+		}
 		encoded, err := json.Marshal(item)
 		if err != nil {
 			return nil, err
 		}
-		updated[key] = encoded
-		delete(existing, key)
-		if previous, ok := cached[key]; ok && bytes.Equal(previous, encoded) {
-			continue
-		}
+		updated[key] = cachedQueueItem{item: cloneQueueItemValue(item), encoded: encoded}
 		if err := upsertQueueItem(tx, jobID, key, position+1, item); err != nil {
 			return nil, err
 		}
@@ -1442,7 +1502,10 @@ func groupedJobFiles(j *jobState) map[int][]mediaFile {
 			groups[index] = []mediaFile{file}
 		}
 	}
-	if len(groups) == 0 {
+	// Only legacy/hydrated jobs without index maps reconstruct groups from the
+	// flat Files slice. An initialized empty map means every group was removed
+	// and must not be repopulated from stale Files entries.
+	if j.fileItems == nil && j.fileGroups == nil {
 		for index, file := range j.Files {
 			itemIndex := file.SourceItemIndex
 			if itemIndex < 1 {
@@ -1466,10 +1529,10 @@ func (s *jobStore) saveJobWithLibrary(j *jobState, preserveLibrary bool) error {
 	s.queueItemsCacheMu.Lock()
 	defer s.queueItemsCacheMu.Unlock()
 	if s.queueItemsCache == nil {
-		s.queueItemsCache = make(map[string]map[string][]byte)
+		s.queueItemsCache = make(map[string]map[string]cachedQueueItem)
 	}
 	if s.jobFilesCache == nil {
-		s.jobFilesCache = make(map[string]map[int][]byte)
+		s.jobFilesCache = make(map[string]map[int]cachedFileGroup)
 	}
 	if s.jobFailuresCache == nil {
 		s.jobFailuresCache = make(map[string]map[int]string)
@@ -1501,7 +1564,7 @@ func (s *jobStore) saveJobWithLibrary(j *jobState, preserveLibrary bool) error {
 		}
 		legacyQueueItems = string(encoded)
 	}
-	var updatedQueueCache map[string][]byte
+	var updatedQueueCache map[string]cachedQueueItem
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -1558,7 +1621,7 @@ func (s *jobStore) saveJobWithLibrary(j *jobState, preserveLibrary bool) error {
 			return err
 		}
 	}
-	updatedFileCache := make(map[int][]byte, len(groups))
+	updatedFileCache := make(map[int]cachedFileGroup, len(groups))
 	libraryCreatedAt := time.Now().UnixNano()
 	if !j.done.IsZero() {
 		libraryCreatedAt = j.done.UnixNano()
@@ -1574,14 +1637,15 @@ func (s *jobStore) saveJobWithLibrary(j *jobState, preserveLibrary bool) error {
 			continue
 		}
 		delete(existingFileIndexes, itemIndex)
+		if previous, exists := fileCache[itemIndex]; exists && mediaFileGroupsEqual(previous.files, group) {
+			updatedFileCache[itemIndex] = previous
+			continue
+		}
 		rowSignature, err := json.Marshal(group)
 		if err != nil {
 			return err
 		}
-		updatedFileCache[itemIndex] = rowSignature
-		if previous, exists := fileCache[itemIndex]; exists && bytes.Equal(previous, rowSignature) {
-			continue
-		}
+		updatedFileCache[itemIndex] = cachedFileGroup{files: cloneMediaFiles(group), encoded: rowSignature}
 		file := group[0]
 		managedAvailable, publishedAvailable, thumbnailLocalAvailable := 0, 0, 0
 		if file.ManagedAvailable {
