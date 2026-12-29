@@ -178,6 +178,7 @@ type server struct {
 	jobs                map[string]*jobState
 	order               []string
 	tickets             map[string]ticket
+	deletingPaths       map[string]struct{}
 	slots               chan struct{}
 	scheduleChanged     chan struct{}
 	activeDownloads     int
@@ -388,10 +389,11 @@ func (s *server) queueSnapshotLocked(stored []*storedJob, epoch uint64) ([]Job, 
 		}
 	}
 	sort.SliceStable(jobs, func(i, j int) bool {
-		if jobs[i].CreatedAt == jobs[j].CreatedAt {
+		leftCreated, rightCreated := normalizeLibraryTimestamp(jobs[i].CreatedAt), normalizeLibraryTimestamp(jobs[j].CreatedAt)
+		if leftCreated == rightCreated {
 			return jobs[i].ID > jobs[j].ID
 		}
-		return jobs[i].CreatedAt > jobs[j].CreatedAt
+		return leftCreated > rightCreated
 	})
 	return jobs, true
 }
@@ -479,25 +481,98 @@ func (s *server) hydrateTerminalJobLocked(jobID string) (*jobState, bool, error)
 	return job, true, nil
 }
 
-func (s *server) hydrateLibraryJobLocked(jobID string) (*jobState, bool, error) {
-	if job := s.jobs[jobID]; job != nil {
-		return job, false, nil
+// hydrateTerminalJob loads a terminal job's durable record without holding
+// s.mu, then installs it only if no concurrent deletion or hydration replaced
+// it. Callers must not hold s.mu.
+func (s *server) hydrateTerminalJob(jobID string) (*jobState, bool, error) {
+	return s.hydrateJobUnlocked(jobID, false)
+}
+
+func (s *server) hydrateLibraryJob(jobID string) (*jobState, bool, error) {
+	return s.hydrateJobUnlocked(jobID, true)
+}
+
+func (s *server) hydrateJobUnlocked(jobID string, library bool) (*jobState, bool, error) {
+	for {
+		s.mu.Lock()
+		if job := s.jobs[jobID]; job != nil {
+			s.mu.Unlock()
+			return job, false, nil
+		}
+		if s.store == nil {
+			s.mu.Unlock()
+			return nil, false, nil
+		}
+		epoch := s.queueEpoch
+		s.mu.Unlock()
+
+		var loaded *storedJob
+		var err error
+		if library {
+			loaded, err = s.store.loadLibraryJob(s.cfg.root, jobID)
+		} else {
+			loaded, err = s.store.loadJob(s.cfg.root, jobID)
+		}
+		if err != nil || loaded == nil {
+			return nil, false, err
+		}
+		if !library && !terminal(loaded.job.Status) {
+			return nil, false, nil
+		}
+		job := &jobState{
+			Job: loaded.job, dir: loaded.dir, done: loaded.done,
+			fileItems: fileIndexes(loaded.items), fileGroups: fileGroupIndexes(loaded.items),
+			cancelRequested: loaded.cancelled, libraryOnly: library,
+		}
+		s.mu.Lock()
+		if existing := s.jobs[jobID]; existing != nil {
+			s.mu.Unlock()
+			return existing, false, nil
+		}
+		if s.queueEpoch != epoch {
+			s.mu.Unlock()
+			continue
+		}
+		s.jobs[job.ID] = job
+		s.order = append(s.order, job.ID)
+		s.mu.Unlock()
+		return job, true, nil
 	}
-	if s.store == nil {
-		return nil, false, nil
+}
+
+// deletingPathKey normalizes published paths for case-insensitive exclusion of
+// files that are currently being unlinked.
+func deletingPathKey(path string) string {
+	if path == "" {
+		return ""
 	}
-	loaded, err := s.store.loadLibraryJob(s.cfg.root, jobID)
-	if err != nil || loaded == nil {
-		return nil, false, err
+	return strings.ToLower(strings.ReplaceAll(filepath.Clean(path), `\`, "/"))
+}
+
+func (s *server) markDeletingPathsLocked(paths ...string) {
+	if s.deletingPaths == nil {
+		s.deletingPaths = make(map[string]struct{})
 	}
-	job := &jobState{
-		Job: loaded.job, dir: loaded.dir, done: loaded.done,
-		fileItems: fileIndexes(loaded.items), fileGroups: fileGroupIndexes(loaded.items),
-		libraryOnly: true,
+	for _, path := range paths {
+		if key := deletingPathKey(path); key != "" {
+			s.deletingPaths[key] = struct{}{}
+		}
 	}
-	s.jobs[job.ID] = job
-	s.order = append(s.order, job.ID)
-	return job, true, nil
+}
+
+func (s *server) clearDeletingPathsLocked(paths ...string) {
+	for _, path := range paths {
+		delete(s.deletingPaths, deletingPathKey(path))
+	}
+}
+
+func (s *server) pathPendingDeletionLocked(path string) bool {
+	key := deletingPathKey(path)
+	if key == "" || len(s.deletingPaths) == 0 {
+		return false
+	}
+	_, pending := s.deletingPaths[key]
+	return pending
 }
 
 // evictTerminalJobLocked drops a finished job's working state without sending
@@ -570,17 +645,22 @@ func (s *server) persistJobLocked(j *jobState) error {
 		if err := s.persistJobSnapshotLocked(j, "save job"); err != nil {
 			if j.persistenceRevision == revision {
 				j.persistenceFailed = true
-				j.Status = "failed"
-				if len(j.Files) > 0 {
-					j.Status = "partial"
+				// Terminal jobs must not be rewritten as failed downloads when a
+				// later metadata or removal recovery write fails; the desired
+				// state remains whatever produced the terminal status.
+				if !terminal(j.Status) {
+					j.Status = "failed"
+					if len(j.Files) > 0 {
+						j.Status = "partial"
+					}
+					j.Error = "Could not save job state; download stopped"
+					j.done = time.Now()
+					if j.cancel != nil {
+						j.cancel()
+					}
+					s.refreshAllQueueItemsLocked(j)
+					s.publishJobEventLocked("job-status", j)
 				}
-				j.Error = "Could not save job state; download stopped"
-				j.done = time.Now()
-				if j.cancel != nil {
-					j.cancel()
-				}
-				s.refreshAllQueueItemsLocked(j)
-				s.publishJobEventLocked("job-status", j)
 			}
 			return err
 		}
@@ -733,11 +813,17 @@ func canonicalURL(raw string) (string, string, error) {
 // the random ticket itself authorizes a download.
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/api/events" {
+		controller := http.NewResponseController(w)
 		writeTimeout := 30 * time.Second
+		readTimeout := 15 * time.Second
 		if r.URL.Path == "/api/library/export" || r.URL.Path == "/api/library/import" {
 			writeTimeout = 5 * time.Minute
+			readTimeout = 5 * time.Minute
 		}
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(writeTimeout))
+		_ = controller.SetWriteDeadline(time.Now().Add(writeTimeout))
+		// Server ReadTimeout stays disabled so a large import body is not cut
+		// off after the short JSON-route budget; apply per-route read deadlines.
+		_ = controller.SetReadDeadline(time.Now().Add(readTimeout))
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -805,20 +891,53 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/jobs/") && r.URL.Path != "/api/jobs/bulk" {
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/jobs/"), "/")
 		if len(parts) > 0 && parts[0] != "" {
-			s.mu.Lock()
-			job, _, err := s.hydrateTerminalJobLocked(parts[0])
+			// Hydrate persisted history and load retained Library rows without
+			// holding s.mu so SQLite and filesystem validation cannot stall
+			// workers or other API handlers.
+			job, hydrated, err := s.hydrateTerminalJob(parts[0])
 			if err == nil && job == nil && libraryJobRoute(parts, r.Method) {
-				job, _, err = s.hydrateLibraryJobLocked(parts[0])
+				job, hydrated, err = s.hydrateLibraryJob(parts[0])
 			}
-			if job != nil && err == nil && terminal(job.Status) && !job.deleting && libraryJobRoute(parts, r.Method) {
-				err = s.mergeRetainedLibraryFilesLocked(job)
+			evictHydrated := func() {
+				if !hydrated || job == nil {
+					return
+				}
+				s.mu.Lock()
+				if s.jobs[job.ID] == job {
+					s.evictTerminalJobLocked(job)
+				}
+				s.mu.Unlock()
 			}
-			deleting := job != nil && job.deleting
-			if job != nil && err == nil && !deleting {
-				job.activeRequests++
+			pinned := false
+			if err == nil && job != nil && terminal(job.Status) && libraryJobRoute(parts, r.Method) {
+				s.mu.Lock()
+				if s.jobs[job.ID] == job && !job.removed && !job.deleting {
+					job.activeRequests++
+					pinned = true
+				}
+				s.mu.Unlock()
+				if pinned {
+					err = s.mergeRetainedLibraryFiles(job)
+					s.mu.Lock()
+					job.activeRequests--
+					pinned = false
+					s.mu.Unlock()
+				}
+			}
+			s.mu.Lock()
+			if err == nil && job != nil && (s.jobs[job.ID] != job || job.removed) {
+				err = errors.New("job changed while loading")
+			}
+			var deleting bool
+			if err == nil && job != nil {
+				deleting = job.deleting
+				if !deleting {
+					job.activeRequests++
+				}
 			}
 			s.mu.Unlock()
 			if err != nil {
+				evictHydrated()
 				fail(w, http.StatusInternalServerError, "Could not load the saved job")
 				return
 			}
@@ -827,6 +946,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if deleting {
+				evictHydrated()
 				fail(w, http.StatusConflict, "This job is being removed or updated")
 				return
 			}
@@ -1125,36 +1245,73 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// Preflight every path before unlinking anything. Reused audio can be
 		// owned by multiple jobs, including one still publishing its state.
+		// Ownership SQL runs without s.mu held.
+		preflightPaths := []string{}
 		for _, file := range j.Files {
-			var paths []string
-			if file.PublishedAvailable {
-				paths = append(paths, file.OutputPath)
+			if file.PublishedAvailable && file.OutputPath != "" {
+				preflightPaths = append(preflightPaths, file.OutputPath)
 			}
-			if file.Subtitle != nil && file.Subtitle.PublishedAvailable {
-				paths = append(paths, file.Subtitle.OutputPath)
-			}
-			for _, path := range paths {
-				shared, err := s.libraryPathSharedLocked(j.ID, "", path)
-				if err != nil {
-					fail(w, 500, "Could not verify library file ownership")
-					return
-				}
-				if shared {
-					fail(w, 409, "Another Library item refers to the same output path. Forget the other Library entry before deleting this download.")
-					return
-				}
+			if file.Subtitle != nil && file.Subtitle.PublishedAvailable && file.Subtitle.OutputPath != "" {
+				preflightPaths = append(preflightPaths, file.Subtitle.OutputPath)
 			}
 		}
-		plans, err := planOutputCopyRemoval(j)
-		if err != nil {
-			fail(w, 500, "Could not delete the library files")
-			return
-		}
+		owners := s.libraryPathSnapshotLocked()
 		j.deleting = true
 		j.jobRemovalPending = true
 		s.mu.Unlock()
+		sharedPath := false
+		var ownershipErr error
+		for _, path := range preflightPaths {
+			if pathOwnedByOther(owners, j.ID, "", path) {
+				sharedPath = true
+				break
+			}
+			shared, dbErr := s.store.libraryPathSharedDB(j.ID, "", path)
+			if dbErr != nil {
+				ownershipErr = dbErr
+				break
+			}
+			if shared {
+				sharedPath = true
+				break
+			}
+		}
+		s.mu.Lock()
+		if s.jobs[j.ID] != j || j.removed {
+			j.deleting, j.jobRemovalPending = false, false
+			fail(w, 500, "Could not verify library file ownership")
+			return
+		}
+		if ownershipErr != nil {
+			j.deleting, j.jobRemovalPending = false, false
+			fail(w, 500, "Could not verify library file ownership")
+			return
+		}
+		if sharedPath {
+			j.deleting, j.jobRemovalPending = false, false
+			fail(w, 409, "Another Library item refers to the same output path. Forget the other Library entry before deleting this download.")
+			return
+		}
+		plans, err := planOutputCopyRemoval(j)
+		if err != nil {
+			j.deleting, j.jobRemovalPending = false, false
+			fail(w, 500, "Could not delete the library files")
+			return
+		}
+		deletingPaths := make([]string, 0, len(plans)*2)
+		for _, plan := range plans {
+			if plan.removeMedia {
+				deletingPaths = append(deletingPaths, plan.mediaPath)
+			}
+			if plan.removeSubtitle {
+				deletingPaths = append(deletingPaths, plan.subtitlePath)
+			}
+		}
+		s.markDeletingPathsLocked(deletingPaths...)
+		s.mu.Unlock()
 		applied, removeErr := s.performOutputCopyRemoval(plans)
 		s.mu.Lock()
+		s.clearDeletingPathsLocked(deletingPaths...)
 		if s.jobs[j.ID] != j || j.removed {
 			// Unreachable while removal flags are held, but keep any partial
 			// removals and clear exclusivity flags defensively.
@@ -1257,21 +1414,27 @@ func (s *server) handleLibraryItemDelete(w http.ResponseWriter, jobID, fileID st
 		fail(w, http.StatusNotFound, "Library item not found")
 		return
 	}
-	exists, err := s.store.hasLibraryItem(jobID, fileID)
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "Could not verify the Library item")
-		return
-	}
-	if !exists {
-		fail(w, http.StatusNotFound, "Library item not found")
-		return
-	}
 	j.deleting = true
 	file := j.Files[fileIndex]
 	managedPlan := planManagedCopyRemoval(j, file)
 	s.mu.Unlock()
-	managedOutcome, removeErr := s.performManagedCopyRemoval(managedPlan)
+	exists, existsErr := s.store.hasLibraryItem(jobID, fileID)
+	var managedOutcome managedCopyRemovalOutcome
+	var removeErr error
+	if existsErr == nil && exists {
+		managedOutcome, removeErr = s.performManagedCopyRemoval(managedPlan)
+	}
 	s.mu.Lock()
+	if existsErr != nil {
+		j.deleting = false
+		fail(w, http.StatusInternalServerError, "Could not verify the Library item")
+		return
+	}
+	if !exists {
+		j.deleting = false
+		fail(w, http.StatusNotFound, "Library item not found")
+		return
+	}
 	liveJob := s.jobs[j.ID]
 	if liveJob != j {
 		// The job was replaced or removed while I/O ran. Never mutate a stale
@@ -1816,7 +1979,7 @@ func (s *server) enqueueJobWithFallback(w http.ResponseWriter, u, kind, quality,
 		ID: randomID(16), URL: u, Kind: kind, Quality: quality, VideoStrategy: videoStrategy, Allow360pFallback: mediaType == "video" && allow360pFallback, MediaType: mediaType, AudioFormat: audioFormat, AudioBitrate: audioBitrate,
 		SubtitleLanguage: subtitleLanguage, SubtitleFormat: subtitleFormat,
 		Status: map[bool]string{true: "paused", false: "queued"}[startPaused], Title: "YouTube " + kind, Files: []mediaFile{}, Items: items, Failures: []itemFailure{},
-		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), DownloadLocation: outputSettings.DownloadLocation,
+		CreatedAt: time.Now().UTC().Format(libraryTimestampLayout), DownloadLocation: outputSettings.DownloadLocation,
 		NamingPattern: outputSettings.NamingPattern, SubfolderSorting: outputSettings.SubfolderSorting,
 		OutputFileMode: outputSettings.OutputFileMode, OutputFolderMode: outputSettings.OutputFolderMode,
 		Category: category, StorageMode: "published-only",
@@ -1970,21 +2133,30 @@ func (s *server) issueTicket(w http.ResponseWriter, j *jobState, fileID string, 
 
 // Library metadata can outlive an interrupted history file group. Include it in
 // explicit Vault operations without marking that missing item downloaded again.
-func (s *server) mergeRetainedLibraryFilesLocked(job *jobState) error {
+// The durable read and filesystem revalidation run without s.mu; only merging
+// the validated rows into the resident job holds the lock.
+func (s *server) mergeRetainedLibraryFiles(job *jobState) error {
+	if job == nil || s.store == nil {
+		return nil
+	}
 	jobs, err := s.store.loadLibraryJobsForIDs([]string{job.ID})
 	if err != nil {
 		return err
 	}
 	revalidateLibraryAvailability(jobs)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.jobs[job.ID] != job || job.removed {
+		return errors.New("job changed while loading Library files")
+	}
+	s.mergeRetainedLibraryFilesDataLocked(job, jobs)
+	return nil
+}
+
+func (s *server) mergeRetainedLibraryFilesDataLocked(job *jobState, jobs []Job) {
 	known := make(map[string]bool, len(job.Files))
 	for _, file := range job.Files {
 		known[file.ID] = true
-	}
-	if job.fileItems == nil {
-		job.fileItems = map[int]mediaFile{}
-	}
-	if job.fileGroups == nil {
-		job.fileGroups = map[int][]mediaFile{}
 	}
 	for _, source := range jobs {
 		for _, file := range source.Files {
@@ -1998,6 +2170,12 @@ func (s *server) mergeRetainedLibraryFilesLocked(job *jobState) error {
 				}
 				continue
 			}
+			if job.fileItems == nil {
+				job.fileItems = map[int]mediaFile{}
+			}
+			if job.fileGroups == nil {
+				job.fileGroups = map[int][]mediaFile{}
+			}
 			index := max(1, file.SourceItemIndex)
 			group := append(itemFiles(job, index), file)
 			job.fileGroups[index] = group
@@ -2006,5 +2184,4 @@ func (s *server) mergeRetainedLibraryFilesLocked(job *jobState) error {
 			known[file.ID] = true
 		}
 	}
-	return nil
 }

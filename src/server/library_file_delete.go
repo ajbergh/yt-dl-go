@@ -10,16 +10,18 @@ import (
 	"strings"
 )
 
-// libraryPathSharedLocked checks both durable owners and active jobs whose
-// finalized files may still be waiting for persistence. An empty fileID excludes
-// the entire target job; otherwise only the selected item is excluded.
-func (s *server) libraryPathSharedLocked(jobID, fileID, path string) (bool, error) {
-	key := strings.ReplaceAll(filepath.Clean(path), `\`, "/")
+// libraryPathOwner is an in-memory snapshot of a finalized file path used to
+// check shared ownership without holding s.mu during SQLite I/O.
+type libraryPathOwner struct {
+	jobID  string
+	fileID string
+	path   string
+}
+
+func (s *server) libraryPathSnapshotLocked() []libraryPathOwner {
+	owners := make([]libraryPathOwner, 0, len(s.jobs)*2)
 	for _, job := range s.jobs {
 		for _, file := range job.Files {
-			if job.ID == jobID && (fileID == "" || file.ID == fileID) {
-				continue
-			}
 			paths := []string{file.OutputPath}
 			if file.Subtitle != nil {
 				captionPath := file.Subtitle.OutputPath
@@ -29,14 +31,37 @@ func (s *server) libraryPathSharedLocked(jobID, fileID, path string) (bool, erro
 				paths = append(paths, captionPath)
 			}
 			for _, candidate := range paths {
-				if candidate != "" && strings.EqualFold(strings.ReplaceAll(filepath.Clean(candidate), `\`, "/"), key) {
-					return true, nil
+				if key := deletingPathKey(candidate); key != "" {
+					owners = append(owners, libraryPathOwner{jobID: job.ID, fileID: file.ID, path: key})
 				}
 			}
 		}
 	}
+	return owners
+}
+
+func pathOwnedByOther(owners []libraryPathOwner, jobID, fileID, path string) bool {
+	key := deletingPathKey(path)
+	if key == "" {
+		return false
+	}
+	for _, owner := range owners {
+		if owner.jobID == jobID && (fileID == "" || owner.fileID == fileID) {
+			continue
+		}
+		if owner.path == key {
+			return true
+		}
+	}
+	return false
+}
+
+// libraryPathSharedDB checks durable owners for a path; it must be called
+// without s.mu held so SQLite I/O cannot block the scheduler.
+func (s *jobStore) libraryPathSharedDB(jobID, fileID, path string) (bool, error) {
+	key := strings.ReplaceAll(filepath.Clean(path), `\`, "/")
 	var shared bool
-	err := s.store.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM library_items li
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM library_items li
 		LEFT JOIN library_sources j ON j.source_job_id=li.source_job_id
 		WHERE (li.source_job_id<>? OR (?<>'' AND li.file_id<>?)) AND (
 			replace(li.output_path,char(92),'/')=? COLLATE NOCASE OR
@@ -239,37 +264,81 @@ func (s *server) handleSingleLibraryFileDelete(w http.ResponseWriter, jobID, fil
 		fail(w, http.StatusNotFound, "Library item not found")
 		return
 	}
-	exists, err := s.store.hasLibraryItem(jobID, fileID)
-	if err != nil {
+	file := j.Files[fileIndex]
+	// Mark the job busy before releasing s.mu so concurrent reuse, retry, or
+	// deletion cannot race the ownership preflight and filesystem I/O.
+	j.deleting = true
+	paths := []string{}
+	if file.OutputPath != "" {
+		paths = append(paths, file.OutputPath)
+	}
+	if file.Subtitle != nil && file.Subtitle.PublishedAvailable && file.Subtitle.OutputPath != "" {
+		paths = append(paths, file.Subtitle.OutputPath)
+	}
+	owners := s.libraryPathSnapshotLocked()
+	s.mu.Unlock()
+
+	exists, existsErr := s.store.hasLibraryItem(jobID, fileID)
+	var sharedErr error
+	shared := false
+	if existsErr == nil && exists {
+		for _, path := range paths {
+			if pathOwnedByOther(owners, jobID, fileID, path) {
+				shared = true
+				break
+			}
+			var isShared bool
+			isShared, sharedErr = s.store.libraryPathSharedDB(jobID, fileID, path)
+			if sharedErr != nil {
+				break
+			}
+			if isShared {
+				shared = true
+				break
+			}
+		}
+	}
+
+	s.mu.Lock()
+	if s.jobs[j.ID] != j || j.removed {
+		j.deleting = false
+		log.Printf("delete selected library file job=%s file=%s: job changed during ownership preflight", jobID, fileID)
+		fail(w, http.StatusInternalServerError, "Could not verify the Library item")
+		return
+	}
+	if existsErr != nil {
+		j.deleting = false
 		fail(w, http.StatusInternalServerError, "Could not check the Library item")
 		return
 	}
 	if !exists {
+		j.deleting = false
 		fail(w, http.StatusNotFound, "Library item not found")
 		return
 	}
-	file := j.Files[fileIndex]
-	// A second indexed item must never lose its file through an alias to the
-	// same destination, including case-only path differences on Windows.
-	paths := []string{file.OutputPath}
-	if file.Subtitle != nil && file.Subtitle.PublishedAvailable {
-		paths = append(paths, file.Subtitle.OutputPath)
+	if sharedErr != nil {
+		j.deleting = false
+		fail(w, http.StatusInternalServerError, "Could not verify library file ownership")
+		return
 	}
-	for _, path := range paths {
-		if path == "" {
-			continue
-		}
-		shared, err := s.libraryPathSharedLocked(jobID, fileID, path)
-		if err != nil {
-			fail(w, http.StatusInternalServerError, "Could not verify library file ownership")
-			return
-		}
-		if shared {
-			fail(w, http.StatusConflict, "Another Library item refers to the same output path")
-			return
+	if shared {
+		j.deleting = false
+		fail(w, http.StatusConflict, "Another Library item refers to the same output path")
+		return
+	}
+	fileIndex = -1
+	for i := range j.Files {
+		if j.Files[i].ID == fileID {
+			fileIndex = i
+			break
 		}
 	}
-	j.deleting = true
+	if fileIndex < 0 {
+		j.deleting = false
+		fail(w, http.StatusNotFound, "Library item not found")
+		return
+	}
+	file = j.Files[fileIndex]
 	// Partial filesystem failures are persisted in the job record so a restart
 	// can reconcile the remaining file safely. Never delete another item.
 	recoverItem := func() {
@@ -287,6 +356,8 @@ func (s *server) handleSingleLibraryFileDelete(w http.ResponseWriter, jobID, fil
 		return
 	}
 	managedPlan := planManagedCopyRemoval(j, file)
+	deletingPaths := paths
+	s.markDeletingPathsLocked(deletingPaths...)
 	s.mu.Unlock()
 	publishedOutcome, publishedErr := s.performSinglePublishedFileRemoval(publishedPlan)
 	var managedOutcome managedCopyRemovalOutcome
@@ -295,6 +366,7 @@ func (s *server) handleSingleLibraryFileDelete(w http.ResponseWriter, jobID, fil
 		managedOutcome, managedErr = s.performManagedCopyRemoval(managedPlan)
 	}
 	s.mu.Lock()
+	s.clearDeletingPathsLocked(deletingPaths...)
 	liveJob := s.jobs[j.ID]
 	if liveJob != j {
 		// The job was replaced or removed while I/O ran. Never mutate a stale

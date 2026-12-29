@@ -862,8 +862,16 @@ func (s *server) run(ctx context.Context, j *jobState, requested []queueItem) {
 		s.mu.Unlock()
 	}
 	s.setQueueItems(j, work, retryTargets)
+	// Validate recorded completed files outside s.mu; disk checks on large
+	// playlists must not stall the scheduler or API handlers.
 	s.mu.Lock()
+	groupSnapshot := map[int][]mediaFile{}
 	for index, files := range groupedJobFiles(j) {
+		groupSnapshot[index] = cloneMediaFiles(files)
+	}
+	s.mu.Unlock()
+	invalidGroups := make(map[int]struct{})
+	for index, files := range groupSnapshot {
 		valid := len(files) > 0
 		for _, file := range files {
 			if !s.validCompletedFile(j, file) {
@@ -872,6 +880,23 @@ func (s *server) run(ctx context.Context, j *jobState, requested []queueItem) {
 			}
 		}
 		if !valid {
+			invalidGroups[index] = struct{}{}
+		}
+	}
+	s.mu.Lock()
+	for index := range invalidGroups {
+		current, snap := itemFiles(j, index), groupSnapshot[index]
+		if len(current) != len(snap) {
+			continue // Group changed concurrently; leave it to processItem.
+		}
+		same := true
+		for i := range current {
+			if current[i].ID != snap[i].ID || current[i].Size != snap[i].Size {
+				same = false
+				break
+			}
+		}
+		if same {
 			delete(j.fileItems, index)
 			delete(j.fileGroups, index)
 		}
@@ -1185,11 +1210,10 @@ func (s *server) refreshAllQueueItemsLocked(j *jobState) {
 
 func (s *server) refreshQueueItemLocked(j *jobState, index int) {
 	message, failed := "", false
-	for _, failure := range j.Failures {
-		if failure.Index == index {
-			message, failed = failure.Error, true
-			break
-		}
+	// Failures are kept ordered by item index, so progress ticks resolve the
+	// matching failure with a binary search instead of scanning the full list.
+	if position := sort.Search(len(j.Failures), func(i int) bool { return j.Failures[i].Index >= index }); position < len(j.Failures) && j.Failures[position].Index == index {
+		message, failed = j.Failures[position].Error, true
 	}
 	s.refreshQueueItemWithFailureLocked(j, index, message, failed)
 }
@@ -1358,7 +1382,9 @@ func (s *server) updateProgress(j *jobState, index int, downloaded, total int64)
 
 func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.PlaylistEntry, current, outputIndex int) error {
 	s.mu.Lock()
-	if completed := itemFiles(j, current); len(completed) > 0 {
+	completed := cloneMediaFiles(itemFiles(j, current))
+	s.mu.Unlock()
+	if len(completed) > 0 {
 		valid := true
 		for _, file := range completed {
 			if !s.validCompletedFile(j, file) {
@@ -1367,6 +1393,7 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 			}
 		}
 		if valid {
+			s.mu.Lock()
 			if progress := j.itemProgress[current]; progress != nil {
 				var size int64
 				for _, file := range completed {
@@ -1378,12 +1405,26 @@ func (s *server) processItem(ctx context.Context, j *jobState, entry *youtube.Pl
 			s.mu.Unlock()
 			return nil
 		}
-		delete(j.fileItems, current)
-		delete(j.fileGroups, current)
-		s.rebuildFilesLocked(j)
-		s.persistJobLocked(j)
+		s.mu.Lock()
+		// Only remove the group if it was not replaced while validating.
+		currentFiles := itemFiles(j, current)
+		unchanged := len(currentFiles) == len(completed)
+		if unchanged {
+			for i := range currentFiles {
+				if currentFiles[i].ID != completed[i].ID || currentFiles[i].Size != completed[i].Size {
+					unchanged = false
+					break
+				}
+			}
+		}
+		if unchanged {
+			delete(j.fileItems, current)
+			delete(j.fileGroups, current)
+			s.rebuildFilesLocked(j)
+			s.persistJobLocked(j)
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	if entry == nil || !videoID.MatchString(entry.ID) {
 		return errMetadata
 	}
@@ -1624,21 +1665,39 @@ func (s *server) reuseLibraryAudio(ctx context.Context, j *jobState, existing me
 		file.Category = j.Category
 	}
 	s.captureThumbnail(ctx, j, &file)
-	s.mu.Lock()
-	// Deletion may have completed while artwork was being fetched. Revalidate
-	// under the same lock as deletion's ownership preflight before recording
-	// the new reference, or fall back to acquiring our own audio source.
-	verified, err := openLibraryMedia(j, file)
-	if err != nil {
-		s.mu.Unlock()
+	cleanupThumbnail := func() {
 		if file.ThumbnailLocalAvailable {
 			if path, pathErr := thumbnailPath(j, file); pathErr == nil {
 				_ = os.Remove(path)
 			}
 		}
+	}
+	// Validate the published file outside s.mu, then re-check under the lock
+	// that no concurrent deletion claimed the path before recording the new
+	// reference.
+	verified, err := openLibraryMedia(j, file)
+	if err != nil {
+		cleanupThumbnail()
 		return false
 	}
 	_ = verified.Close()
+	s.mu.Lock()
+	if j.removed || j.deleting || s.jobs[j.ID] != j {
+		s.mu.Unlock()
+		cleanupThumbnail()
+		return false
+	}
+	paths := []string{file.OutputPath}
+	if file.OutputPath == "" && file.OutputRelativePath != "" {
+		paths = append(paths, filepath.Join(j.DownloadLocation, filepath.FromSlash(file.OutputRelativePath)))
+	}
+	for _, path := range paths {
+		if s.pathPendingDeletionLocked(path) {
+			s.mu.Unlock()
+			cleanupThumbnail()
+			return false
+		}
+	}
 	setItemFiles(j, current, []mediaFile{file})
 	s.rebuildFilesLocked(j)
 	s.refreshQueueItemLocked(j, current)
@@ -4188,23 +4247,21 @@ func (s *server) prune(now time.Time) {
 	s.mu.Unlock()
 
 	for _, id := range ids {
-		s.mu.Lock()
-		if s.jobs[id] != nil {
-			s.mu.Unlock()
-			continue
+		if s.ctx.Err() != nil {
+			return
 		}
-		j, hydrated, err := s.hydrateTerminalJobLocked(id)
+		// Hydrate without holding s.mu so SQLite does not block workers.
+		j, hydrated, err := s.hydrateTerminalJob(id)
 		if err != nil {
-			s.mu.Unlock()
 			log.Printf("retention failure operation=load job job=%s: %v", id, err)
 			continue
 		}
+		// A resident job (hydrated=false) is left to its own lifecycle.
 		if j == nil || !hydrated {
-			s.mu.Unlock()
 			continue
 		}
-		age, eligible := s.retentionAge(j)
-		if !eligible || j.done.IsZero() || now.Sub(j.done) < age || j.readers > 0 || j.deleting {
+		s.mu.Lock()
+		if s.jobs[id] != j || j.removed || j.readers > 0 || j.deleting {
 			s.evictTerminalJobLocked(j)
 			s.mu.Unlock()
 			continue
@@ -4221,17 +4278,32 @@ func (s *server) prune(now time.Time) {
 			s.mu.Unlock()
 			continue
 		}
+		// Snapshot retention inputs and mark the job busy before releasing the
+		// lock for filesystem validation and removal.
+		probe := cloneJobStateForPersistence(j)
+		done := j.done
+		j.deleting = true
+		s.mu.Unlock()
+		age, eligible := s.retentionAge(probe)
+		if !eligible || done.IsZero() || now.Sub(done) < age {
+			s.mu.Lock()
+			if s.jobs[id] == j {
+				j.deleting = false
+				s.evictTerminalJobLocked(j)
+			}
+			s.mu.Unlock()
+			continue
+		}
 		// Retention expires app-managed history and private media only.
 		// Published output belongs to the user and must survive pruning.
-		// Mark the hydrated job busy before releasing s.mu for filesystem I/O.
-		j.deleting = true
 		dir := j.dir
-		s.mu.Unlock()
 		fsErr := s.removeAll(dir)
 		s.mu.Lock()
 		if s.jobs[id] != j || j.removed {
 			j.deleting = false
-			s.evictTerminalJobLocked(j)
+			if s.jobs[id] == j {
+				s.evictTerminalJobLocked(j)
+			}
 			s.mu.Unlock()
 			log.Printf("retention failure operation=remove managed copies job=%s: job changed during removal", id)
 			continue
@@ -4244,20 +4316,15 @@ func (s *server) prune(now time.Time) {
 			continue
 		}
 		markManagedCopiesRemoved(j)
-		s.mu.Unlock()
-
 		librarySnapshot := cloneJobStateForPersistence(j)
-		done := s.persistenceWriter.enqueue(func(store *jobStore) error {
+		err = s.persistOperationLocked("retention preserve Library item", id, func(store *jobStore) error {
 			return store.saveLibraryJob(librarySnapshot)
 		})
-		err = <-done
 		if err == nil {
-			done = s.persistenceWriter.enqueue(func(store *jobStore) error {
+			err = s.persistOperationLocked("retention delete history", id, func(store *jobStore) error {
 				return store.deleteJobHistory(id)
 			})
-			err = <-done
 		}
-		s.mu.Lock()
 		if err != nil {
 			s.recordPersistenceFailure("retention preserve Library item", id, err)
 			j.deleting = false
