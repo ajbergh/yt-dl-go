@@ -63,31 +63,98 @@ func cloneProgress(value *float64) *float64 {
 type eventBroker struct {
 	mu        sync.Mutex
 	nextID    int64
-	clients   map[chan serviceEvent]struct{}
+	clients   map[*eventSubscription]struct{}
 	done      chan struct{}
 	closeOnce sync.Once
 }
 
+// eventSubscription owns the pending events for one SSE client. The broker
+// appends and compacts events under the subscription mutex while the SSE
+// handler drains them with pop, so a slow reader never races with compaction
+// and events are always delivered in publish order. notify wakes the reader
+// when new events are queued.
+type eventSubscription struct {
+	mu     sync.Mutex
+	queue  []serviceEvent
+	notify chan struct{}
+	closed bool
+}
+
+func newEventSubscription() *eventSubscription {
+	return &eventSubscription{notify: make(chan struct{}, 1)}
+}
+
+func (sub *eventSubscription) signal() {
+	select {
+	case sub.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (sub *eventSubscription) enqueue(event serviceEvent, capacity int) {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.closed {
+		return
+	}
+	sub.queue = append(sub.queue, event)
+	if len(sub.queue) > capacity {
+		retained, overflow := compactClientEvents(sub.queue, capacity)
+		if overflow {
+			// More state changes are pending than the bounded client queue can
+			// hold. Disconnect the slow client instead of silently dropping
+			// state; the browser reconnects and receives a fresh snapshot.
+			sub.closed = true
+			sub.queue = nil
+		} else {
+			sub.queue = retained
+		}
+	}
+	sub.signal()
+}
+
+func (sub *eventSubscription) pop() (serviceEvent, bool) {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if len(sub.queue) == 0 {
+		return serviceEvent{}, false
+	}
+	event := sub.queue[0]
+	sub.queue[0] = serviceEvent{}
+	sub.queue = sub.queue[1:]
+	return event, true
+}
+
+func (sub *eventSubscription) isClosed() bool {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	return sub.closed
+}
+
 func newEventBroker() *eventBroker {
-	return &eventBroker{clients: make(map[chan serviceEvent]struct{}), done: make(chan struct{})}
+	return &eventBroker{clients: make(map[*eventSubscription]struct{}), done: make(chan struct{})}
 }
 
 func (b *eventBroker) close() { b.closeOnce.Do(func() { close(b.done) }) }
 
-func (b *eventBroker) subscribe() chan serviceEvent {
-	ch := make(chan serviceEvent, clientEventBuffer)
+func (b *eventBroker) subscribe() *eventSubscription {
+	sub := newEventSubscription()
 	b.mu.Lock()
-	b.clients[ch] = struct{}{}
+	b.clients[sub] = struct{}{}
 	b.mu.Unlock()
-	return ch
+	return sub
 }
 
-func (b *eventBroker) unsubscribe(ch chan serviceEvent) {
-	if b == nil || ch == nil {
+func (b *eventBroker) unsubscribe(sub *eventSubscription) {
+	if b == nil || sub == nil {
 		return
 	}
 	b.mu.Lock()
-	delete(b.clients, ch)
+	delete(b.clients, sub)
+	sub.mu.Lock()
+	sub.closed = true
+	sub.queue = nil
+	sub.mu.Unlock()
 	b.mu.Unlock()
 }
 
@@ -120,11 +187,14 @@ func progressEventKey(event serviceEvent) progressCoalesceKey {
 // compactClientEvents keeps slow clients bounded without losing state changes
 // to progress bursts. Duplicate pending progress for the same job item is
 // coalesced to its latest update, then older progress is dropped before any
-// state event.
-func compactClientEvents(events []serviceEvent, capacity int) []serviceEvent {
+// state event. If more than capacity state events are pending, overflow is
+// reported so the caller can disconnect the slow client instead of dropping
+// state transitions.
+func compactClientEvents(events []serviceEvent, capacity int) ([]serviceEvent, bool) {
 	keep := make([]bool, len(events))
 	latestProgress := make(map[progressCoalesceKey]int)
 	for index, event := range events {
+		keep[index] = true
 		if event.Type == "job-progress" {
 			key := progressEventKey(event)
 			if previous, ok := latestProgress[key]; ok {
@@ -132,52 +202,32 @@ func compactClientEvents(events []serviceEvent, capacity int) []serviceEvent {
 			}
 			latestProgress[key] = index
 		}
-		keep[index] = true
 	}
 	retained := make([]serviceEvent, 0, len(events))
+	stateCount := 0
 	for index, event := range events {
 		if keep[index] {
 			retained = append(retained, event)
+			if event.Type != "job-progress" {
+				stateCount++
+			}
 		}
 	}
-	for len(retained) > capacity {
-		dropped := false
-		for index, event := range retained {
-			if event.Type != "job-progress" {
+	if stateCount > capacity {
+		return nil, true
+	}
+	if excess := len(retained) - capacity; excess > 0 {
+		filtered := make([]serviceEvent, 0, capacity)
+		for _, event := range retained {
+			if excess > 0 && event.Type == "job-progress" {
+				excess--
 				continue
 			}
-			retained = append(retained[:index], retained[index+1:]...)
-			dropped = true
-			break
+			filtered = append(filtered, event)
 		}
-		if !dropped {
-			retained = retained[len(retained)-capacity:]
-			break
-		}
+		retained = filtered
 	}
-	return retained
-}
-
-func (b *eventBroker) enqueueSlowClient(ch chan serviceEvent, event serviceEvent) {
-	buffered := make([]serviceEvent, 0, cap(ch)+1)
-	for {
-		select {
-		case pending := <-ch:
-			buffered = append(buffered, pending)
-		default:
-			buffered = append(buffered, event)
-			goto compact
-		}
-	}
-compact:
-	retained := compactClientEvents(buffered, cap(ch))
-	for _, pending := range retained {
-		select {
-		case ch <- pending:
-		default:
-			return
-		}
-	}
+	return retained, false
 }
 
 func (b *eventBroker) publish(event serviceEvent) {
@@ -187,15 +237,10 @@ func (b *eventBroker) publish(event serviceEvent) {
 	b.mu.Lock()
 	b.nextID++
 	event.ID = b.nextID
-	for ch := range b.clients {
-		select {
-		case ch <- event:
-		default:
-			// Preserve state changes for a slow client rather than blocking all
-			// workers on a UI connection. Progress is coalesced or dropped first;
-			// periodic reconciliation repairs any remaining state gaps.
-			b.enqueueSlowClient(ch, event)
-		}
+	for sub := range b.clients {
+		// Preserve state changes for a slow client rather than blocking all
+		// workers on a UI connection. Progress is coalesced or dropped first.
+		sub.enqueue(event, clientEventBuffer)
 	}
 	b.mu.Unlock()
 }
@@ -311,8 +356,8 @@ func (s *server) serveEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch := s.events.subscribe()
-	defer s.events.unsubscribe(ch)
+	sub := s.events.subscribe()
+	defer s.events.unsubscribe(sub)
 
 	var jobs []Job
 	var settings AppSettings
@@ -357,11 +402,20 @@ func (s *server) serveEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-r.Context().Done():
 			return
-		case event := <-ch:
-			if err := writeSSE(w, event); err != nil {
+		case <-sub.notify:
+			for {
+				event, ok := sub.pop()
+				if !ok {
+					break
+				}
+				if err := writeSSE(w, event); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
+			if sub.isClosed() {
 				return
 			}
-			flusher.Flush()
 		case <-heartbeat.C:
 			if _, err := fmt.Fprint(w, ": keep-alive\n\n"); err != nil {
 				return
