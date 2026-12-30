@@ -6,8 +6,8 @@ go 1.27.5
 
 require (
 	github.com/at-wat/ebml-go v0.19.5
-	github.com/chromedp/cdproto v0.161.7
-	github.com/chromedp/chromedp v0.24.8
+	github.com/chromedp/cdproto v0.162.7
+	github.com/chromedp/chromedp v0.25.0
 	github.com/dop251/goja v0.0.0-20260311135729-065cd970411c
 	github.com/kkdai/youtube/v2 v2.10.6
 	github.com/tphakala/go-m4a v0.9.0
